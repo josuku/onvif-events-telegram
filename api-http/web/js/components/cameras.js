@@ -1,4 +1,10 @@
 import { api } from '../api.js';
+import {
+  LiveStreamClient,
+  STREAM_QUALITY,
+  renderBlobToImage,
+  revokeImageBlobUrl,
+} from '../live-stream.js';
 
 export class CamerasComponent {
   constructor(app) {
@@ -6,6 +12,11 @@ export class CamerasComponent {
     this.cameras = [];
     this.activeCameraId = null;
     this.activeBlobUrl = null;
+    this.cardStates = new Map();
+
+    this.liveStream = new LiveStreamClient({
+      getToken: () => api.getToken(),
+    });
 
     this.gridEl = document.getElementById('cameras-grid');
     this.emptyEl = document.getElementById('cameras-empty');
@@ -20,6 +31,7 @@ export class CamerasComponent {
     this.dialogSubtitle = document.getElementById('media-dialog-subtitle');
 
     this.initEvents();
+    this.initLiveStreamEvents();
   }
 
   initEvents() {
@@ -79,6 +91,153 @@ export class CamerasComponent {
     });
   }
 
+  initLiveStreamEvents() {
+    this.liveStream.addEventListener('stream:frame', (event) => {
+      const { cameraId, quality, blob } = event.detail;
+      if (quality !== STREAM_QUALITY.GRID) return;
+
+      const card = this.gridEl?.querySelector(`[data-camera-id="${cameraId}"]`);
+      if (!card) return;
+
+      const img = card.querySelector('.camera-preview-img');
+      const placeholder = card.querySelector('.preview-placeholder');
+      if (img) {
+        img.style.display = '';
+        if (placeholder) placeholder.style.display = 'none';
+        renderBlobToImage(img, blob);
+      }
+
+      if (this.getCardState(cameraId).state !== 'live') {
+        this.setCardLiveState(cameraId, 'live');
+      }
+    });
+
+    this.liveStream.addEventListener('stream:status', (event) => {
+      const { camera_id: cameraId, quality, state, message } = event.detail;
+      if (quality !== STREAM_QUALITY.GRID) return;
+
+      if (state === 'connecting') {
+        this.setCardLiveState(cameraId, 'connecting', message || 'Connecting...');
+      } else if (state === 'streaming') {
+        this.setCardLiveState(cameraId, 'live');
+      } else if (state === 'error') {
+        // Server terminated this stream with an error; remove from active list so reconnect does not loop on it.
+        this.liveStream.stop(cameraId, STREAM_QUALITY.GRID);
+        this.setCardLiveState(cameraId, 'error', message || 'Failed to start live stream');
+      } else if (state === 'stopped') {
+        if (this.getCardState(cameraId).state !== 'error') {
+          this.resetCardToSnapshot(cameraId);
+        }
+      }
+    });
+
+    this.liveStream.addEventListener('ws:error', () => {
+      for (const stream of this.liveStream.getActiveStreams()) {
+        if (stream.quality === STREAM_QUALITY.GRID && this.getCardState(stream.cameraId).state === 'connecting') {
+          this.setCardLiveState(stream.cameraId, 'connecting', 'Connecting...');
+        }
+      }
+    });
+  }
+
+  getCardState(cameraId) {
+    return this.cardStates.get(Number(cameraId)) || { state: 'snapshot', message: '' };
+  }
+
+  setCardLiveState(cameraId, state, message = '') {
+    const id = Number(cameraId);
+    this.cardStates.set(id, { state, message });
+    const card = this.gridEl?.querySelector(`[data-camera-id="${id}"]`);
+    if (card) {
+      this.applyCardLiveState(card, id);
+    }
+  }
+
+  applyCardLiveState(card, cameraId) {
+    const { state, message } = this.getCardState(cameraId);
+    card.dataset.liveState = state;
+
+    const badge = card.querySelector('.camera-live-badge');
+    const badgeLabel = card.querySelector('.camera-live-badge-text');
+    const errorOverlay = card.querySelector('.camera-live-error');
+    const errorMsgEl = card.querySelector('.camera-live-error-msg');
+    const toggleBtn = card.querySelector('.btn-toggle-live');
+    const toggleLabel = toggleBtn?.querySelector('.btn-toggle-live-label');
+
+    if (badge && badgeLabel) {
+      badge.className = `camera-live-badge state-${state}`;
+      if (state === 'snapshot') {
+        badge.classList.add('hidden');
+        badgeLabel.textContent = '';
+      } else if (state === 'connecting') {
+        badge.classList.remove('hidden');
+        badgeLabel.textContent = 'Connecting...';
+      } else if (state === 'live') {
+        badge.classList.remove('hidden');
+        badgeLabel.textContent = 'LIVE';
+      } else if (state === 'error') {
+        badge.classList.remove('hidden');
+        badgeLabel.textContent = 'Error';
+      }
+    }
+
+    if (errorOverlay && errorMsgEl) {
+      if (state === 'error') {
+        errorMsgEl.textContent = message || 'Live stream unavailable.';
+        errorOverlay.classList.remove('hidden');
+      } else {
+        errorMsgEl.textContent = '';
+        errorOverlay.classList.add('hidden');
+      }
+    }
+
+    if (toggleBtn && toggleLabel) {
+      const isLiveOrPending = state === 'connecting' || state === 'live' || state === 'error';
+      toggleBtn.setAttribute('aria-pressed', isLiveOrPending ? 'true' : 'false');
+      toggleBtn.classList.toggle('btn-danger', isLiveOrPending);
+      toggleBtn.classList.toggle('btn-secondary', !isLiveOrPending);
+      toggleLabel.textContent = isLiveOrPending ? 'Stop' : 'Live';
+      toggleBtn.title = isLiveOrPending ? 'Stop live stream' : 'Start live stream';
+    }
+  }
+
+  startCardLive(cameraId) {
+    const id = Number(cameraId);
+    this.setCardLiveState(id, 'connecting', 'Connecting...');
+    this.liveStream.play(id, STREAM_QUALITY.GRID, { yolo: false });
+  }
+
+  stopCardLive(cameraId) {
+    const id = Number(cameraId);
+    this.liveStream.stop(id, STREAM_QUALITY.GRID);
+    this.resetCardToSnapshot(id);
+  }
+
+  resetCardToSnapshot(cameraId) {
+    const id = Number(cameraId);
+    const card = this.gridEl?.querySelector(`[data-camera-id="${id}"]`);
+    if (card) {
+      const img = card.querySelector('.camera-preview-img');
+      if (img) {
+        revokeImageBlobUrl(img);
+        img.style.display = '';
+      }
+      const placeholder = card.querySelector('.preview-placeholder');
+      if (placeholder) placeholder.style.display = 'none';
+      this.loadCardThumbnail(id, card);
+    }
+    this.setCardLiveState(id, 'snapshot', '');
+  }
+
+  stopAllLive() {
+    this.liveStream.stopAll();
+    for (const cam of this.cameras) {
+      if (this.getCardState(cam.id).state !== 'snapshot') {
+        this.resetCardToSnapshot(cam.id);
+      }
+    }
+  }
+
   async loadCameras(refreshSnapshots = false) {
     try {
       this.cameras = await api.getCameras();
@@ -90,6 +249,10 @@ export class CamerasComponent {
   }
 
   renderGrid(refreshSnapshots = false) {
+    this.gridEl?.querySelectorAll('.camera-preview-img').forEach((img) => {
+      revokeImageBlobUrl(img);
+    });
+
     if (!this.cameras || this.cameras.length === 0) {
       this.gridEl.innerHTML = '';
       this.emptyEl.classList.remove('hidden');
@@ -103,6 +266,28 @@ export class CamerasComponent {
     this.cameras.forEach(cam => {
       const card = this.gridEl.querySelector(`[data-camera-id="${cam.id}"]`);
       if (!card) return;
+
+      // Live / Stop toggle button
+      card.querySelector('.btn-toggle-live')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const current = this.getCardState(cam.id).state;
+        if (current === 'snapshot') {
+          this.startCardLive(cam.id);
+        } else {
+          this.stopCardLive(cam.id);
+        }
+      });
+
+      // Error banner actions: Retry or return to Snapshot
+      card.querySelector('.btn-live-retry')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.startCardLive(cam.id);
+      });
+
+      card.querySelector('.btn-live-fallback')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.stopCardLive(cam.id);
+      });
 
       // Quick snapshot buttons (both preview overlay and footer button)
       card.querySelectorAll('.btn-quick-snapshot').forEach(btn => {
@@ -131,8 +316,10 @@ export class CamerasComponent {
         this.openMediaDialog(cam.id, 'snapshot');
       });
 
-      // Load initial snapshot thumbnail if available
-      if (refreshSnapshots || !card.querySelector('.camera-preview-img')) {
+      this.applyCardLiveState(card, cam.id);
+
+      // Load initial snapshot thumbnail only in snapshot mode
+      if (this.getCardState(cam.id).state === 'snapshot' && (refreshSnapshots || !card.querySelector('.camera-preview-img'))) {
         this.loadCardThumbnail(cam.id, card);
       }
     });
@@ -144,7 +331,7 @@ export class CamerasComponent {
     const snapshotUrl = api.getSnapshotUrl(cam.id);
 
     return `
-      <article class="camera-card" data-camera-id="${cam.id}">
+      <article class="camera-card" data-camera-id="${cam.id}" data-live-state="snapshot">
         <header class="camera-card-header">
           <div class="camera-title-group">
             <span class="camera-name">${this.escapeHtml(cam.name)}</span>
@@ -162,6 +349,17 @@ export class CamerasComponent {
           <div class="preview-placeholder" style="display: none;">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg>
             <span>Click to load snapshot</span>
+          </div>
+          <div class="camera-live-badge hidden" aria-live="polite">
+            <span class="camera-live-dot"></span>
+            <span class="camera-live-badge-text"></span>
+          </div>
+          <div class="camera-live-error hidden" role="status" aria-live="polite">
+            <p class="camera-live-error-msg"></p>
+            <div class="camera-live-error-actions">
+              <button type="button" class="btn btn-primary btn-sm btn-live-retry">Retry</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-live-fallback">Snapshot</button>
+            </div>
           </div>
           <div class="preview-overlay-actions">
             <button class="overlay-btn btn-quick-snapshot" title="Full Snapshot">
@@ -189,6 +387,10 @@ export class CamerasComponent {
         </div>
 
         <footer class="camera-card-footer">
+          <button type="button" class="btn btn-secondary btn-toggle-live" aria-pressed="false" title="Start live stream">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span class="btn-toggle-live-label">Live</span>
+          </button>
           <button class="btn btn-secondary btn-quick-snapshot">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
             <span>Snapshot</span>
@@ -369,6 +571,8 @@ export class CamerasComponent {
       `Are you sure you want to remove "${cam.name}" (${cam.address || cam.uri})?`,
       async () => {
         try {
+          this.stopCardLive(cam.id);
+          this.cardStates.delete(Number(cam.id));
           await api.deleteCamera(cam.id);
           this.app.showToast('Camera deleted successfully', 'success');
           await this.loadCameras();
