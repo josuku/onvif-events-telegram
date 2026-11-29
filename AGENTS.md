@@ -2,93 +2,65 @@
 
 ## Project Overview
 
-Servicio en Rust que recibe eventos de detección de cámaras ONVIF (movimiento, tamper) y envía notificaciones con snapshots a Telegram. Incluye detección de objetos con YOLO11n (ONNX Runtime), descarga de grabaciones por APIs propietarias, una API REST (Axum + OpenAPI/Swagger UI + JWT) y un frontend Web SPA embebido (`api-http/web/`).
+Rust service receiving ONVIF camera detection events (`Motion`, `Tamper`) and sending throttled snapshot alerts to Telegram. Includes offline YOLO11n object detection (ONNX Runtime), proprietary camera recording/control APIs, an Axum REST API (OpenAPI/Swagger UI + JWT), and an embedded Web SPA (`api-http/web/`).
 
-## Architecture
+## Documentation Map
 
-### Workspace (Cargo workspace — 9 crates)
+Read these references before making structural changes:
 
-| Crate                   | Responsabilidad                                                                                  |
-|-------------------------|--------------------------------------------------------------------------------------------------|
-| `app-core`              | Dominio puro, traits (interfaces) y helpers. Sin dependencias de infraestructura (feature opcional `utoipa`). |
-| `app-services`          | Capa de servicios de negocio compartida (`CameraService`, `MediaService`, `ConfigService`, `AuthService`). |
-| `api-camera`            | Clientes de API propietarias de cámaras (Dahua RPC2, Hikvision/Interlogix/TVT ISAPI, XMeye DVRIP) y utilidades FFmpeg. |
-| `api-http`              | API REST con Axum, documentación OpenAPI/Swagger UI (`utoipa`), middleware JWT y SPA embebida (`rust-embed`). |
-| `onvif`                 | Implementación de clientes ONVIF WS y WS-Discovery usando `onvif-rs`.                            |
-| `telegram`              | Bot de Telegram (`teloxide`) y notificador.                                                      |
-| `repository`            | Persistencia: SQLite (`DbStore`) + caché en memoria (`MemoryRepository`).                        |
-| `ultralytics-detector`  | Detección de objetos con YOLO11n vía ONNX Runtime (`ort` + `ultralytics-inference`). **Nombre del paquete Cargo: `ultralitics-detector`** (con `i`). |
-| `onvif-events-telegram` | Binario principal. Orquestación, polling, detección manual, renovación de suscripciones, reporte diario y procesador de comandos. |
+- **Invariants**: [`docs/CONSTITUTION.md`](./docs/CONSTITUTION.md) — non-negotiable architectural and safety rules.
+- **Architecture**: [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — 9-crate layout, 6 traits, 6-branch `tokio::select!`, and data flows.
+- **Specs & ADRs**: [`docs/README.md`](./docs/README.md), [`docs/specs/`](./docs/specs/01-onvif-discovery-and-events.md), and [`docs/adrs/README.md`](./docs/adrs/README.md).
+- **Living State**: [`MEMORY.md`](./MEMORY.md) — quick facts, protocol matrix, open debt, and lessons learned.
+- **Workspace Skills**: `.agents/skills/` (`add-feature-vertical`, `camera-protocol-integration`, `diagnose-camera-and-media`, `verify-workspace`).
 
-### Key Design Patterns
+## Workspace Layout (9 Crates)
 
-- **Trait-based dependency injection**: `app-core/src/traits/` define las 6 interfaces (`CommandProcessor`, `Notifier`, `ObjectDetector`, `OnvifCameraClient`, `ApiCameraClient`, `OnvifRsDiscoveryClient`). Las implementaciones concretas están en los crates de infraestructura (`OnvifDiscoveryClient` implementa `OnvifRsDiscoveryClient`).
-- **Service layer**: `app-services` encapsula la lógica de negocio reutilizada por `api-http` y el bot de Telegram.
-- **Dual interface + embedded SPA**: Bot de Telegram (`telegram`) + API REST y Swagger UI + SPA Vanilla JS ES Modules (`api-http` / `api-http/web/`).
-- **Event bus**: `EventBus` con `tokio::sync::broadcast::channel` (capacidad `100`) para desacoplar detección ↔ notificación.
-- **Async-first**: todo el runtime es `tokio`. El binario principal usa `tokio::select!` con 6 ramas concurrentes (`start_bot`, `start_http_server`, `start_polling`, `start_manual_detection_loop`, `renew_subscriptions`, `shutdown_signal`).
-- **In-memory + SQLite**: `MemoryRepository` mantiene estado en RAM protegido con `tokio::sync::Mutex`, sincronizando cambios a `DbStore` (SQLite con `std::sync::Mutex`).
+| Crate | Edition | Responsibility |
+|-------|---------|----------------|
+| `app-core` | 2024 | Pure domain models, 6 traits, `EventBus`, and helpers (no infra deps; optional `utoipa` feature). |
+| `app-services` | 2024 | Shared business services (`CameraService`, `MediaService`, `ConfigService`, `AuthService`) and single `ApiCameraClient` factory. |
+| `api-camera` | 2024 | Proprietary camera clients (Dahua RPC2, Hikvision/Interlogix/TVT ISAPI, XMeye DVRIP) and FFmpeg utilities. |
+| `api-http` | 2024 | Axum REST API, `utoipa` OpenAPI/Swagger UI, JWT middleware, and embedded SPA (`rust-embed`). |
+| `onvif` | 2021 | ONVIF SOAP WS clients (`onvif-rs`) and WS-Discovery (`OnvifDiscoveryClient`). |
+| `telegram` | 2021 | Telegram bot (`teloxide`) and throttled `TelegramNotifier`. |
+| `repository` | 2024 | `MemoryRepository` (`tokio::sync::Mutex`) backed by SQLite `DbStore` (`std::sync::Mutex`). |
+| `ultralytics-detector` | 2024 | Offline YOLO11n detection via ONNX Runtime (`ort` + `ultralytics-inference`). |
+| `onvif-events-telegram` | 2021 | Main binary: logging, config, DI wiring, polling/manual loops, subscription manager, `AppCommandProcessor`. |
 
-## Coding Guidelines
+## Coding & Architecture Guidelines
 
 ### Rust Style
 
-- Usa **Rust edition 2024** en los crates nuevos (`app-core`, `app-services`, `api-camera`, `api-http`, `repository`, `ultralytics-detector`; los crates legacy `onvif`, `telegram` y `onvif-events-telegram` usan 2021).
-- Prefiere `anyhow::Result` para errores en la capa de aplicación y `thiserror` para errores de dominio/servicio con variantes tipadas.
-- Usa `async_trait` para traits con métodos async (`ObjectDetector::detect` es síncrono con `&mut self`).
-- Logging con `tracing` (`info!`, `error!`, `warn!`, `debug!`). Nunca `println!` ni `eprintln!`.
-- Usa `Arc<dyn Trait>` para compartir implementaciones entre tasks.
-- Mantén el patrón: **dominio y traits en `app-core`, servicios compartidos en `app-services`, implementaciones en crates específicos**.
+- Use **Rust edition 2024** for new crates (`app-core`, `app-services`, `api-camera`, `api-http`, `repository`, `ultralytics-detector`); legacy crates (`onvif`, `telegram`, `onvif-events-telegram`) use 2021.
+- Prefer `anyhow::Result` in application/service layers and `thiserror` for typed domain/service errors.
+- Use `async_trait` for async traits (`ObjectDetector::detect` is synchronous with `&mut self`) and `Arc<dyn Trait>` to share across tasks.
+- Log exclusively via `tracing` (`info!`, `warn!`, `error!`, `debug!`). Never use `println!` or `eprintln!` in runtime code.
 
 ### Architecture Rules
 
-- **No añadas dependencias de infraestructura a `app-core`**. Este crate debe permanecer puro dominio/traits (solo tiene la feature opcional `utoipa` para derivar schemas OpenAPI).
-- **Toda lógica de negocio compartida va en `app-services`**, incluyendo la **única factoría de `ApiCameraClient`** por fabricante (no duplicar la creación de clientes en `AppCommandProcessor` ni en otros crates).
-- Los nuevos clientes de API de cámara van en `api-camera`.
-- Los nuevos clientes ONVIF van en `onvif`.
-- La lógica de Telegram (bot, notificaciones) va en `telegram`.
-- Los cambios de API HTTP y frontend web van en `api-http`:
-  - Handlers/rutas en `api-http/src/routes/`, DTOs en `api-http/src/dto.rs`.
-  - Registrar rutas en `create_router` y schemas/paths en `ApiDoc` dentro de `api-http/src/lib.rs`.
-  - Frontend SPA en `api-http/web/` (HTML5 + CSS3 + ES Modules sin paso de build externo).
-- Los nuevos comandos del bot:
-  1. Añadir la variante al enum `BotCommand` en `telegram/src/telegram_bot.rs`.
-  2. Añadir el método al trait `CommandProcessor` en `app-core/src/traits/command_processor.rs`.
-  3. Implementar en `onvif-events-telegram/src/app_command_processor.rs` delegando la lógica de negocio a `app-services`.
-  4. Conectar en el match de `process_command` en `telegram_bot.rs` (y exponer endpoint en `api-http` si aplica).
+- **Keep `app-core` pure**: never add infrastructure dependencies to `app-core` (only optional `utoipa`).
+- **Centralize shared logic in `app-services`**: never duplicate business logic or `ApiCameraClient` instantiation in `AppCommandProcessor` or route handlers — use `MediaService::get_api_camera_client()`.
+- **HTTP & Web (`api-http`)**: place handlers in `api-http/src/routes/`, DTOs in `api-http/src/dto.rs`, register routes in `create_router` and paths/schemas in `ApiDoc` (`api-http/src/lib.rs`). Keep `api-http/web/` as dependency-free HTML5 + CSS3 + ES Modules without an external build step.
+- **Adding Bot Commands**:
+  1. Add variant to `BotCommand` in `telegram/src/telegram_bot.rs`.
+  2. Add method to `CommandProcessor` in `app-core/src/traits/command_processor.rs`.
+  3. Implement in `onvif-events-telegram/src/app_command_processor.rs` delegating business logic to `app-services`.
+  4. Wire in `process_command` in `telegram_bot.rs` (and expose via `api-http` if applicable).
 
-### Testing
+## Testing
 
-- Existen actualmente **27 tests unitarios** distribuidos en 6 archivos (`app-core/src/domain/config.rs`, `app-services/src/auth_service.rs`, `api-http/src/auth_middleware.rs`, `api-http/src/routes/media_routes.rs`, `api-camera/src/hikvision_isapi_client.rs`, `telegram/src/telegram_bot.rs`). Al añadir funcionalidad nueva, incluir tests unitarios al menos para lógica de dominio/servicio pura.
-- Para ejecutar toda la suite (unit tests y doc-tests) usa `cargo test --workspace`.
-- Para tests que necesiten mocks, usa los traits de `app-core` para crear implementaciones de test.
+- Run the full suite (unit tests + doc-tests): `cargo test --workspace`.
+- Currently **27 unit tests** across 6 files (`app-core/src/domain/config.rs`, `app-services/src/auth_service.rs`, `api-http/src/auth_middleware.rs`, `api-http/src/routes/media_routes.rs`, `api-camera/src/hikvision_isapi_client.rs`, `telegram/src/telegram_bot.rs`).
+- Add unit tests for any new pure domain, service, middleware, or parsing logic using `app-core` traits for mocks.
 
-### Configuration
+## Configuration, Build & Safety
 
-- Configuración vía `config.yaml` (deserializado con `serde_yaml`).
-- La estructura `AppConfig` está en `app-core/src/domain/config.rs` con tres bloques principales: `telegram`, `http` (incluyendo `http.auth` para JWT) y `default_config` (mapeado a `AppConfig.bot_config`).
-- Nivel de logging configurable vía variable de entorno `RUST_LOG` (por defecto `info`).
-- Nuevos parámetros de configuración: añadir al struct correspondiente (usando `#[serde(default)]` si debe ser retrocompatible) y al `config.yaml.example`.
+- **Config**: `config.yaml` (`serde_yaml`) maps `telegram`, `http` (`http.auth`), and `default_config` (`AppConfig.bot_config`). Use `#[serde(default)]` for backwards-compatible additions and update `config.yaml.example`. Configure log verbosity via `RUST_LOG` (default `info`).
+- **Build & Runtime**: On Windows, `.cargo/config.toml` sets an 8 MB stack (`/STACK:8000000` / `--stack,8000000`). `build.rs` copies ONNX Runtime 1.28.0 libs from `ultralytics-runtime/`. `ffmpeg` and `ffprobe` must be in `PATH`. HTTP listens on `0.0.0.0:8080` by default (`/` SPA, `/swagger-ui`).
+- **Secrets**: Never commit tokens, passwords, JWT secrets, or chat IDs; never log unredacted `AppConfig` or credentials; do not hardcode new credentials (legacy `oet1`/`oet12345` in `onvif/src/onvif_rs_service_clients.rs` is strictly restricted to iCSee/XMeye `"H264"` cameras per [ADR-006](./docs/adrs/ADR-006-icsee-xmeye-default-credentials-workaround.md)). Never commit `config.yaml`, `repo_store.db`, `data/`, or `logs/`.
 
-### Build & Deploy
+## Language
 
-- **Build local**: `cargo build` / `cargo run -- config.yaml`. En Windows, `.cargo/config.toml` fija un stack de 8 MB (`/STACK:8000000` / `--stack,8000000`).
-- **API HTTP / Web**: escuchando por defecto en `0.0.0.0:8080`, con Swagger UI en `/swagger-ui` y dashboard SPA en `/`.
-- **Docker**: multi-stage build con `cargo-chef`. Ver `Dockerfile`.
-- **Deploy**: `docker-compose.yaml` con `network_mode: host` para WS-Discovery multicast (`239.255.255.250:3702/UDP`).
-- **ONNX Runtime**: libs nativas (v1.28.0) en `ultralytics-runtime/` (linux, mac, windows). `build.rs` las copia al target.
-- **FFMPEG**: `ffmpeg` y `ffprobe` necesarios en `PATH` para snapshots RTSP, transcodificación de grabaciones y división de clips >49 MB.
-
-### Safety & Secrets
-
-- **NUNCA** incluyas tokens de Telegram, contraseñas de cámaras, secretos JWT o IDs de usuario en el código ni en commits.
-- **No loguees** secretos ni credenciales en las trazas de `tracing` (`AuthConfig` y `TelegramConfig` tienen implementaciones custom de `Debug` que redactan `bot_token`, `password` y `jwt_secret` como `"[REDACTED]"`).
-- **No hardcodees nuevas credenciales**: las credenciales legacy `oet1`/`oet12345` en `onvif/src/onvif_rs_service_clients.rs` existen únicamente como workaround histórico para cámaras iCSee/XMeye (`manufacturer == "H264"`) por un fallo que permitía crear usuarios ONVIF sin credenciales previas válidas.
-- El fichero `config.yaml` está en `.gitignore`. Solo se versiona `config.yaml.example`.
-- Los ficheros `repo_store.db`, `data/`, y `logs/` no se versionan.
-
-## Idioma
-
-- El código (nombres de variables, funciones, tipos, comentarios en código) debe estar en **inglés**.
-- Los mensajes que se envían al usuario de Telegram pueden estar en inglés (actualmente lo están).
-- La comunicación con el desarrollador (commits, PRs, issues) puede ser en español o inglés según prefiera.
+- Code, comments, Telegram messages, and repository documentation (`README.md`, `AGENTS.md`, `MEMORY.md`, `docs/`, `.agents/skills/`) MUST be written in **English**.
+- Conversation with the developer (chat, commits, PRs) may be in Spanish or English as preferred.
