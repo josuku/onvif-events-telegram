@@ -1,0 +1,560 @@
+use crate::{
+    dto::{WsClientCommand, WsServerEvent},
+    state::AppState,
+};
+use app_core::CameraId;
+use app_services::{StreamKey, StreamQuality, StreamStatusEvent, StreamStatusState};
+use axum::{
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    response::IntoResponse,
+};
+use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
+use tokio::{
+    sync::{broadcast::error::RecvError, mpsc},
+    task::JoinHandle,
+};
+use tracing::{debug, warn};
+
+const WS_OUTBOUND_CAPACITY: usize = 64;
+
+pub fn encode_binary_frame(camera_id: CameraId, quality: StreamQuality, jpeg_bytes: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(9 + jpeg_bytes.len());
+    buf.put_u64(camera_id as u64);
+    buf.put_u8(quality.as_u8());
+    buf.put_slice(jpeg_bytes);
+    buf.freeze()
+}
+
+pub async fn ws_stream(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = outbound_rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut active_streams: HashMap<StreamKey, JoinHandle<()>> = HashMap::new();
+
+    while let Some(incoming) = ws_rx.next().await {
+        match incoming {
+            Ok(Message::Text(text)) => {
+                handle_text_command(&text, &state, &outbound_tx, &mut active_streams).await;
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(err) => {
+                debug!("WebSocket receive error: {}", err);
+                break;
+            }
+        }
+    }
+
+    for (_, task) in active_streams.drain() {
+        task.abort();
+    }
+    writer_task.abort();
+}
+
+async fn handle_text_command(
+    text: &str,
+    state: &AppState,
+    outbound_tx: &mpsc::Sender<Message>,
+    active_streams: &mut HashMap<StreamKey, JoinHandle<()>>,
+) {
+    let cmd: WsClientCommand = match serde_json::from_str(text) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!("Invalid WebSocket command JSON: {}", err);
+            return;
+        }
+    };
+
+    match cmd {
+        WsClientCommand::Play { camera_id, quality } => {
+            let key = StreamKey { camera_id, quality };
+            if let Some(existing) = active_streams.get(&key)
+                && !existing.is_finished()
+            {
+                return;
+            }
+
+            match state.stream_manager.subscribe(camera_id, quality).await {
+                Ok(mut sub) => {
+                    let tx = outbound_tx.clone();
+                    let task = tokio::spawn(async move {
+                        let initial = sub.status.borrow().clone();
+                        send_status_event(&tx, initial).await;
+
+                        loop {
+                            tokio::select! {
+                                frame_res = sub.frames.recv() => {
+                                    match frame_res {
+                                        Ok(jpeg) => {
+                                            let payload = encode_binary_frame(camera_id, quality, &jpeg);
+                                            if tx.send(Message::Binary(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(RecvError::Lagged(_)) => continue,
+                                        Err(RecvError::Closed) => break,
+                                    }
+                                }
+                                changed = sub.status.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    let status = sub.status.borrow().clone();
+                                    let is_terminal = matches!(status.state, StreamStatusState::Error | StreamStatusState::Stopped);
+                                    send_status_event(&tx, status).await;
+                                    if is_terminal {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    active_streams.insert(key, task);
+                }
+                Err(err) => {
+                    send_status_event(
+                        outbound_tx,
+                        StreamStatusEvent {
+                            camera_id,
+                            quality,
+                            state: StreamStatusState::Error,
+                            message: Some(err.to_string()),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        WsClientCommand::Stop { camera_id, quality } => {
+            let key = StreamKey { camera_id, quality };
+            if let Some(task) = active_streams.remove(&key) {
+                task.abort();
+                send_status_event(
+                    outbound_tx,
+                    StreamStatusEvent {
+                        camera_id,
+                        quality,
+                        state: StreamStatusState::Stopped,
+                        message: None,
+                    },
+                )
+                .await;
+            }
+        }
+        WsClientCommand::StopAll => {
+            for (key, task) in active_streams.drain() {
+                task.abort();
+                send_status_event(
+                    outbound_tx,
+                    StreamStatusEvent {
+                        camera_id: key.camera_id,
+                        quality: key.quality,
+                        state: StreamStatusState::Stopped,
+                        message: None,
+                    },
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn send_status_event(outbound_tx: &mpsc::Sender<Message>, event: StreamStatusEvent) {
+    let payload: WsServerEvent = event.into();
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = outbound_tx.send(Message::Text(json.into())).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::create_router;
+    use app_core::{
+        domain::{
+            camera::{
+                CameraConnectionData, CameraData, CameraStatus, DeviceInfo, OnvifCameraEvent,
+                SnapshotMethod,
+            },
+            config::{AuthConfig, BotConfig, DetectorConfig, StreamProfileConfig, StreamingConfig},
+            object::{Object, ObjectClass},
+        },
+        traits::{
+            object_detector::ObjectDetector, onvif_camera_client::OnvifCameraClient,
+        },
+    };
+    use app_services::{
+        AuthService, CameraService, ConfigService, FrameSource, FrameSourceFactory, MediaService,
+        StreamManager,
+    };
+    use async_trait::async_trait;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use repository::{db_store::DbStore, memory_repository::MemoryRepository};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::sync::Mutex;
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message as TungsteniteMsg, protocol::Role},
+    };
+    use tower::ServiceExt;
+
+    struct DummyDetector;
+    impl ObjectDetector for DummyDetector {
+        fn detect(&mut self, _: &[u8], _: f32, _: &[ObjectClass]) -> anyhow::Result<Vec<Object>> {
+            Ok(vec![])
+        }
+    }
+
+    struct DummyOnvifClient {
+        conn: CameraConnectionData,
+    }
+
+    #[async_trait]
+    impl OnvifCameraClient for DummyOnvifClient {
+        async fn get_snapshot_uri(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn get_rtsp_uri(&self) -> anyhow::Result<String> {
+            Ok("rtsp://127.0.0.1:554/stream1".to_string())
+        }
+        async fn get_rtsp_channels(&self) -> anyhow::Result<Vec<(String, String)>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp_uri(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn get_event_message(&self) -> anyhow::Result<Option<OnvifCameraEvent>> {
+            Ok(None)
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn get_connection_data(&self) -> CameraConnectionData {
+            self.conn.clone()
+        }
+        async fn create_user_and_fix_snapshot_uri(&self, _: &str, _: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn unsubscribe(&self) {}
+        async fn renew_subscription(&self, _: &str) {}
+        async fn get_device_info(&self) -> anyhow::Result<DeviceInfo> {
+            Ok(DeviceInfo {
+                manufacturer: "Test".to_string(),
+                model: "Cam".to_string(),
+                firmware_version: "1.0".to_string(),
+                serial_number: "123".to_string(),
+            })
+        }
+    }
+
+    struct MockFrameSourceFactory {
+        open_calls: AtomicUsize,
+    }
+
+    impl MockFrameSourceFactory {
+        fn new() -> Self {
+            Self {
+                open_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FrameSourceFactory for MockFrameSourceFactory {
+        async fn open(&self, _: &str, _: &StreamProfileConfig) -> anyhow::Result<FrameSource> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let frame = Bytes::from_static(&[0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
+                loop {
+                    if tx.send(Ok(frame.clone())).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            });
+            Ok(FrameSource {
+                frames: rx,
+                _guard: None,
+            })
+        }
+    }
+
+    async fn build_test_state(auth_enabled: bool) -> (AppState, Arc<MockFrameSourceFactory>) {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+            },
+            store,
+        ));
+        repo.add_camera(CameraData {
+            id: 7,
+            name: "Yard".to_string(),
+            address: "192.168.1.77".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient {
+                conn: CameraConnectionData {
+                    uri: "http://192.168.1.77/onvif/device_service".to_string(),
+                    username: "admin".to_string(),
+                    password: "secret".to_string(),
+                },
+            }),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let stream_manager = Arc::new(StreamManager::with_factory(
+            repo.clone(),
+            StreamingConfig::default(),
+            factory.clone(),
+            Duration::from_millis(80),
+        ));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(DummyDetector));
+        let auth_service = Arc::new(AuthService::new(AuthConfig {
+            enabled: auth_enabled,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            jwt_secret: "test-jwt-secret".to_string(),
+            token_expiration_hours: 1,
+        }));
+
+        let state = AppState {
+            auth_service,
+            camera_service: Arc::new(CameraService::new(repo.clone())),
+            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            config_service: Arc::new(ConfigService::new(repo)),
+            stream_manager,
+        };
+        (state, factory)
+    }
+
+    #[test]
+    fn test_encode_binary_frame_header_and_payload() {
+        let encoded = encode_binary_frame(42, StreamQuality::Hd, &[0xFF, 0xD8, 0xFF, 0xD9]);
+        assert_eq!(&encoded[..8], &42u64.to_be_bytes());
+        assert_eq!(encoded[8], 1);
+        assert_eq!(&encoded[9..], &[0xFF, 0xD8, 0xFF, 0xD9]);
+    }
+
+    #[tokio::test]
+    async fn test_ws_stream_rejects_unauthenticated_request_when_auth_enabled() {
+        let (state, _) = build_test_state(true).await;
+        let app = create_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/stream/ws")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn connect_in_memory_ws(
+        app: axum::Router,
+        path_and_query: &str,
+    ) -> WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+        tokio::spawn(async move {
+            let service = hyper_util::service::TowerToHyperService::new(app);
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server_io), service)
+                .with_upgrades()
+                .await;
+        });
+
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client_io))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+
+        let req = Request::builder()
+            .method("GET")
+            .uri(path_and_query)
+            .header("Host", "localhost")
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(resp).await.unwrap();
+        WebSocketStream::from_raw_socket(
+            hyper_util::rt::TokioIo::new(upgraded),
+            Role::Client,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_ws_stream_play_stop_and_per_session_fanout() {
+        let (state, factory) = build_test_state(true).await;
+        let token = state
+            .auth_service
+            .login(&app_services::LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+        let app = create_router(state);
+
+        let ws_path = format!("/api/v1/stream/ws?token={token}");
+        let mut ws1 = connect_in_memory_ws(app.clone(), &ws_path).await;
+        let mut ws2 = connect_in_memory_ws(app, &ws_path).await;
+
+        let play_cmd = r#"{"type":"play","camera_id":7,"quality":"grid"}"#;
+        ws1.send(TungsteniteMsg::Text(play_cmd.into())).await.unwrap();
+        ws2.send(TungsteniteMsg::Text(play_cmd.into())).await.unwrap();
+
+        // Wait until ws1 receives a binary frame and verify header + payload.
+        let mut got_frame_1 = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Binary(bytes))) = ws1.next().await {
+                assert_eq!(&bytes[..8], &7u64.to_be_bytes());
+                assert_eq!(bytes[8], 0);
+                assert_eq!(&bytes[9..], &[0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
+                got_frame_1 = true;
+                break;
+            }
+        }
+        assert!(got_frame_1, "ws1 should receive binary JPEG frame");
+        assert_eq!(factory.open_calls.load(Ordering::SeqCst), 1);
+
+        // ws1 sends stop -> ws1 gets stopped status, ws2 keeps receiving frames!
+        ws1.send(TungsteniteMsg::Text(
+            r#"{"type":"stop","camera_id":7,"quality":"grid"}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut ws1_stopped = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Text(txt))) = ws1.next().await
+                && txt.contains("\"stopped\"")
+            {
+                ws1_stopped = true;
+                break;
+            }
+        }
+        assert!(ws1_stopped, "ws1 should receive stopped status");
+
+        let mut ws2_still_streaming = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Binary(bytes))) = ws2.next().await {
+                assert_eq!(&bytes[..8], &7u64.to_be_bytes());
+                ws2_still_streaming = true;
+                break;
+            }
+        }
+        assert!(ws2_still_streaming, "ws2 should continue streaming after ws1 stopped");
+
+        // ws2 sends stop_all -> receives stopped status.
+        ws2.send(TungsteniteMsg::Text(r#"{"type":"stop_all"}"#.into()))
+            .await
+            .unwrap();
+        let mut ws2_stopped = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Text(txt))) = ws2.next().await
+                && txt.contains("\"stopped\"")
+            {
+                ws2_stopped = true;
+                break;
+            }
+        }
+        assert!(ws2_stopped, "ws2 should receive stopped status on stop_all");
+    }
+
+    #[tokio::test]
+    async fn test_ws_stream_allows_unauthenticated_when_auth_disabled() {
+        let (state, _) = build_test_state(false).await;
+        let app = create_router(state);
+        let mut ws = connect_in_memory_ws(app, "/api/v1/stream/ws").await;
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"hd"}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_hd_frame = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Binary(bytes))) = ws.next().await {
+                assert_eq!(&bytes[..8], &7u64.to_be_bytes());
+                assert_eq!(bytes[8], 1);
+                got_hd_frame = true;
+                break;
+            }
+        }
+        assert!(got_hd_frame, "should stream hd binary frames when auth is disabled");
+    }
+}

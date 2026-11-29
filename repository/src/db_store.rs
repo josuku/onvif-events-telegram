@@ -47,6 +47,14 @@ impl DbStore {
         }
     }
 
+    pub fn new_in_memory() -> rusqlite::Result<Self> {
+        let store = Self {
+            connection: Mutex::new(Connection::open_in_memory()?),
+        };
+        store.create_tables();
+        Ok(store)
+    }
+
     pub fn create_tables(&self) {
         let connection: std::sync::MutexGuard<'_, Connection> = self.connection.lock().unwrap();
         let mut query = "

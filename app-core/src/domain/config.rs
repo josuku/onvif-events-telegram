@@ -17,6 +17,8 @@ pub struct HttpConfig {
     pub port: u16,
     #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
+    pub streaming: StreamingConfig,
 }
 
 impl Default for HttpConfig {
@@ -26,6 +28,54 @@ impl Default for HttpConfig {
             host: "0.0.0.0".to_string(),
             port: 8080,
             auth: AuthConfig::default(),
+            streaming: StreamingConfig::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StreamProfileConfig {
+    pub width: u32,
+    pub fps: u32,
+    pub jpeg_quality: u8,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StreamingConfig {
+    #[serde(default = "default_grid_profile")]
+    pub grid: StreamProfileConfig,
+    #[serde(default = "default_hd_profile")]
+    pub hd: StreamProfileConfig,
+    #[serde(default = "default_live_yolo_interval_ms")]
+    pub live_yolo_interval_ms: u64,
+}
+
+fn default_grid_profile() -> StreamProfileConfig {
+    StreamProfileConfig {
+        width: 640,
+        fps: 5,
+        jpeg_quality: 5,
+    }
+}
+
+fn default_hd_profile() -> StreamProfileConfig {
+    StreamProfileConfig {
+        width: 1280,
+        fps: 10,
+        jpeg_quality: 3,
+    }
+}
+
+fn default_live_yolo_interval_ms() -> u64 {
+    1500
+}
+
+impl Default for StreamingConfig {
+    fn default() -> Self {
+        Self {
+            grid: default_grid_profile(),
+            hd: default_hd_profile(),
+            live_yolo_interval_ms: default_live_yolo_interval_ms(),
         }
     }
 }
@@ -149,6 +199,7 @@ mod tests {
                     jwt_secret: "SUPER_SECRET_JWT_KEY".to_string(),
                     token_expiration_hours: 24,
                 },
+                streaming: StreamingConfig::default(),
             },
             bot_config: BotConfig {
                 polling_seconds: 1,
@@ -193,5 +244,42 @@ mod tests {
         assert!(!bot_config.manual_detection.enable);
         assert_eq!(bot_config.manual_detection.interval_seconds, 30);
         assert!(bot_config.manual_detection.types.is_empty());
+    }
+
+    #[test]
+    fn test_http_config_deserializes_without_streaming() {
+        let json = r#"{
+            "enabled": true,
+            "host": "127.0.0.1",
+            "port": 9090
+        }"#;
+
+        let http_config: HttpConfig = serde_json::from_str(json)
+            .expect("HttpConfig should deserialize without streaming");
+        assert_eq!(http_config.streaming.grid.width, 640);
+        assert_eq!(http_config.streaming.grid.fps, 5);
+        assert_eq!(http_config.streaming.grid.jpeg_quality, 5);
+        assert_eq!(http_config.streaming.hd.width, 1280);
+        assert_eq!(http_config.streaming.hd.fps, 10);
+        assert_eq!(http_config.streaming.hd.jpeg_quality, 3);
+        assert_eq!(http_config.streaming.live_yolo_interval_ms, 1500);
+    }
+
+    #[test]
+    fn test_streaming_config_deserializes_partial_overrides() {
+        let json = r#"{
+            "grid": { "width": 480, "fps": 4, "jpeg_quality": 6 },
+            "live_yolo_interval_ms": 2000
+        }"#;
+
+        let streaming: StreamingConfig = serde_json::from_str(json)
+            .expect("StreamingConfig should deserialize partial overrides");
+        assert_eq!(streaming.grid.width, 480);
+        assert_eq!(streaming.grid.fps, 4);
+        assert_eq!(streaming.grid.jpeg_quality, 6);
+        assert_eq!(streaming.hd.width, 1280);
+        assert_eq!(streaming.hd.fps, 10);
+        assert_eq!(streaming.hd.jpeg_quality, 3);
+        assert_eq!(streaming.live_yolo_interval_ms, 2000);
     }
 }

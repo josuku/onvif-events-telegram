@@ -1,0 +1,707 @@
+use anyhow::{Context, Result, anyhow};
+use app_core::{
+    CameraId,
+    domain::config::{StreamProfileConfig, StreamingConfig},
+};
+use async_trait::async_trait;
+use bytes::Bytes;
+use repository::memory_repository::MemoryRepository;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{Mutex, Notify, broadcast, mpsc, watch},
+    task::JoinHandle,
+    time::timeout,
+};
+use tracing::{debug, warn};
+use url::Url;
+
+const FRAME_BROADCAST_CAPACITY: usize = 8;
+const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const FFMPEG_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamQuality {
+    Grid,
+    Hd,
+}
+
+impl StreamQuality {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            StreamQuality::Grid => 0,
+            StreamQuality::Hd => 1,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamQuality::Grid => "grid",
+            StreamQuality::Hd => "hd",
+        }
+    }
+}
+
+impl std::str::FromStr for StreamQuality {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "grid" => Ok(StreamQuality::Grid),
+            "hd" => Ok(StreamQuality::Hd),
+            other => Err(format!(
+                "invalid stream quality '{other}', expected 'grid' or 'hd'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamKey {
+    pub camera_id: CameraId,
+    pub quality: StreamQuality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamStatusState {
+    Connecting,
+    Streaming,
+    Stopped,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStatusEvent {
+    pub camera_id: CameraId,
+    pub quality: StreamQuality,
+    pub state: StreamStatusState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+pub struct FrameSource {
+    pub frames: mpsc::Receiver<Result<Bytes>>,
+    pub _guard: Option<Box<dyn Send + Sync>>,
+}
+
+#[async_trait]
+pub trait FrameSourceFactory: Send + Sync {
+    async fn open(
+        &self,
+        rtsp_uri_with_creds: &str,
+        profile: &StreamProfileConfig,
+    ) -> Result<FrameSource>;
+}
+
+struct AbortTaskGuard(JoinHandle<()>);
+
+impl Drop for AbortTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub struct FfmpegFrameSourceFactory;
+
+#[async_trait]
+impl FrameSourceFactory for FfmpegFrameSourceFactory {
+    async fn open(
+        &self,
+        rtsp_uri_with_creds: &str,
+        profile: &StreamProfileConfig,
+    ) -> Result<FrameSource> {
+        let vf = format!("scale={}:-2,fps={}", profile.width, profile.fps);
+        let qv = profile.jpeg_quality.to_string();
+
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-rw_timeout",
+                "10000000",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-i",
+                rtsp_uri_with_creds,
+                "-an",
+                "-vf",
+                &vf,
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                &qv,
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Failed to spawn ffmpeg process")?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("ffmpeg stdout handle unavailable"))?;
+
+        let (tx, rx) = mpsc::channel(FRAME_BROADCAST_CAPACITY);
+        let task = tokio::spawn(async move {
+            let mut read_buf = [0u8; 32 * 1024];
+            let mut frame_buf = Vec::with_capacity(128 * 1024);
+
+            loop {
+                match timeout(FFMPEG_READ_TIMEOUT, stdout.read(&mut read_buf)).await {
+                    Ok(Ok(0)) => {
+                        let status = child.wait().await;
+                        let msg = match status {
+                            Ok(s) if s.success() => "RTSP stream ended".to_string(),
+                            Ok(s) => format!("ffmpeg exited with status {s}"),
+                            Err(e) => format!("ffmpeg wait failed: {e}"),
+                        };
+                        let _ = tx.send(Err(anyhow!(msg))).await;
+                        break;
+                    }
+                    Ok(Ok(n)) => {
+                        frame_buf.extend_from_slice(&read_buf[..n]);
+                        for frame in extract_jpeg_frames(&mut frame_buf) {
+                            if tx.send(Ok(frame)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(Err(anyhow!("ffmpeg stdout read error: {e}"))).await;
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(anyhow!("ffmpeg stream read timed out")))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(FrameSource {
+            frames: rx,
+            _guard: Some(Box::new(AbortTaskGuard(task))),
+        })
+    }
+}
+
+/// Scans `buf` for complete JPEG frames delimited by SOI (`FF D8`) and EOI (`FF D9`),
+/// draining consumed bytes while retaining any trailing partial frame.
+pub fn extract_jpeg_frames(buf: &mut Vec<u8>) -> Vec<Bytes> {
+    let mut frames = Vec::new();
+    let mut search_from = 0;
+
+    while let Some(soi_rel) = buf[search_from..].windows(2).position(|w| w == [0xFF, 0xD8]) {
+        let soi = search_from + soi_rel;
+        if let Some(eoi_rel) = buf[soi + 2..].windows(2).position(|w| w == [0xFF, 0xD9]) {
+            let eoi_end = soi + 2 + eoi_rel + 2;
+            frames.push(Bytes::copy_from_slice(&buf[soi..eoi_end]));
+            search_from = eoi_end;
+        } else {
+            if soi > 0 {
+                buf.drain(..soi);
+            }
+            return frames;
+        }
+    }
+
+    if search_from > 0 {
+        buf.drain(..search_from);
+    } else if buf.len() > 2 * 1024 * 1024 {
+        // Guard against unbounded growth if malformed stream lacks SOI/EOI markers.
+        buf.clear();
+    }
+
+    frames
+}
+
+pub struct StreamSubscription {
+    pub key: StreamKey,
+    pub frames: broadcast::Receiver<Bytes>,
+    pub status: watch::Receiver<StreamStatusEvent>,
+    active_viewers: Arc<AtomicUsize>,
+    viewer_changed: Arc<Notify>,
+}
+
+impl Drop for StreamSubscription {
+    fn drop(&mut self) {
+        self.active_viewers.fetch_sub(1, Ordering::SeqCst);
+        self.viewer_changed.notify_waiters();
+    }
+}
+
+struct WorkerShared {
+    key: StreamKey,
+    tx: broadcast::Sender<Bytes>,
+    status_tx: watch::Sender<StreamStatusEvent>,
+    active_viewers: Arc<AtomicUsize>,
+    viewer_changed: Arc<Notify>,
+}
+
+impl WorkerShared {
+    fn subscribe(&self) -> StreamSubscription {
+        self.active_viewers.fetch_add(1, Ordering::SeqCst);
+        self.viewer_changed.notify_waiters();
+        StreamSubscription {
+            key: self.key,
+            frames: self.tx.subscribe(),
+            status: self.status_tx.subscribe(),
+            active_viewers: self.active_viewers.clone(),
+            viewer_changed: self.viewer_changed.clone(),
+        }
+    }
+
+    fn send_status(&self, state: StreamStatusState, message: Option<String>) {
+        let _ = self.status_tx.send(StreamStatusEvent {
+            camera_id: self.key.camera_id,
+            quality: self.key.quality,
+            state,
+            message,
+        });
+    }
+}
+
+struct StreamWorker {
+    shared: Arc<WorkerShared>,
+    _task: JoinHandle<()>,
+}
+
+pub struct StreamManager {
+    repository: Arc<MemoryRepository>,
+    config: StreamingConfig,
+    factory: Arc<dyn FrameSourceFactory>,
+    grace_period: Duration,
+    workers: Arc<Mutex<HashMap<StreamKey, Arc<StreamWorker>>>>,
+}
+
+impl StreamManager {
+    pub fn new(repository: Arc<MemoryRepository>, config: StreamingConfig) -> Self {
+        Self::with_factory(
+            repository,
+            config,
+            Arc::new(FfmpegFrameSourceFactory),
+            DEFAULT_GRACE_PERIOD,
+        )
+    }
+
+    pub fn with_factory(
+        repository: Arc<MemoryRepository>,
+        config: StreamingConfig,
+        factory: Arc<dyn FrameSourceFactory>,
+        grace_period: Duration,
+    ) -> Self {
+        Self {
+            repository,
+            config,
+            factory,
+            grace_period,
+            workers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn profile_for(&self, quality: StreamQuality) -> StreamProfileConfig {
+        match quality {
+            StreamQuality::Grid => self.config.grid.clone(),
+            StreamQuality::Hd => self.config.hd.clone(),
+        }
+    }
+
+    pub async fn subscribe(
+        &self,
+        camera_id: CameraId,
+        quality: StreamQuality,
+    ) -> Result<StreamSubscription> {
+        let key = StreamKey { camera_id, quality };
+
+        // Fast path: reuse existing active worker.
+        {
+            let workers = self.workers.lock().await;
+            if let Some(worker) = workers.get(&key) {
+                return Ok(worker.shared.subscribe());
+            }
+        }
+
+        // Resolve camera and RTSP URI without holding the workers lock.
+        let camera = self
+            .repository
+            .get_camera(camera_id)
+            .await
+            .ok_or_else(|| anyhow!("Camera {camera_id} not found"))?;
+
+        let rtsp_uri = camera
+            .rtsp_uri
+            .as_deref()
+            .ok_or_else(|| anyhow!("Camera {camera_id} has no RTSP URI configured"))?;
+
+        let conn_data = camera.onvif_client.get_connection_data();
+        let authenticated_uri =
+            inject_rtsp_credentials(rtsp_uri, &conn_data.username, &conn_data.password)?;
+        let profile = self.profile_for(quality);
+        let source = self.factory.open(&authenticated_uri, &profile).await?;
+
+        let mut workers = self.workers.lock().await;
+        if let Some(existing) = workers.get(&key) {
+            return Ok(existing.shared.subscribe());
+        }
+
+        let (tx, _) = broadcast::channel(FRAME_BROADCAST_CAPACITY);
+        let initial_status = StreamStatusEvent {
+            camera_id,
+            quality,
+            state: StreamStatusState::Connecting,
+            message: None,
+        };
+        let (status_tx, _) = watch::channel(initial_status);
+        let shared = Arc::new(WorkerShared {
+            key,
+            tx,
+            status_tx,
+            active_viewers: Arc::new(AtomicUsize::new(0)),
+            viewer_changed: Arc::new(Notify::new()),
+        });
+
+        let sub = shared.subscribe();
+        let task = spawn_worker_task(
+            shared.clone(),
+            source,
+            self.grace_period,
+            self.workers.clone(),
+        );
+
+        workers.insert(
+            key,
+            Arc::new(StreamWorker {
+                shared,
+                _task: task,
+            }),
+        );
+
+        Ok(sub)
+    }
+
+    pub async fn active_worker_count(&self) -> usize {
+        self.workers.lock().await.len()
+    }
+}
+
+fn spawn_worker_task(
+    shared: Arc<WorkerShared>,
+    mut source: FrameSource,
+    grace_period: Duration,
+    workers: Arc<Mutex<HashMap<StreamKey, Arc<StreamWorker>>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut is_streaming = false;
+        let grace_sleep = tokio::time::sleep(grace_period);
+        tokio::pin!(grace_sleep);
+        let mut grace_armed = false;
+
+        loop {
+            tokio::select! {
+                maybe_frame = source.frames.recv() => {
+                    match maybe_frame {
+                        Some(Ok(frame)) => {
+                            if !is_streaming {
+                                is_streaming = true;
+                                shared.send_status(StreamStatusState::Streaming, None);
+                            }
+                            let _ = shared.tx.send(frame);
+                        }
+                        Some(Err(err)) => {
+                            warn!(
+                                "Stream error for camera {} ({}): {}",
+                                shared.key.camera_id,
+                                shared.key.quality.as_str(),
+                                err
+                            );
+                            workers.lock().await.remove(&shared.key);
+                            shared.send_status(StreamStatusState::Error, Some(err.to_string()));
+                            break;
+                        }
+                        None => {
+                            debug!(
+                                "Frame source closed for camera {} ({})",
+                                shared.key.camera_id,
+                                shared.key.quality.as_str()
+                            );
+                            workers.lock().await.remove(&shared.key);
+                            shared.send_status(
+                                StreamStatusState::Error,
+                                Some("Stream ended unexpectedly".to_string()),
+                            );
+                            break;
+                        }
+                    }
+                }
+                _ = shared.viewer_changed.notified() => {
+                    if shared.active_viewers.load(Ordering::SeqCst) == 0 {
+                        if !grace_armed {
+                            grace_sleep.as_mut().reset(tokio::time::Instant::now() + grace_period);
+                            grace_armed = true;
+                        }
+                    } else {
+                        grace_armed = false;
+                    }
+                }
+                _ = &mut grace_sleep, if grace_armed => {
+                    // Lock workers map before checking viewer count so a concurrent subscribe()
+                    // cannot attach to a worker that is about to exit.
+                    let mut guard = workers.lock().await;
+                    if shared.active_viewers.load(Ordering::SeqCst) == 0 {
+                        debug!(
+                            "Grace period elapsed for camera {} ({}), stopping stream",
+                            shared.key.camera_id,
+                            shared.key.quality.as_str()
+                        );
+                        guard.remove(&shared.key);
+                        shared.send_status(StreamStatusState::Stopped, None);
+                        break;
+                    } else {
+                        grace_armed = false;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn inject_rtsp_credentials(rtsp_uri: &str, username: &str, password: &str) -> Result<String> {
+    if username.is_empty() {
+        return Ok(rtsp_uri.to_string());
+    }
+    let mut parsed = Url::parse(rtsp_uri).context("Invalid RTSP URI")?;
+    if parsed.username().is_empty() {
+        parsed
+            .set_username(username)
+            .map_err(|_| anyhow!("Failed to set RTSP username"))?;
+        parsed
+            .set_password(Some(password))
+            .map_err(|_| anyhow!("Failed to set RTSP password"))?;
+    }
+    Ok(parsed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_core::{
+        domain::camera::{
+            CameraConnectionData, CameraData, CameraStatus, DeviceInfo, OnvifCameraEvent,
+            SnapshotMethod,
+        },
+        traits::onvif_camera_client::OnvifCameraClient,
+    };
+    use repository::db_store::DbStore;
+
+    struct DummyOnvifClient {
+        conn: CameraConnectionData,
+    }
+
+    #[async_trait]
+    impl OnvifCameraClient for DummyOnvifClient {
+        async fn get_snapshot_uri(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn get_rtsp_uri(&self) -> Result<String> {
+            Ok("rtsp://127.0.0.1:554/stream1".to_string())
+        }
+        async fn get_rtsp_channels(&self) -> Result<Vec<(String, String)>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp(&self) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp_uri(&self, _: &str) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn get_event_message(&self) -> Result<Option<OnvifCameraEvent>> {
+            Ok(None)
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn get_connection_data(&self) -> CameraConnectionData {
+            self.conn.clone()
+        }
+        async fn create_user_and_fix_snapshot_uri(&self, _: &str, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn unsubscribe(&self) {}
+        async fn renew_subscription(&self, _: &str) {}
+        async fn get_device_info(&self) -> Result<DeviceInfo> {
+            Ok(DeviceInfo {
+                manufacturer: "Test".to_string(),
+                model: "Cam".to_string(),
+                firmware_version: "1.0".to_string(),
+                serial_number: "123".to_string(),
+            })
+        }
+    }
+
+    struct MockFrameSourceFactory {
+        open_calls: AtomicUsize,
+        last_uri: Mutex<Option<String>>,
+    }
+
+    impl MockFrameSourceFactory {
+        fn new() -> Self {
+            Self {
+                open_calls: AtomicUsize::new(0),
+                last_uri: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FrameSourceFactory for MockFrameSourceFactory {
+        async fn open(
+            &self,
+            rtsp_uri_with_creds: &str,
+            _profile: &StreamProfileConfig,
+        ) -> Result<FrameSource> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_uri.lock().await = Some(rtsp_uri_with_creds.to_string());
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let frame = Bytes::from_static(&[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+                loop {
+                    if tx.send(Ok(frame.clone())).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            Ok(FrameSource {
+                frames: rx,
+                _guard: None,
+            })
+        }
+    }
+
+    async fn make_test_repo() -> Arc<MemoryRepository> {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            app_core::domain::config::BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: app_core::domain::config::DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+            },
+            store,
+        ));
+        let client = Arc::new(DummyOnvifClient {
+            conn: CameraConnectionData {
+                uri: "http://192.168.1.50/onvif/device_service".to_string(),
+                username: "camuser".to_string(),
+                password: "campass".to_string(),
+            },
+        });
+        repo.add_camera(CameraData {
+            id: 1,
+            name: "Front Door".to_string(),
+            address: "192.168.1.50".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: Some("rtsp://192.168.1.50:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: client,
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+        repo
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_shares_single_worker_and_tears_down_after_grace_period() {
+        let repo = make_test_repo().await;
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let manager = StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            factory.clone(),
+            Duration::from_millis(80),
+        );
+
+        let mut sub1 = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        let mut sub2 = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+
+        assert_eq!(factory.open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.active_worker_count().await, 1);
+
+        let frame1 = sub1.frames.recv().await.unwrap();
+        let frame2 = sub2.frames.recv().await.unwrap();
+        assert_eq!(&frame1[..], &[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+        assert_eq!(&frame2[..], &[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+        assert_eq!(
+            factory.last_uri.lock().await.as_deref(),
+            Some("rtsp://camuser:campass@192.168.1.50:554/stream1")
+        );
+
+        drop(sub1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(manager.active_worker_count().await, 1);
+
+        drop(sub2);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(manager.active_worker_count().await, 0);
+    }
+
+    #[test]
+    fn test_extract_jpeg_frames_handles_partial_and_multiple_frames() {
+        let mut buf = vec![0x00, 0xFF, 0xD8, 0xAA, 0xFF, 0xD9, 0xFF, 0xD8, 0xBB];
+        let frames = extract_jpeg_frames(&mut buf);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0][..], &[0xFF, 0xD8, 0xAA, 0xFF, 0xD9]);
+        assert_eq!(buf, vec![0xFF, 0xD8, 0xBB]);
+
+        buf.extend_from_slice(&[0xCC, 0xFF, 0xD9]);
+        let frames2 = extract_jpeg_frames(&mut buf);
+        assert_eq!(frames2.len(), 1);
+        assert_eq!(&frames2[0][..], &[0xFF, 0xD8, 0xBB, 0xCC, 0xFF, 0xD9]);
+        assert!(buf.is_empty());
+    }
+}

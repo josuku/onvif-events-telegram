@@ -1,7 +1,9 @@
 use crate::{
     auth_middleware::auth_middleware,
     dto::*,
-    routes::{auth_routes::*, camera_routes::*, config_routes::*, media_routes::*},
+    routes::{
+        auth_routes::*, camera_routes::*, config_routes::*, media_routes::*, stream_routes::*,
+    },
     state::AppState,
 };
 use app_core::domain::{camera::*, config::*, object::*};
@@ -197,6 +199,8 @@ pub fn create_router(state: AppState) -> Router {
             "/api/v1/cameras/{id}/recordings/download",
             axum::routing::get(download_recording),
         )
+        // Streaming routes
+        .route("/api/v1/stream/ws", axum::routing::get(ws_stream))
         // Config routes
         .route("/api/v1/config", axum::routing::get(get_config))
         .route("/api/v1/config/reset", axum::routing::post(reset_config))

@@ -6,10 +6,12 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.86"
 async-trait = "0.1.89"
+bytes = "1"
 chrono = "0.4.38"
 thiserror = "2.0.20"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = "0.1"
+url = "2"
 
 app-core = { path = "../app-core" }
 api-camera = { path = "../api-camera" }

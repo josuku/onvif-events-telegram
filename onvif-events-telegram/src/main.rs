@@ -58,6 +58,10 @@ async fn main() {
         object_detector.clone(),
     ));
     let config_service = Arc::new(app_services::ConfigService::new(repository.clone()));
+    let stream_manager = Arc::new(app_services::StreamManager::new(
+        repository.clone(),
+        config.http.streaming.clone(),
+    ));
 
     let app_command_processor: Arc<dyn CommandProcessor> = Arc::new(AppCommandProcessor::new(
         repository.clone(),
@@ -81,6 +85,7 @@ async fn main() {
         camera_service: camera_service.clone(),
         media_service: media_service.clone(),
         config_service: config_service.clone(),
+        stream_manager,
     };
 
     let http_config = config.http.clone();

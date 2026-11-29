@@ -159,3 +159,40 @@ pub struct AuthErrorResponse {
     pub error: String,
     pub message: String,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsClientCommand {
+    Play {
+        camera_id: app_core::CameraId,
+        quality: app_services::StreamQuality,
+    },
+    Stop {
+        camera_id: app_core::CameraId,
+        quality: app_services::StreamQuality,
+    },
+    StopAll,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsServerEvent {
+    Status {
+        camera_id: app_core::CameraId,
+        quality: app_services::StreamQuality,
+        state: app_services::StreamStatusState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+impl From<app_services::StreamStatusEvent> for WsServerEvent {
+    fn from(event: app_services::StreamStatusEvent) -> Self {
+        Self::Status {
+            camera_id: event.camera_id,
+            quality: event.quality,
+            state: event.state,
+            message: event.message,
+        }
+    }
+}

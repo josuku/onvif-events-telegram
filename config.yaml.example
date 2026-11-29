@@ -11,6 +11,16 @@ http:
     password: admin
     jwt_secret: onvif-events-telegram-jwt-secret-key-change-me
     token_expiration_hours: 24
+  streaming:
+    grid:
+      width: 640
+      fps: 5
+      jpeg_quality: 5
+    hd:
+      width: 1280
+      fps: 10
+      jpeg_quality: 3
+    live_yolo_interval_ms: 1500
 default_config: # can be overriden by bot user
   polling_seconds: 1
   between_seconds: 600
