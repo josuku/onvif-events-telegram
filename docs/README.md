@@ -19,7 +19,8 @@ Central index of architectural invariants, module specifications, design decisio
 
 - [Project Constitution](./CONSTITUTION.md) — Non-negotiable architectural invariants and verification rules.
 - [System Architecture](./ARCHITECTURE.md) — 9-crate workspace, dependency graph, 6 traits, 6-branch `tokio::select!`, data flows, and SQLite schema.
-- [Architectural Decision Records (ADRs)](./adrs/README.md) — Historical context and trade-offs behind key technical choices (`ADR-001` through `ADR-008`).
+- [Domain Glossary](./GLOSSARY.md) — Canonical Ubiquitous Language across domain, protocols, streaming, and persistence.
+- [Architectural Decision Records (ADRs)](./adrs/README.md) — Historical context and trade-offs behind key technical choices (`ADR-001` through `ADR-009`).
 
 ## Functional Specifications (`docs/specs/`)
 
@@ -32,6 +33,7 @@ Central index of architectural invariants, module specifications, design decisio
 | [05 — REST API & JWT Auth](./specs/05-rest-api-and-auth.md) | Axum router, Swagger UI, HS256 JWT middleware, and 23 `/api/v1/*` endpoints |
 | [06 — Embedded Web Dashboard](./specs/06-web-dashboard.md) | `rust-embed` Vanilla JS SPA, 4 tabs, Canvas 2D YOLO overlays & feature parity |
 | [07 — Configuration & Persistence](./specs/07-configuration-and-persistence.md) | `config.yaml` schema, secret redaction, SQLite `DbStore` precedence & daily log rotation |
+| [08 — Live RTSP Web Streaming *(Planned)*](./specs/08-live-streaming.md) | Multiplexed binary WebSocket (`/api/v1/stream/ws`), `grid`/`hd` FFmpeg fan-out, modal `Live YOLO` & auto-pause |
 
 ## Operations & Workspace Skills
 

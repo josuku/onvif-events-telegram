@@ -79,10 +79,11 @@ Full rationale lives in [`docs/adrs/`](./docs/adrs/README.md):
 | [ADR-006](./docs/adrs/ADR-006-icsee-xmeye-default-credentials-workaround.md) | Legacy `oet1`/`oet12345` ONVIF credentials restricted to iCSee/XMeye (`H264`) |
 | [ADR-007](./docs/adrs/ADR-007-vendor-protocol-workarounds.md) | Dahua `Dirs` fallback, `[begin, end)` boundaries, Hikvision `fake_utc` (`TVF-1103`), XMeye `clamp_end - 1s`, ONVIF clock fix, `/32` discovery guard |
 | [ADR-008](./docs/adrs/ADR-008-docker-host-network-and-cargo-chef.md) | `cargo-chef` multi-stage Docker build + `network_mode: host` for UDP multicast |
+| [ADR-009](./docs/adrs/ADR-009-live-rtsp-web-streaming.md) | *(Design Finalized — Pending Implementation)* Live RTSP Web streaming via multiplexed binary WebSocket (`/api/v1/stream/ws`), `grid`/`hd` FFmpeg fan-out & modal `Live YOLO` |
 
 **Recent Milestones**:
 - **2026-11-29 (Pre-Phase 2 Refactor & Fixes)**: Unified `ApiCameraClient` factory in `MediaService` with `MemoryRepository` caching; redacted secrets in `AppConfig` `Debug`; added `#[serde(default)]` to `manual_detection`; fixed `start_http_server` early exit, `manual_detection` throttle, `fix_snapshot_uri` persistence, `/api/v1/auth/me` when auth disabled, `snapshot_base64` on `/detect`, `Local → Utc` & duration on Web downloads, 300 s video timeout on `/downloadrecording`, `onvif-rs` alias fixing doc-tests (`E0464`), and removed unused `telegram -> onvif` dependency.
-- **2026-11-29 (Phase 2 Documentation & Skills)**: Added `docs/CONSTITUTION.md`, `docs/ARCHITECTURE.md`, 7 functional specs, 8 ADRs, operations guide, and 4 workspace skills in `.agents/skills/`.
+- **2026-11-29 (Phase 2 Documentation & Skills)**: Added `docs/CONSTITUTION.md`, `docs/ARCHITECTURE.md`, `docs/GLOSSARY.md`, specs `01`–`08`, `ADR-001`–`ADR-009`, operations guide, and 4 workspace skills in `.agents/skills/`.
 
 ---
 

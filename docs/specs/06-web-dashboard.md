@@ -53,6 +53,9 @@ Provide a responsive, zero-build-step browser dashboard embedded inside the `onv
 | Recordings summary / list / download | ✅ | ✅ | ✅ |
 | Config view / update / reset | ✅ | ✅ | ✅ |
 
+> [!NOTE]
+> **Planned Live Video & Live YOLO**: [Spec 08 — Live RTSP Web Streaming](./08-live-streaming.md) adds opt-in `Live/Stop` per card, `"Live All / Stop All"` (`grid` profile), `hd` Live mode + `"Live YOLO"` toggle in `#media-dialog`, and automatic tab/visibility pausing (pending implementation).
+
 ## Verification
 
 - Verify `api-http` compiles cleanly (embeds `api-http/web/` at compile time via `rust-embed`).

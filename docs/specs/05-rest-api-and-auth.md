@@ -68,6 +68,9 @@ Expose camera management, live snapshots, on-demand YOLO detection, recording qu
 | `PATCH` | `/api/v1/config/manual-detection` | `UpdateManualDetectionConfigRequest` (`enable`, `interval_seconds?`, `types?`) | `200` / `400` `GenericMessageResponse` |
 | `PATCH` | `/api/v1/config/polling` | `UpdatePollingConfigRequest` (`polling_seconds?`, `between_seconds?`, `send_errors?`, `auto_renewal?`, `recording_clip?`) | `200` / `400` `GenericMessageResponse` |
 
+> [!NOTE]
+> **Planned Streaming Endpoints**: [Spec 08 — Live RTSP Web Streaming](./08-live-streaming.md) defines `GET /api/v1/stream/ws` (multiplexed binary WebSocket) and `GET /api/v1/cameras/{id}/stream?quality=grid|hd` (single-camera MJPEG), both protected by `auth_middleware` (pending implementation).
+
 ### 3. Date Parsing in Media Queries (`parse_query_date`)
 
 - Accepts RFC3339 (preserving explicit offset converted to UTC), naive ISO/space datetimes (`%Y-%m-%dT%H:%M:%S`, `%Y-%m-%d %H:%M:%S`), and bare dates (`%Y-%m-%d` at `00:00:00`).

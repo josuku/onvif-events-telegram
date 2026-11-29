@@ -64,3 +64,13 @@ Read these references before making structural changes:
 
 - Code, comments, Telegram messages, and repository documentation (`README.md`, `AGENTS.md`, `MEMORY.md`, `docs/`, `.agents/skills/`) MUST be written in **English**.
 - Conversation with the developer (chat, commits, PRs) may be in Spanish or English as preferred.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked as local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context layout (`docs/GLOSSARY.md` and `docs/adrs/`). See `docs/agents/domain.md`.

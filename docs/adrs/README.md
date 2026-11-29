@@ -14,6 +14,7 @@ This directory records significant architectural and protocol-level decisions ma
 | [ADR-006](./ADR-006-icsee-xmeye-default-credentials-workaround.md) | Legacy ONVIF Default Credentials (`oet1`/`oet12345`) for iCSee/XMeye | Accepted (Legacy Workaround) | 2026-11-29 |
 | [ADR-007](./ADR-007-vendor-protocol-workarounds.md) | Vendor-Specific Protocol and Timing Workarounds | Accepted | 2026-11-16 |
 | [ADR-008](./ADR-008-docker-host-network-and-cargo-chef.md) | Docker `cargo-chef` Multi-Stage Build and `network_mode: host` | Accepted | 2024–2026 |
+| [ADR-009](./ADR-009-live-rtsp-web-streaming.md) | Live RTSP Web Streaming via Multiplexed Binary WebSocket & Shared FFmpeg Fan-out | Accepted (Pending Impl) | 2026-11-29 |
 
 ---
 
