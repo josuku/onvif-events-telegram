@@ -3,4 +3,5 @@ target/
 logs/
 config.yaml
 *.db
+.scratch/
 
