@@ -28,28 +28,37 @@ impl CameraService {
     pub async fn get_cameras_dto(&self) -> Vec<crate::dtos::CameraDto> {
         let cameras = self.get_cameras().await;
         let mut dtos = Vec::with_capacity(cameras.len());
-        for camera in cameras {
-            let conn_data = camera.onvif_client.get_connection_data();
-            let device_info = camera.get_device_info().await;
-            dtos.push(crate::dtos::CameraDto {
-                id: camera.id,
-                name: camera.name.clone(),
-                address: camera.address.clone(),
-                uri: conn_data.uri.clone(),
-                has_credentials: !conn_data.username.is_empty() && !conn_data.password.is_empty(),
-                username: conn_data.username.clone(),
-                snapshot_method: camera.snapshot_method.to_string(),
-                snapshot_uri: camera.snapshot_uri.clone(),
-                rtsp_uri: camera.rtsp_uri.clone(),
-                multi_channel_detection: camera.multi_channel_detection,
-                subscriptors_count: camera.subscriptors.len(),
-                manufacturer: device_info.as_ref().map(|d| d.manufacturer.clone()),
-                model: device_info.as_ref().map(|d| d.model.clone()),
-                firmware_version: device_info.as_ref().map(|d| d.firmware_version.clone()),
-                serial_number: device_info.as_ref().map(|d| d.serial_number.clone()),
-            });
+        for camera in &cameras {
+            dtos.push(Self::camera_to_dto(camera).await);
         }
         dtos
+    }
+
+    pub async fn get_camera_dto(&self, camera_id: CameraId) -> Result<crate::dtos::CameraDto> {
+        let camera = self.get_camera(camera_id).await?;
+        Ok(Self::camera_to_dto(&camera).await)
+    }
+
+    async fn camera_to_dto(camera: &CameraData) -> crate::dtos::CameraDto {
+        let conn_data = camera.onvif_client.get_connection_data();
+        let device_info = camera.get_device_info().await;
+        crate::dtos::CameraDto {
+            id: camera.id,
+            name: camera.name.clone(),
+            address: camera.address.clone(),
+            uri: conn_data.uri.clone(),
+            has_credentials: !conn_data.username.is_empty() && !conn_data.password.is_empty(),
+            username: conn_data.username.clone(),
+            snapshot_method: camera.snapshot_method.to_string(),
+            snapshot_uri: camera.snapshot_uri.clone(),
+            rtsp_uri: camera.rtsp_uri.clone(),
+            multi_channel_detection: camera.multi_channel_detection,
+            subscriptors_count: camera.subscriptors.len(),
+            manufacturer: device_info.as_ref().map(|d| d.manufacturer.clone()),
+            model: device_info.as_ref().map(|d| d.model.clone()),
+            firmware_version: device_info.as_ref().map(|d| d.firmware_version.clone()),
+            serial_number: device_info.as_ref().map(|d| d.serial_number.clone()),
+        }
     }
 
     pub async fn get_camera(&self, camera_id: CameraId) -> Result<CameraData> {
@@ -166,7 +175,7 @@ impl CameraService {
                 .await?;
 
             self.repository
-                .update_snapshot_uri_from_camera(camera_id, &snapshot_uri)
+                .update_snapshot_uri_from_camera(camera_id, &fixed_uri)
                 .await?;
 
             let client = create_onvif_camera_client(

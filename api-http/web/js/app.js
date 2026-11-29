@@ -194,7 +194,15 @@ class App {
 
     try {
       // Test connectivity / auth
-      await api.checkMe();
+      const me = await api.checkMe();
+      const userBadge = document.getElementById('user-badge');
+      const logoutBtn = document.getElementById('logout-btn');
+      if (me?.username && userBadge) {
+        userBadge.textContent = me.username;
+      }
+      if (logoutBtn) {
+        logoutBtn.classList.toggle('hidden', Boolean(me && me.expires_at === 0));
+      }
       document.getElementById('connection-status').className = 'status-pill status-online';
       document.querySelector('#connection-status .status-text').textContent = 'Connected';
     } catch (_) {

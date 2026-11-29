@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use diqwest::{DigestAuthSession, WithDigestAuth};
 use futures_util::lock::Mutex;
-use onvif::soap::client::{AuthType, Client as SoapClient, ClientBuilder};
+use onvif_rs::soap::client::{AuthType, Client as SoapClient, ClientBuilder};
 use schema::{
     b_2::NotificationMessageHolderType,
     event::{self, CreatePullPointSubscription, PullMessages, PullMessagesResponse},
@@ -576,7 +576,7 @@ async fn create_event_pull_message_client(
                 conn_data.username
             );
             let retry_client = ClientBuilder::new(&event_uri)
-                .credentials(Some(onvif::soap::client::Credentials {
+                .credentials(Some(onvif_rs::soap::client::Credentials {
                     username: conn_data.username.clone(),
                     password: conn_data.password.clone(),
                 }))
@@ -592,7 +592,7 @@ async fn create_event_pull_message_client(
         .map_err(|e| anyhow::anyhow!("invalid subscription reference address: {}", e))?;
 
     let username_token_client = ClientBuilder::new(&uri)
-        .credentials(Some(onvif::soap::client::Credentials {
+        .credentials(Some(onvif_rs::soap::client::Credentials {
             username: conn_data.username.clone(),
             password: conn_data.password.clone(),
         }))
@@ -616,7 +616,7 @@ async fn create_event_pull_message_client(
                 err
             );
             Ok(ClientBuilder::new(&uri)
-                .credentials(Some(onvif::soap::client::Credentials {
+                .credentials(Some(onvif_rs::soap::client::Credentials {
                     username: conn_data.username.clone(),
                     password: conn_data.password.clone(),
                 }))

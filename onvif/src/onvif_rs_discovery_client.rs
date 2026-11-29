@@ -4,7 +4,7 @@ use app_core::{
 };
 use async_trait::async_trait;
 use futures_util::stream::StreamExt;
-use onvif::discovery::{self, Device};
+use onvif_rs::discovery::{self, Device};
 use std::net::IpAddr;
 use tracing::{info, warn};
 
@@ -40,7 +40,7 @@ impl OnvifRsDiscoveryClient for OnvifDiscoveryClient {
                     // try unicast discovery
                     devices = discovery::DiscoveryBuilder::default()
                         .listen_address(IpAddr::V4(ipv4.ip))
-                        .discovery_mode(onvif::discovery::DiscoveryMode::Unicast {
+                        .discovery_mode(onvif_rs::discovery::DiscoveryMode::Unicast {
                             network: ipv4.ip,
                             network_mask: netmask,
                         })

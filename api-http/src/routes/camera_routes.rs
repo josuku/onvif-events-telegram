@@ -42,17 +42,15 @@ pub async fn get_camera(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<CameraResponse>, (StatusCode, Json<GenericMessageResponse>)> {
-    let dtos = state.camera_service.get_cameras_dto().await;
-    if let Some(dto) = dtos.into_iter().find(|c| c.id == id) {
-        Ok(Json(CameraResponse::from(dto)))
-    } else {
-        Err((
+    match state.camera_service.get_camera_dto(id).await {
+        Ok(dto) => Ok(Json(CameraResponse::from(dto))),
+        Err(err) => Err((
             StatusCode::NOT_FOUND,
             Json(GenericMessageResponse {
                 success: false,
-                message: format!("Camera with id {} not found", id),
+                message: err.to_string(),
             }),
-        ))
+        )),
     }
 }
 

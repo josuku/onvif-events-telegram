@@ -114,12 +114,6 @@ async fn check_manual_detection_in_cameras(
                         .join(", ")
                 );
 
-                for chat_id in &camera.subscriptors {
-                    repository
-                        .update_last_notification_time(camera.id, *chat_id)
-                        .await;
-                }
-
                 event_bus.publish(EventBusMessage::CameraEvent(CameraEvent {
                     r#type: CameraEventType::ManualDetection,
                     timestamp: now,

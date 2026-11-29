@@ -20,34 +20,6 @@ pub struct CameraDto {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct AddCameraRequest {
-    pub uri: String,
-    pub username: String,
-    pub password: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SetCameraNameRequest {
-    pub name: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SetCredentialsRequest {
-    pub username: String,
-    pub password: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SetSnapshotMethodRequest {
-    pub method: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SetMultiChannelDetectionRequest {
-    pub enable: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,

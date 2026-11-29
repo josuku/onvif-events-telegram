@@ -2,11 +2,12 @@ use anyhow::bail;
 use app_core::{
     CameraId, ChatId,
     domain::{
-        camera::{CameraConnectionData, CameraData, CameraStatus, SnapshotMethod},
+        camera::{CameraConnectionData, CameraData, CameraStatus, DeviceInfo, SnapshotMethod},
         config::BotConfig,
         discovery_device::DiscoveryDevice,
         object::ObjectClass,
     },
+    traits::{api_camera_client::ApiCameraClient, onvif_camera_client::OnvifCameraClient},
 };
 use chrono::{DateTime, Utc};
 use onvif::onvif_rs_camera_client::{
@@ -18,7 +19,6 @@ use tracing::{error, info, warn};
 use url::Url;
 
 use super::db_store::DbStore;
-use app_core::traits::onvif_camera_client::OnvifCameraClient;
 
 pub struct MemoryRepository {
     cameras: Mutex<HashMap<CameraId, CameraData>>,
@@ -342,7 +342,7 @@ impl MemoryRepository {
     pub async fn reset_config(&self) {
         let mut config = self.config.lock().await;
         let default_config = self.default_config.lock().await;
-        let _ = self.repo_store.get_config();
+        self.repo_store.delete_config();
         *config = default_config.clone()
     }
 
@@ -434,6 +434,21 @@ impl MemoryRepository {
         Ok(())
     }
 
+    pub async fn set_api_camera_client(
+        &self,
+        camera_id: CameraId,
+        device_info: Option<DeviceInfo>,
+        api_client: Option<Arc<dyn ApiCameraClient>>,
+    ) {
+        let mut cameras = self.cameras.lock().await;
+        if let Some(camera) = cameras.get_mut(&camera_id) {
+            if device_info.is_some() {
+                camera.device_info = device_info;
+            }
+            camera.api_camera_client = api_client;
+        }
+    }
+
     pub async fn update_camera_credentials(
         &self,
         camera_id: CameraId,
@@ -445,6 +460,7 @@ impl MemoryRepository {
         match cameras.get_mut(&camera_id) {
             Some(camera) => {
                 camera.onvif_client = client;
+                camera.api_camera_client = None;
                 self.repo_store
                     .update_credentials_from_camera(camera_id, username, password);
             }
@@ -463,6 +479,8 @@ impl MemoryRepository {
                 self.cameras.lock().await;
             match cameras.get_mut(&camera_id) {
                 Some(camera) => {
+                    let uri_changed = camera.onvif_client.get_connection_data().uri
+                        != new_client.get_connection_data().uri;
                     tracing::info!(
                         "UPDATING camera:{} from ip:{} to ip:{}",
                         camera_id,
@@ -480,6 +498,10 @@ impl MemoryRepository {
                     }
                     let old_client = camera.onvif_client.clone();
                     camera.onvif_client = new_client.clone();
+                    camera.api_camera_client = None;
+                    if uri_changed {
+                        camera.device_info = None;
+                    }
                     self.repo_store
                         .update_uri_from_camera(camera_id, &new_client.get_connection_data().uri);
                     old_client

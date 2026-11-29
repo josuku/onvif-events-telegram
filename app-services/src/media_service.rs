@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use api_camera::{
-    dahua_rpc_api_client::DahuaRpcApiCameraClient,
-    dvrip_xmeye_client::DvrIpXmeyeApiCameraClient,
+    dahua_rpc_api_client::DahuaRpcApiCameraClient, dvrip_xmeye_client::DvrIpXmeyeApiCameraClient,
     hikvision_isapi_client::HikvisionIsapiApiCameraClient,
 };
 use app_core::{
@@ -16,55 +15,6 @@ use chrono::{DateTime, Duration, Utc};
 use repository::memory_repository::MemoryRepository;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-
-async fn get_or_create_api_camera_client(
-    camera_data: &mut CameraData,
-) -> Option<Arc<dyn ApiCameraClient>> {
-    if let Some(ref client) = camera_data.api_camera_client {
-        return Some(client.clone());
-    }
-
-    let device_info = match camera_data.get_device_info().await {
-        Some(info) => info,
-        None => {
-            tracing::error!("cannot get device info for camera {}", camera_data.name);
-            return None;
-        }
-    };
-
-    camera_data.device_info = Some(device_info.clone());
-
-    let client: Option<Arc<dyn ApiCameraClient>> = match device_info.manufacturer.as_str() {
-        "Dahua" => Some(Arc::new(DahuaRpcApiCameraClient::new(
-            camera_data.host(),
-            camera_data.username(),
-            camera_data.password(),
-        ))),
-        "H264" => Some(Arc::new(DvrIpXmeyeApiCameraClient::new(
-            camera_data.host(),
-            camera_data.username(),
-            camera_data.password(),
-        ))),
-        "Interlogix" | "TVT" | "Hikvision" => {
-            let fake_utc = device_info.model.contains("TVF-1103");
-            Some(Arc::new(HikvisionIsapiApiCameraClient::new(
-                camera_data.host(),
-                camera_data.username(),
-                camera_data.password(),
-                fake_utc,
-            )))
-        }
-        manufacturer => {
-            tracing::error!(
-                "recordings API not implemented for manufacturer: {manufacturer}"
-            );
-            None
-        }
-    };
-
-    camera_data.api_camera_client = client.clone();
-    client
-}
 
 pub struct MediaService {
     repository: Arc<MemoryRepository>,
@@ -87,6 +37,60 @@ impl MediaService {
             repository,
             object_detector,
         }
+    }
+
+    pub async fn get_api_camera_client(
+        &self,
+        camera_id: CameraId,
+    ) -> Result<(CameraData, Arc<dyn ApiCameraClient>)> {
+        let mut camera = self
+            .repository
+            .get_camera(camera_id)
+            .await
+            .context(format!("Camera with id {} not found", camera_id))?;
+
+        if let Some(ref client) = camera.api_camera_client {
+            return Ok((camera.clone(), client.clone()));
+        }
+
+        let device_info = camera
+            .get_device_info()
+            .await
+            .context(format!("Cannot get device info for camera {}", camera.name))?;
+
+        let client: Arc<dyn ApiCameraClient> = match device_info.manufacturer.as_str() {
+            "Dahua" => Arc::new(DahuaRpcApiCameraClient::new(
+                camera.host(),
+                camera.username(),
+                camera.password(),
+            )),
+            "H264" => Arc::new(DvrIpXmeyeApiCameraClient::new(
+                camera.host(),
+                camera.username(),
+                camera.password(),
+            )),
+            "Interlogix" | "TVT" | "Hikvision" => {
+                let fake_utc = device_info.model.contains("TVF-1103");
+                Arc::new(HikvisionIsapiApiCameraClient::new(
+                    camera.host(),
+                    camera.username(),
+                    camera.password(),
+                    fake_utc,
+                ))
+            }
+            manufacturer => {
+                anyhow::bail!("Camera API not implemented for manufacturer: {manufacturer}");
+            }
+        };
+
+        self.repository
+            .set_api_camera_client(camera_id, Some(device_info.clone()), Some(client.clone()))
+            .await;
+
+        camera.device_info = Some(device_info);
+        camera.api_camera_client = Some(client.clone());
+
+        Ok((camera, client))
     }
 
     pub async fn get_snapshot(&self, camera_id: CameraId) -> Result<Vec<u8>> {
@@ -137,16 +141,7 @@ impl MediaService {
         camera_id: CameraId,
         days: Option<i64>,
     ) -> Result<RecordingSummary> {
-        let mut camera = self
-            .repository
-            .get_camera(camera_id)
-            .await
-            .context(format!("Camera with id {} not found", camera_id))?;
-
-        let api_client = get_or_create_api_camera_client(&mut camera).await.context(format!(
-            "Recording API not available for camera {}",
-            camera_id
-        ))?;
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
 
         let now = Utc::now();
         let start_time = days.map(|d| now - Duration::days(d));
@@ -162,16 +157,7 @@ impl MediaService {
         date: DateTime<Utc>,
         clip_seconds: Option<u64>,
     ) -> Result<Vec<Recording>> {
-        let mut camera = self
-            .repository
-            .get_camera(camera_id)
-            .await
-            .context(format!("Camera with id {} not found", camera_id))?;
-
-        let api_client = get_or_create_api_camera_client(&mut camera).await.context(format!(
-            "Recording API not available for camera {}",
-            camera_id
-        ))?;
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
 
         let clip = if let Some(s) = clip_seconds {
             Duration::seconds(s as i64)
@@ -189,16 +175,7 @@ impl MediaService {
         date: DateTime<Utc>,
         clip_seconds: Option<u64>,
     ) -> Result<String> {
-        let mut camera = self
-            .repository
-            .get_camera(camera_id)
-            .await
-            .context(format!("Camera with id {} not found", camera_id))?;
-
-        let api_client = get_or_create_api_camera_client(&mut camera).await.context(format!(
-            "Recording API not available for camera {}",
-            camera_id
-        ))?;
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
 
         let clip = if let Some(s) = clip_seconds {
             Duration::seconds(s as i64)
@@ -215,5 +192,23 @@ impl MediaService {
         api_client
             .download_recording(&recordings, date, clip, target_name)
             .await
+    }
+
+    pub async fn set_optical_zoom(&self, camera_id: CameraId, zoom_level: u8) -> Result<()> {
+        if !(1..=100).contains(&zoom_level) {
+            anyhow::bail!("wrong zoom level value. must be between 1-100");
+        }
+
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
+        api_client.set_optical_zoom(zoom_level).await
+    }
+
+    pub async fn reboot_camera(&self, camera_id: CameraId) -> Result<(String, String)> {
+        let (camera, api_client) = self.get_api_camera_client(camera_id).await?;
+        api_client.reboot().await?;
+        Ok((
+            camera.name.clone(),
+            camera.onvif_client.get_connection_data().uri,
+        ))
     }
 }

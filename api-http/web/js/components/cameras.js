@@ -140,7 +140,7 @@ export class CamerasComponent {
 
   createCameraCardHtml(cam) {
     const statusText = cam.subscriptors_count > 0 ? 'Subscribed' : 'Ready';
-    const statusClass = cam.subscriptors_count > 0 ? 'status-online' : 'status-online';
+    const statusClass = 'status-online';
     const snapshotUrl = api.getSnapshotUrl(cam.id);
 
     return `
@@ -256,12 +256,28 @@ export class CamerasComponent {
   }
 
   async runDetectionInDialog(cameraId) {
-    // Ensure we have a fresh snapshot
-    await this.loadSnapshotInDialog(cameraId);
-
     this.showLoading('Running YOLO detection...');
+    this.clearCanvas();
+    this.resultsBar.classList.add('hidden');
+
     try {
       const res = await api.detectObjects(cameraId);
+
+      if (res.snapshot_base64) {
+        if (this.activeBlobUrl) {
+          URL.revokeObjectURL(this.activeBlobUrl);
+          this.activeBlobUrl = null;
+        }
+        this.dialogImg.src = `data:image/jpeg;base64,${res.snapshot_base64}`;
+        await new Promise((resolve, reject) => {
+          this.dialogImg.onload = resolve;
+          this.dialogImg.onerror = reject;
+        });
+        document.getElementById('snapshot-timestamp').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
+      } else {
+        await this.loadSnapshotInDialog(cameraId);
+      }
+
       this.drawDetections(res.objects || []);
       this.displayDetectionSummary(res.objects || []);
     } catch (err) {

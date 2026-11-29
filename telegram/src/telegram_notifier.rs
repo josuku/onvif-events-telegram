@@ -135,7 +135,7 @@ impl Notifier for TelegramNotifier {
                 .reply_parameters(ReplyParameters::new(message_id))
                 .await
         } else {
-            self.client.send_video(chat_id, file).await
+            bot_to_send_video.send_video(chat_id, file).await
         };
 
         if let Err(err) = result {

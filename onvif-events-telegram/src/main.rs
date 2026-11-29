@@ -22,7 +22,7 @@ use tokio::{select, signal};
 use tracing::{error, info};
 use tracing_appender::non_blocking;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
-use ultralitics_detector::UltralyticsDetector;
+use ultralytics_detector::UltralyticsDetector;
 
 #[tokio::main]
 async fn main() {
@@ -104,6 +104,7 @@ async fn start_http_server(
 ) {
     if !config.enabled {
         info!("HTTP API is disabled in configuration");
+        std::future::pending::<()>().await;
         return;
     }
     let addr: std::net::SocketAddr = format!("{}:{}", config.host, config.port)
@@ -112,6 +113,7 @@ async fn start_http_server(
 
     if let Err(err) = api_http::run_server(state, addr).await {
         error!("HTTP API server error: {}", err);
+        std::future::pending::<()>().await;
     }
 }
 

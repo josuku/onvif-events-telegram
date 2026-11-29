@@ -1,9 +1,7 @@
-extern crate onvif;
-
 use app_core::traits::onvif_camera_client::{ChannelLabel, RtspUri};
 use chrono::{NaiveDate, Utc};
-use onvif::soap::client::Client;
-use onvif::soap::{self, client::AuthType};
+use onvif_rs::soap::client::Client;
+use onvif_rs::soap::{self, client::AuthType};
 use schema::devicemgmt::CreateUsers;
 use schema::{self, transport};
 use std::collections::HashSet;

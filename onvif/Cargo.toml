@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-onvif = { git = "https://github.com/lumeohq/onvif-rs", rev = "1b1e6fd" }
+onvif-rs = { package = "onvif", git = "https://github.com/lumeohq/onvif-rs", rev = "1b1e6fd" }
 onvif-xsd = { git = "https://github.com/lumeohq/onvif-rs", rev = "1b1e6fd" }
 # recording = { git = "https://github.com/lumeohq/onvif-rs", rev = "1b1e6fd" }
 # replay = { git = "https://github.com/lumeohq/onvif-rs", rev = "1b1e6fd" }

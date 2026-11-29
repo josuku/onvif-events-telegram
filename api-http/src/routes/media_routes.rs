@@ -13,8 +13,17 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use base64::Engine as _;
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use tracing::error;
+
+fn local_naive_to_utc(naive: NaiveDateTime) -> DateTime<Utc> {
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| naive.and_utc())
+}
 
 fn parse_query_date(raw: Option<&str>) -> DateTime<Utc> {
     if let Some(s) = raw {
@@ -23,13 +32,15 @@ fn parse_query_date(raw: Option<&str>) -> DateTime<Utc> {
             return dt.with_timezone(&Utc);
         }
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-            return dt.and_utc();
+            return local_naive_to_utc(dt);
         }
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-            return dt.and_utc();
+            return local_naive_to_utc(dt);
         }
-        if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            return d.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            && let Some(naive) = d.and_hms_opt(0, 0, 0)
+        {
+            return local_naive_to_utc(naive);
         }
     }
     Utc::now()
@@ -101,10 +112,14 @@ pub async fn detect_objects(
                 })
                 .collect();
 
+            let snapshot_base64 =
+                Some(base64::engine::general_purpose::STANDARD.encode(&outcome.snapshot));
+
             Ok(Json(DetectionResponse {
                 camera_id: outcome.camera_id,
                 camera_name: outcome.camera_name,
                 objects: detected,
+                snapshot_base64,
             }))
         }
         Err(err) => {
@@ -260,5 +275,35 @@ pub async fn download_recording(
                 }),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_query_date_rfc3339_preserves_utc() {
+        let parsed = parse_query_date(Some("2026-11-23T14:30:00Z"));
+        assert_eq!(parsed.to_rfc3339(), "2026-11-23T14:30:00+00:00");
+    }
+
+    #[test]
+    fn test_parse_query_date_naive_datetime_uses_local_timezone() {
+        let raw = "2026-11-23 14:30:00";
+        let naive = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S").unwrap();
+        let expected = local_naive_to_utc(naive);
+        assert_eq!(parse_query_date(Some(raw)), expected);
+    }
+
+    #[test]
+    fn test_parse_query_date_only_uses_local_midnight() {
+        let raw = "2026-11-23";
+        let naive = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let expected = local_naive_to_utc(naive);
+        assert_eq!(parse_query_date(Some(raw)), expected);
     }
 }

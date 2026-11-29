@@ -30,14 +30,16 @@ pub async fn static_handler(uri: axum::http::Uri) -> impl axum::response::IntoRe
     }
 
     // SPA fallback: return index.html for frontend navigation routes
-    if !path.contains('.') && !path.starts_with("api/") && !path.starts_with("swagger-ui") {
-        if let Some(content) = WebAssets::get("index.html") {
-            return (
-                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                axum::body::Body::from(content.data),
-            )
-                .into_response();
-        }
+    if !path.contains('.')
+        && !path.starts_with("api/")
+        && !path.starts_with("swagger-ui")
+        && let Some(content) = WebAssets::get("index.html")
+    {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            axum::body::Body::from(content.data),
+        )
+            .into_response();
     }
 
     (axum::http::StatusCode::NOT_FOUND, "Not Found").into_response()
@@ -94,7 +96,6 @@ impl utoipa::Modify for SecurityAddon {
             LoginResponse,
             CurrentUserResponse,
             AuthErrorResponse,
-            AuthConfig,
             CameraResponse,
             AddCameraRequest,
             SetCameraNameRequest,

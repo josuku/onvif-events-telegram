@@ -167,15 +167,16 @@ export class RecordingsComponent {
     }
 
     this.tableBody.innerHTML = recordings.map((rec, idx) => {
-      const durationSec = this.calculateDuration(rec.begin, rec.end);
-      const downloadUrl = api.getRecordingDownloadUrl(cameraId, rec.begin, clipSeconds);
+      const durationSecs = this.calculateDurationSeconds(rec.begin, rec.end);
+      const durationLabel = this.formatDuration(durationSecs);
+      const downloadUrl = api.getRecordingDownloadUrl(cameraId, rec.begin, durationSecs || clipSeconds);
 
       return `
         <tr>
           <td><strong>${this.escapeHtml(rec.name || `File #${idx + 1}`)}</strong></td>
           <td>${this.escapeHtml(rec.begin)}</td>
           <td>${this.escapeHtml(rec.end)}</td>
-          <td>${durationSec}</td>
+          <td>${durationLabel}</td>
           <td>${rec.size_mb ? `${rec.size_mb.toFixed(1)} MB` : '—'}</td>
           <td>
             <a href="${downloadUrl}" class="btn btn-secondary" style="padding:0.25rem 0.625rem; font-size:0.75rem;" download>
@@ -188,19 +189,24 @@ export class RecordingsComponent {
     }).join('');
   }
 
-  calculateDuration(beginStr, endStr) {
-    if (!beginStr || !endStr) return '—';
+  calculateDurationSeconds(beginStr, endStr) {
+    if (!beginStr || !endStr) return null;
     try {
-      const b = new Date(beginStr).getTime();
-      const e = new Date(endStr).getTime();
-      if (isNaN(b) || isNaN(e)) return '—';
-      const diffSec = Math.max(0, Math.round((e - b) / 1000));
-      const m = Math.floor(diffSec / 60);
-      const s = diffSec % 60;
-      return m > 0 ? `${m}m ${s}s` : `${s}s`;
+      const normalize = (s) => (typeof s === 'string' && s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s);
+      const b = new Date(normalize(beginStr)).getTime();
+      const e = new Date(normalize(endStr)).getTime();
+      if (isNaN(b) || isNaN(e)) return null;
+      return Math.max(1, Math.round((e - b) / 1000));
     } catch (_) {
-      return '—';
+      return null;
     }
+  }
+
+  formatDuration(diffSec) {
+    if (diffSec === null || diffSec === undefined) return '—';
+    const m = Math.floor(diffSec / 60);
+    const s = diffSec % 60;
+    return m > 0 ? `${m}m ${s}s` : `${s}s`;
   }
 
   formatDate(dateStr) {

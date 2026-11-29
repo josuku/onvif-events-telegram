@@ -1,7 +1,3 @@
-use api_camera::{
-    dahua_rpc_api_client::DahuaRpcApiCameraClient, dvrip_xmeye_client::DvrIpXmeyeApiCameraClient,
-    hikvision_isapi_client::HikvisionIsapiApiCameraClient,
-};
 use app_core::{
     domain::{
         camera::{CameraData, SnapshotMethod},
@@ -123,24 +119,10 @@ impl AppCommandProcessor {
         camera_id: CameraId,
         chat_id: ChatId,
     ) -> Option<(CameraData, Arc<dyn ApiCameraClient>)> {
-        let mut camera_data = match self.repository.get_camera(camera_id).await {
-            Some(camera) => camera,
-            None => {
-                let error = format!("camera {} not found", camera_id);
-                self.send_error(&error, chat_id).await;
-                return None;
-            }
-        };
-
-        if camera_data.api_camera_client.is_none() {
-            camera_data.api_camera_client = make_api_camera_client(&mut camera_data).await;
-        }
-
-        match camera_data.api_camera_client.clone() {
-            Some(client) => Some((camera_data, client)),
-            None => {
-                let error = format!("recording API not available for camera {}", camera_id);
-                self.send_error(&error, chat_id).await;
+        match self.media_service.get_api_camera_client(camera_id).await {
+            Ok(res) => Some(res),
+            Err(err) => {
+                self.send_error(&err.to_string(), chat_id).await;
                 None
             }
         }
@@ -494,6 +476,7 @@ CURRENT CONFIG
 🕵🏽 Detector enabled: {}
 🎯 Detector min confidence: {}
 🔎 Detection types: {}
+👁️ Manual detection enabled: {} (every {}s, types: {})
 * available types: {}
 "#,
             config.polling_seconds,
@@ -504,6 +487,9 @@ CURRENT CONFIG
             config.detector.enable,
             config.detector.min_confidence,
             object_classes_to_string(&config.detector.types),
+            config.manual_detection.enable,
+            config.manual_detection.interval_seconds,
+            object_classes_to_string(&config.manual_detection.types),
             object_classes_to_string(&available_types),
         );
         self.notifier
@@ -686,20 +672,22 @@ CURRENT CONFIG
             chat_id, camera_id, event_time
         );
 
-        let mut camera_data = match self.repository.get_camera(camera_id).await {
-            Some(camera) => camera,
-            None => {
-                let error = format!("camera {} not found", camera_id);
-                self.send_error(&error, chat_id).await;
-                return Err(DownloadRecordingError::CameraNotFound);
+        if self.repository.get_camera(camera_id).await.is_none() {
+            let error = format!("camera {} not found", camera_id);
+            self.send_error(&error, chat_id).await;
+            return Err(DownloadRecordingError::CameraNotFound);
+        }
+
+        let (_, api_camera_client) = match self.media_service.get_api_camera_client(camera_id).await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::error!("no api camera client available: {}", err);
+                return Err(DownloadRecordingError::RecordingDownloadNotAvailable);
             }
         };
 
-        if camera_data.api_camera_client.is_none() {
-            camera_data.api_camera_client = make_api_camera_client(&mut camera_data).await;
-        }
-
-        if let Some(api_camera_client) = camera_data.api_camera_client {
+        {
             let recordings = match api_camera_client
                 .get_recordings(event_time, clip_seconds)
                 .await
@@ -797,9 +785,6 @@ CURRENT CONFIG
                 }
             }
         }
-
-        tracing::error!("no api camera client available");
-        Err(DownloadRecordingError::RecordingDownloadNotAvailable)
     }
 
     async fn set_camera_zoom(
@@ -813,63 +798,38 @@ CURRENT CONFIG
             chat_id, camera_id, zoom_level
         );
 
-        if !(1..=100).contains(&zoom_level) {
-            let error = "wrong zoom level value. must be between 1-100".to_string();
-            self.send_error(&error, chat_id).await;
-            anyhow::bail!("{error}")
-        }
-
-        let mut camera_data = match self.repository.get_camera(camera_id).await {
-            Some(camera) => camera,
-            None => {
-                let error = format!("camera {} not found", camera_id);
+        match self
+            .media_service
+            .set_optical_zoom(camera_id, zoom_level)
+            .await
+        {
+            Ok(_) => {
+                self.send_success(
+                    &format!("camera {} zoomed successfully", camera_id),
+                    chat_id,
+                )
+                .await;
+                Ok(())
+            }
+            Err(err) => {
+                let error = format!("cannot zoom on camera {}: {}", camera_id, err);
                 self.send_error(&error, chat_id).await;
-                anyhow::bail!("camera not found");
-            }
-        };
-
-        if camera_data.api_camera_client.is_none() {
-            camera_data.api_camera_client = make_api_camera_client(&mut camera_data).await;
-        }
-
-        if let Some(api_camera_client) = camera_data.api_camera_client {
-            match api_camera_client.set_optical_zoom(zoom_level).await {
-                Ok(_) => {
-                    self.send_success(
-                        &format!("camera {} zoomed successfully", camera_id),
-                        chat_id,
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Err(err) => {
-                    let error = format!("cannot zoom on camera {}", camera_id);
-                    self.send_error(&error, chat_id).await;
-                    anyhow::bail!("{err}")
-                }
+                anyhow::bail!("{err}")
             }
         }
-
-        anyhow::bail!("no api camera client available")
     }
 
     async fn reboot_camera_cmd(&self, chat_id: ChatId, camera_id: CameraId) -> anyhow::Result<()> {
-        let (camera_data, api_camera_client) =
-            match self.get_api_camera_client(camera_id, chat_id).await {
-                Some(res) => res,
-                None => anyhow::bail!("camera or api client not available"),
-            };
+        info!("rebooting camera {}", camera_id);
 
-        let camera_uri = camera_data.onvif_client.get_connection_data().uri;
-        let camera_name = camera_data.name.clone();
-
-        info!("rebooting camera {} ({})", camera_id, camera_name);
-
-        if let Err(err) = api_camera_client.reboot().await {
-            let error = format!("failed to issue reboot command to camera {camera_id}");
-            self.send_error(&error, chat_id).await;
-            anyhow::bail!("{}. {}", error, err);
-        }
+        let (camera_name, camera_uri) = match self.media_service.reboot_camera(camera_id).await {
+            Ok(info) => info,
+            Err(err) => {
+                let error = format!("failed to issue reboot command to camera {camera_id}");
+                self.send_error(&error, chat_id).await;
+                anyhow::bail!("{}. {}", error, err);
+            }
+        };
 
         // pool connection to verify reboot
         let check_duration = std::time::Duration::from_secs(30);
@@ -1357,44 +1317,5 @@ CURRENT CONFIG
         );
         self.notifier.send_text_message(msg, vec![chat_id]).await;
         Ok(())
-    }
-}
-
-async fn make_api_camera_client(camera_data: &mut CameraData) -> Option<Arc<dyn ApiCameraClient>> {
-    match camera_data.get_device_info().await {
-        Some(device_info) => {
-            camera_data.device_info = Some(device_info.clone());
-            match device_info.manufacturer.as_str() {
-                "Dahua" => Some(Arc::new(DahuaRpcApiCameraClient::new(
-                    camera_data.host(),
-                    camera_data.username(),
-                    camera_data.password(),
-                ))),
-                "H264" => Some(Arc::new(DvrIpXmeyeApiCameraClient::new(
-                    camera_data.host(),
-                    camera_data.username(),
-                    camera_data.password(),
-                ))),
-                "Interlogix" | "TVT" | "Hikvision" => {
-                    let fake_utc = device_info.model.contains("TVF-1103");
-                    Some(Arc::new(HikvisionIsapiApiCameraClient::new(
-                        camera_data.host(),
-                        camera_data.username(),
-                        camera_data.password(),
-                        fake_utc,
-                    )))
-                }
-                manufacturer => {
-                    tracing::error!(
-                        "download not implemented for this manufacturer: {manufacturer}"
-                    );
-                    None
-                }
-            }
-        }
-        None => {
-            tracing::error!("cannot get device info to check which camera API to use");
-            None
-        }
     }
 }

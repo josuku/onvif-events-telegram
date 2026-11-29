@@ -23,6 +23,6 @@ app-services = { path = "../app-services" }
 onvif = { path = "../onvif" }
 repository = { path = "../repository" }
 telegram = { path = "../telegram" }
-ultralitics-detector = { path = "../ultralytics-detector"}
+ultralytics-detector = { path = "../ultralytics-detector"}
 itertools = "0.15.0"
 rand = "0.10.2"

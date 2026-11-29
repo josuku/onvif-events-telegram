@@ -86,6 +86,8 @@ pub struct DetectionResponse {
     pub camera_id: i64,
     pub camera_name: String,
     pub objects: Vec<DetectedObjectResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_base64: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]

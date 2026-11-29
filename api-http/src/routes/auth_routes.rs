@@ -104,10 +104,28 @@ pub async fn logout() -> Response {
         ("bearer_auth" = [])
     )
 )]
-pub async fn current_user(Extension(claims): Extension<AuthClaims>) -> Response {
-    Json(CurrentUserResponse {
-        username: claims.sub,
-        expires_at: claims.exp,
-    })
-    .into_response()
+pub async fn current_user(
+    State(state): State<AppState>,
+    claims: Option<Extension<AuthClaims>>,
+) -> Response {
+    match claims {
+        Some(Extension(claims)) => Json(CurrentUserResponse {
+            username: claims.sub,
+            expires_at: claims.exp,
+        })
+        .into_response(),
+        None if !state.auth_service.is_auth_enabled() => Json(CurrentUserResponse {
+            username: "anonymous".to_string(),
+            expires_at: 0,
+        })
+        .into_response(),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(AuthErrorResponse {
+                error: "Unauthorized".to_string(),
+                message: "Authentication required".to_string(),
+            }),
+        )
+            .into_response(),
+    }
 }

@@ -351,7 +351,7 @@ impl DahuaClient {
             .await;
 
         if let Err(e) = self.destroy_finder(object_id).await {
-            eprintln!("Cannot destroy finder {object_id}: {e:#}");
+            tracing::warn!("Cannot destroy finder {object_id}: {e:#}");
         }
 
         result

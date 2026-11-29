@@ -180,6 +180,7 @@ dependencies = [
  "app-core",
  "app-services",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "http-body-util",
  "mime_guess",
@@ -2807,7 +2808,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "ultralitics-detector",
+ "ultralytics-detector",
 ]
 
 [[package]]
@@ -4545,7 +4546,6 @@ dependencies = [
  "app-core",
  "async-trait",
  "chrono",
- "onvif 0.1.0",
  "repository",
  "teloxide",
  "tokio",
@@ -4997,7 +4997,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ultralitics-detector"
+name = "ultralytics-detector"
 version = "0.1.0"
 dependencies = [
  "anyhow",
