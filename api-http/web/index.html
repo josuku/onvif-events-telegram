@@ -371,6 +371,17 @@
           <img id="dialog-snapshot-img" alt="Camera Live Snapshot">
           <canvas id="dialog-detection-canvas"></canvas>
         </div>
+        <div id="dialog-live-badge" class="camera-live-badge hidden" aria-live="polite">
+          <span class="camera-live-dot"></span>
+          <span id="dialog-live-badge-text" class="camera-live-badge-text"></span>
+        </div>
+        <div id="dialog-live-error" class="camera-live-error hidden" role="status" aria-live="polite">
+          <p id="dialog-live-error-msg" class="camera-live-error-msg"></p>
+          <div class="camera-live-error-actions">
+            <button type="button" id="dialog-live-retry-btn" class="btn btn-primary btn-sm">Retry</button>
+            <button type="button" id="dialog-live-fallback-btn" class="btn btn-secondary btn-sm">Snapshot</button>
+          </div>
+        </div>
       </div>
 
       <div id="detection-results-bar" class="detection-results-bar hidden">
@@ -386,6 +397,10 @@
         <span id="snapshot-timestamp" class="text-muted">Updated: Just now</span>
       </div>
       <div class="dialog-footer-right">
+        <button type="button" id="dialog-toggle-live-btn" class="btn btn-secondary" aria-pressed="false" title="Start HD live stream">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <span id="dialog-toggle-live-label">Live</span>
+        </button>
         <button id="dialog-refresh-snapshot-btn" class="btn btn-secondary">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
           <span>Refresh Snapshot</span>

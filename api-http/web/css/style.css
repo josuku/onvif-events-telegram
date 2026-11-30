@@ -1174,6 +1174,7 @@ dialog::backdrop {
 .dialog-footer-right {
   display: flex;
   gap: 0.5rem;
+  flex-wrap: wrap;
 }
 
 /* Media Dialog Specifics */
