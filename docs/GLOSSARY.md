@@ -39,7 +39,7 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 | **Object Detector** | `ObjectDetector` / `UltralyticsDetector` | Synchronous `&mut self` inference contract running `models/yolo11n.onnx` via `ultralytics-inference` and ONNX Runtime 1.28.0. |
 | **Object & Object Class** | `Object` / `ObjectClass` | Filtered detection (`class`, `confidence`, `BoundingBox` in pixel coordinates) matching one of 80 COCO `kebab-case` classes (or `Unknown`). |
 | **Manual Background Detection** | `manual_detection` (`manual_detection_checker`) | Optional sequential background loop scanning subscribed cameras with YOLO every `interval_seconds` (min `5s`, `250ms` cooldown between cameras) without waiting for ONVIF events. |
-| **Live YOLO Overlay** *(Planned)* | `live_yolo_interval_ms` | Modal-only toggle in [Spec 08](./specs/08-live-streaming.md) running `ObjectDetector::try_lock()` periodically over the latest buffered live stream frame. |
+| **Live YOLO Overlay** | `live_yolo_interval_ms` | Modal- and fullscreen-only toggle in [Spec 08](./specs/08-live-streaming.md) running `ObjectDetector::try_lock()` periodically over the latest buffered live stream frame. |
 
 ---
 
@@ -58,7 +58,7 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 
 ---
 
-## Live Streaming *(Planned — Spec 08 / ADR-009)*
+## Live Streaming
 
 | Term | Code Symbol | Definition |
 |------|-------------|------------|
@@ -67,6 +67,8 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 | **Stream Key** | `(CameraId, StreamQuality)` | Identity of a single shared `ffmpeg` producer; multiple tabs/clients share one process via broadcast fan-out. |
 | **Multiplexed Binary WebSocket** | `/api/v1/stream/ws` | Single WebSocket connection multiplexing binary JPEG frames (`[u64 BE camera_id | u8 quality | jpeg]`) and JSON control/YOLO messages to bypass the HTTP/1.1 6-connection browser limit. |
 | **Visibility Grace Period** | `10s` hidden timer | Client-side delay after `document.visibilityState === 'hidden'` before auto-pausing live streams, avoiding teardown on quick alt-tabs. |
+| **Modal Focus Rule** | `ModalContinuityCoordinator` | Grid ↔ Modal continuity policy: clicking a `live`/`connecting` card opens `hd` live mode (bridging the last frame) while pausing background `grid` streams; closing a live modal resumes paused `grid` streams and keeps the modal camera live in `grid` unless explicitly stopped. |
+| **Fullscreen Video Viewer** | `FullscreenViewerController` | Hybrid fullscreen viewer launched from `#media-dialog` or a card's quick-fullscreen button, using native Fullscreen API + `screen.orientation.lock('landscape')` or a 90°-rotated portrait CSS fallback (iOS Safari) with auto-hiding HUD controls and aligned `Live YOLO Overlay` `<canvas>`. |
 
 ---
 

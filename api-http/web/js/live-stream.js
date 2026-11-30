@@ -656,3 +656,215 @@ export class ModalContinuityCoordinator {
     }
   }
 }
+
+export const HUD_AUTO_HIDE_MS = 3000;
+
+/**
+ * Coordinates hybrid native Fullscreen API + screen.orientation.lock('landscape')
+ * with a CSS 90-degree-rotated landscape fallback for browsers without Fullscreen
+ * API support (such as iOS Safari), plus auto-hiding floating HUD controls.
+ */
+export class FullscreenViewerController {
+  constructor(options = {}) {
+    this.isFullscreenSupported =
+      options.isFullscreenSupported ||
+      (() => typeof document !== 'undefined' && Boolean(document.fullscreenEnabled));
+    this.requestFullscreen =
+      options.requestFullscreen ||
+      ((el) => (el?.requestFullscreen ? el.requestFullscreen() : Promise.reject(new Error('Unsupported'))));
+    this.exitFullscreen =
+      options.exitFullscreen ||
+      (() => (typeof document !== 'undefined' && document.exitFullscreen ? document.exitFullscreen() : Promise.resolve()));
+    this.getFullscreenElement =
+      options.getFullscreenElement ||
+      (() => (typeof document !== 'undefined' ? document.fullscreenElement || null : null));
+    this.shouldLockOrientation =
+      options.shouldLockOrientation ||
+      (() => {
+        if (typeof window === 'undefined') return false;
+        const coarse = window.matchMedia?.('(pointer: coarse)')?.matches;
+        return Boolean(coarse || Math.min(window.innerWidth, window.innerHeight) <= 900);
+      });
+    this.lockOrientation =
+      options.lockOrientation ||
+      ((mode) => globalThis.screen?.orientation?.lock?.(mode) || Promise.resolve());
+    this.unlockOrientation =
+      options.unlockOrientation ||
+      (() => {
+        try {
+          globalThis.screen?.orientation?.unlock?.();
+        } catch {
+          // Ignore unsupported unlock errors.
+        }
+      });
+    this.isPortraitViewport =
+      options.isPortraitViewport ||
+      (() => (typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false));
+    this.setScrollLock = options.setScrollLock || (() => {});
+    this.onStateChange = options.onStateChange || (() => {});
+    this.onExternalExit = options.onExternalExit || (() => {});
+    this.hudHideDelayMs = options.hudHideDelayMs ?? HUD_AUTO_HIDE_MS;
+    this.setTimer = options.setTimer || ((fn, ms) => globalThis.setTimeout(fn, ms));
+    this.clearTimer = options.clearTimer || ((id) => globalThis.clearTimeout(id));
+
+    this.active = false;
+    this.mode = 'none';
+    this.rotated = false;
+    this.hudVisible = true;
+    this.origin = 'modal';
+    this.liveState = 'snapshot';
+    this.#hudTimer = null;
+  }
+
+  #hudTimer;
+
+  getState() {
+    return {
+      active: this.active,
+      mode: this.mode,
+      rotated: this.rotated,
+      hudVisible: this.hudVisible,
+      origin: this.origin,
+    };
+  }
+
+  async enter({ element, origin = 'modal', liveState = 'snapshot' } = {}) {
+    this.origin = origin;
+    this.liveState = liveState;
+
+    let enteredNative = false;
+    if (element && this.isFullscreenSupported()) {
+      try {
+        await this.requestFullscreen(element);
+        enteredNative = true;
+      } catch {
+        enteredNative = false;
+      }
+    }
+
+    this.active = true;
+    this.hudVisible = true;
+
+    if (enteredNative) {
+      this.mode = 'native';
+      this.rotated = false;
+      if (this.shouldLockOrientation()) {
+        try {
+          await this.lockOrientation('landscape');
+        } catch {
+          // Ignore rejected orientation lock (e.g. desktop or unsupported device).
+        }
+      }
+    } else {
+      this.mode = 'css';
+      this.setScrollLock(true);
+      this.rotated = Boolean(this.isPortraitViewport());
+    }
+
+    this.#syncHudTimer();
+    const snapshot = this.getState();
+    this.onStateChange(snapshot);
+    return snapshot;
+  }
+
+  async exit({ fromFullscreenChange = false } = {}) {
+    if (!this.active) {
+      return { exited: false, origin: this.origin };
+    }
+
+    this.#cancelHudTimer();
+    const prevMode = this.mode;
+    const prevOrigin = this.origin;
+
+    this.active = false;
+    this.mode = 'none';
+    this.rotated = false;
+    this.hudVisible = true;
+
+    if (prevMode === 'native') {
+      try {
+        this.unlockOrientation();
+      } catch {
+        // Ignore unsupported unlock errors.
+      }
+      if (!fromFullscreenChange && this.getFullscreenElement()) {
+        try {
+          await this.exitFullscreen();
+        } catch {
+          // Ignore exit errors.
+        }
+      }
+    } else if (prevMode === 'css') {
+      this.setScrollLock(false);
+    }
+
+    this.onStateChange(this.getState());
+    return { exited: true, origin: prevOrigin };
+  }
+
+  handleFullscreenChange() {
+    if (this.active && this.mode === 'native' && !this.getFullscreenElement()) {
+      const origin = this.origin;
+      this.exit({ fromFullscreenChange: true });
+      this.onExternalExit({ origin });
+    }
+  }
+
+  handleViewportResize() {
+    if (this.active && this.mode === 'css') {
+      const nextRotated = Boolean(this.isPortraitViewport());
+      if (nextRotated !== this.rotated) {
+        this.rotated = nextRotated;
+        this.onStateChange(this.getState());
+      }
+    }
+  }
+
+  setLiveState(liveState) {
+    this.liveState = liveState;
+    if (!this.active) return;
+
+    if (liveState === 'live') {
+      this.#syncHudTimer();
+    } else {
+      this.#cancelHudTimer();
+      if (!this.hudVisible) {
+        this.hudVisible = true;
+        this.onStateChange(this.getState());
+      }
+    }
+  }
+
+  notifyHudInteraction() {
+    if (!this.active) return;
+    let changed = false;
+    if (!this.hudVisible) {
+      this.hudVisible = true;
+      changed = true;
+    }
+    this.#syncHudTimer();
+    if (changed) {
+      this.onStateChange(this.getState());
+    }
+  }
+
+  #syncHudTimer() {
+    this.#cancelHudTimer();
+    if (this.active && this.liveState === 'live' && this.hudVisible) {
+      this.#hudTimer = this.setTimer(() => {
+        this.#hudTimer = null;
+        if (this.active && this.liveState === 'live' && this.hudVisible) {
+          this.hudVisible = false;
+          this.onStateChange(this.getState());
+        }
+      }, this.hudHideDelayMs);
+    }
+  }
+
+  #cancelHudTimer() {
+    if (this.#hudTimer !== null) {
+      this.clearTimer(this.#hudTimer);
+      this.#hudTimer = null;
+    }
+  }
+}

@@ -1,0 +1,239 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { FullscreenViewerController } from '../web/js/live-stream.js';
+
+function createFakeTimers() {
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimer(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    runAll() {
+      for (const [id, entry] of Array.from(timers.entries())) {
+        timers.delete(id);
+        entry.fn();
+      }
+    },
+    pendingCount() {
+      return timers.size;
+    },
+  };
+}
+
+function createHarness(overrides = {}) {
+  const events = [];
+  const stateSnapshots = [];
+  const timers = createFakeTimers();
+  let fullscreenEl = null;
+  let portrait = overrides.portrait ?? true;
+
+  const targetEl = { id: 'viewport' };
+
+  const controller = new FullscreenViewerController({
+    isFullscreenSupported: overrides.isFullscreenSupported ?? (() => true),
+    requestFullscreen:
+      overrides.requestFullscreen ??
+      (async (el) => {
+        events.push(`requestFullscreen:${el.id}`);
+        fullscreenEl = el;
+      }),
+    exitFullscreen:
+      overrides.exitFullscreen ??
+      (async () => {
+        events.push('exitFullscreen');
+        fullscreenEl = null;
+      }),
+    getFullscreenElement: overrides.getFullscreenElement ?? (() => fullscreenEl),
+    shouldLockOrientation: overrides.shouldLockOrientation ?? (() => true),
+    lockOrientation:
+      overrides.lockOrientation ??
+      (async (mode) => {
+        events.push(`lockOrientation:${mode}`);
+      }),
+    unlockOrientation:
+      overrides.unlockOrientation ??
+      (() => {
+        events.push('unlockOrientation');
+      }),
+    isPortraitViewport: () => portrait,
+    setScrollLock: (locked) => {
+      events.push(`scrollLock:${locked}`);
+    },
+    onStateChange: (state) => {
+      stateSnapshots.push({ ...state });
+    },
+    onExternalExit: ({ origin }) => {
+      events.push(`externalExit:${origin}`);
+    },
+    hudHideDelayMs: overrides.hudHideDelayMs ?? 3000,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  return {
+    controller,
+    events,
+    stateSnapshots,
+    timers,
+    targetEl,
+    setPortrait(val) {
+      portrait = val;
+    },
+    simulateExternalFullscreenExit() {
+      fullscreenEl = null;
+      controller.handleFullscreenChange();
+    },
+  };
+}
+
+test('enters native fullscreen, locks landscape on small/coarse viewport, and unlocks on exit', async () => {
+  const { controller, events, targetEl } = createHarness({
+    lockOrientation: async (mode) => {
+      events.push(`lockOrientation:${mode}`);
+      throw new Error('NotSupportedError');
+    },
+  });
+
+  const entered = await controller.enter({
+    element: targetEl,
+    origin: 'modal',
+    liveState: 'snapshot',
+  });
+
+  assert.equal(entered.active, true);
+  assert.equal(entered.mode, 'native');
+  assert.equal(entered.rotated, false);
+  assert.equal(entered.origin, 'modal');
+  assert.deepEqual(events, ['requestFullscreen:viewport', 'lockOrientation:landscape']);
+
+  events.length = 0;
+  const exited = await controller.exit();
+  assert.deepEqual(exited, { exited: true, origin: 'modal' });
+  assert.equal(controller.active, false);
+  assert.equal(controller.mode, 'none');
+  assert.deepEqual(events, ['unlockOrientation', 'exitFullscreen']);
+});
+
+test('skips orientation lock on desktop viewports', async () => {
+  const { controller, events, targetEl } = createHarness({
+    shouldLockOrientation: () => false,
+  });
+
+  await controller.enter({ element: targetEl, origin: 'modal', liveState: 'snapshot' });
+  assert.deepEqual(events, ['requestFullscreen:viewport']);
+});
+
+test('syncs cleanly on external fullscreenchange exit (Escape / OS back) with origin', async () => {
+  const { controller, events, targetEl, simulateExternalFullscreenExit } = createHarness();
+
+  await controller.enter({
+    element: targetEl,
+    origin: 'card-fullscreen',
+    liveState: 'live',
+  });
+  events.length = 0;
+
+  simulateExternalFullscreenExit();
+
+  assert.equal(controller.active, false);
+  assert.equal(controller.mode, 'none');
+  assert.deepEqual(events, ['unlockOrientation', 'externalExit:card-fullscreen']);
+});
+
+test('falls back to CSS fullscreen with 90deg portrait rotation when Fullscreen API is unavailable or rejected', async () => {
+  const { controller, events, targetEl, setPortrait } = createHarness({
+    isFullscreenSupported: () => false,
+    portrait: true,
+  });
+
+  const entered = await controller.enter({
+    element: targetEl,
+    origin: 'card-fullscreen',
+    liveState: 'live',
+  });
+
+  assert.equal(entered.active, true);
+  assert.equal(entered.mode, 'css');
+  assert.equal(entered.rotated, true);
+  assert.deepEqual(events, ['scrollLock:true']);
+
+  // Physical rotation to landscape resets rotation to 0deg
+  setPortrait(false);
+  controller.handleViewportResize();
+  assert.equal(controller.rotated, false);
+
+  // Rotating back to portrait re-applies 90deg rotation
+  setPortrait(true);
+  controller.handleViewportResize();
+  assert.equal(controller.rotated, true);
+
+  events.length = 0;
+  const exited = await controller.exit();
+  assert.deepEqual(exited, { exited: true, origin: 'card-fullscreen' });
+  assert.equal(controller.active, false);
+  assert.equal(controller.rotated, false);
+  assert.deepEqual(events, ['scrollLock:false']);
+});
+
+test('falls back to CSS fullscreen when requestFullscreen rejects', async () => {
+  const { controller, events, targetEl } = createHarness({
+    isFullscreenSupported: () => true,
+    requestFullscreen: async () => {
+      throw new Error('Fullscreen disallowed');
+    },
+    portrait: false,
+  });
+
+  const entered = await controller.enter({
+    element: targetEl,
+    origin: 'modal',
+    liveState: 'snapshot',
+  });
+
+  assert.equal(entered.active, true);
+  assert.equal(entered.mode, 'css');
+  assert.equal(entered.rotated, false);
+  assert.deepEqual(events, ['scrollLock:true']);
+});
+
+test('auto-hides HUD after 3s during live playback, reveals on interaction, and stays visible in non-live states', async () => {
+  const { controller, timers, targetEl } = createHarness({ hudHideDelayMs: 3000 });
+
+  // Snapshot mode: HUD stays visible, no timer scheduled
+  await controller.enter({ element: targetEl, origin: 'modal', liveState: 'snapshot' });
+  assert.equal(controller.hudVisible, true);
+  assert.equal(timers.pendingCount(), 0);
+
+  // Transition to live: HUD timer starts and hides HUD after 3s
+  controller.setLiveState('live');
+  assert.equal(controller.hudVisible, true);
+  assert.equal(timers.pendingCount(), 1);
+  timers.runAll();
+  assert.equal(controller.hudVisible, false);
+
+  // Tap / pointer / focus reveals HUD and restarts timer
+  controller.notifyHudInteraction();
+  assert.equal(controller.hudVisible, true);
+  assert.equal(timers.pendingCount(), 1);
+
+  // Error or stopped state cancels timer and keeps HUD visible
+  timers.runAll();
+  assert.equal(controller.hudVisible, false);
+  controller.setLiveState('error');
+  assert.equal(controller.hudVisible, true);
+  assert.equal(timers.pendingCount(), 0);
+});
+
+test('exit() is a no-op when fullscreen is inactive', async () => {
+  const { controller, events } = createHarness();
+  const res = await controller.exit();
+  assert.deepEqual(res, { exited: false, origin: 'modal' });
+  assert.deepEqual(events, []);
+});
+
