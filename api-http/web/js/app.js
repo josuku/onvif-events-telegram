@@ -101,6 +101,7 @@ class App {
 
     // Listen for auth failure events from ApiClient
     window.addEventListener('auth:required', () => {
+      this.camerasComp.stopAllLive();
       loginError.classList.add('hidden');
       loginDialog.showModal();
     });
@@ -125,6 +126,7 @@ class App {
     });
 
     logoutBtn?.addEventListener('click', async () => {
+      this.camerasComp.stopAllLive();
       await api.logout();
       this.showToast('Logged out successfully', 'info');
       loginDialog.showModal();

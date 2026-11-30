@@ -1,0 +1,390 @@
+/**
+ * Multiplexed binary WebSocket client for live RTSP JPEG streaming.
+ *
+ * Wire protocol:
+ * - Client -> Server (JSON):
+ *   - {"type":"play","camera_id":1,"quality":"grid"|"hd","yolo":false}
+ *   - {"type":"stop","camera_id":1,"quality":"grid"|"hd"}
+ *   - {"type":"stop_all"}
+ *   - {"type":"set_yolo","camera_id":1,"quality":"grid"|"hd","enabled":true}
+ * - Server -> Client (Binary):
+ *   - Bytes 0..8: camera_id (u64 big-endian)
+ *   - Byte  8:    quality (u8: 0 = "grid", 1 = "hd")
+ *   - Bytes 9..:  raw JPEG payload
+ * - Server -> Client (JSON):
+ *   - {"type":"status","camera_id":1,"quality":"grid"|"hd","state":"connecting"|"streaming"|"stopped"|"error","message":"..."}
+ *   - {"type":"detections","camera_id":1,"objects":[...]}
+ */
+
+export const STREAM_QUALITY = Object.freeze({
+  GRID: 'grid',
+  HD: 'hd',
+});
+
+export function streamKey(cameraId, quality = STREAM_QUALITY.GRID) {
+  return `${cameraId}:${quality}`;
+}
+
+/**
+ * Decode a 9-byte big-endian binary video frame into { cameraId, quality, blob }.
+ * @param {ArrayBuffer} buffer
+ * @returns {{ cameraId: number, quality: 'grid' | 'hd', blob: Blob } | null}
+ */
+export function decodeBinaryFrame(buffer) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 9) {
+    return null;
+  }
+
+  const view = new DataView(buffer);
+  const cameraId = Number(view.getBigUint64(0, false));
+  const qualityByte = view.getUint8(8);
+  const quality = qualityByte === 1 ? STREAM_QUALITY.HD : STREAM_QUALITY.GRID;
+  const blob = new Blob([buffer.slice(9)], { type: 'image/jpeg' });
+
+  return { cameraId, quality, blob };
+}
+
+const imageBlobState = new WeakMap();
+
+/**
+ * Render a JPEG Blob onto an <img> element and revoke the previous Object URL
+ * once the new frame has loaded, keeping browser memory flat without flicker.
+ * @param {HTMLImageElement} imgEl
+ * @param {Blob} blob
+ */
+export function renderBlobToImage(imgEl, blob) {
+  if (!imgEl || !blob) return;
+
+  let state = imageBlobState.get(imgEl);
+  if (!state) {
+    state = { activeUrl: null, pendingUrl: null };
+    imageBlobState.set(imgEl, state);
+  }
+
+  if (state.pendingUrl) {
+    URL.revokeObjectURL(state.pendingUrl);
+    state.pendingUrl = null;
+  }
+
+  const nextUrl = URL.createObjectURL(blob);
+  state.pendingUrl = nextUrl;
+
+  const onLoad = () => {
+    imgEl.removeEventListener('load', onLoad);
+    imgEl.removeEventListener('error', onError);
+    if (state.activeUrl && state.activeUrl !== nextUrl) {
+      URL.revokeObjectURL(state.activeUrl);
+    }
+    state.activeUrl = nextUrl;
+    if (state.pendingUrl === nextUrl) {
+      state.pendingUrl = null;
+    }
+  };
+
+  const onError = () => {
+    imgEl.removeEventListener('load', onLoad);
+    imgEl.removeEventListener('error', onError);
+    if (state.pendingUrl === nextUrl) {
+      state.pendingUrl = null;
+    }
+    URL.revokeObjectURL(nextUrl);
+  };
+
+  imgEl.addEventListener('load', onLoad);
+  imgEl.addEventListener('error', onError);
+  imgEl.src = nextUrl;
+}
+
+/**
+ * Revoke any active or pending Object URLs associated with an <img> element.
+ * @param {HTMLImageElement} imgEl
+ */
+export function revokeImageBlobUrl(imgEl) {
+  if (!imgEl) return;
+  const state = imageBlobState.get(imgEl);
+  if (!state) return;
+
+  if (state.activeUrl) {
+    URL.revokeObjectURL(state.activeUrl);
+    state.activeUrl = null;
+  }
+  if (state.pendingUrl) {
+    URL.revokeObjectURL(state.pendingUrl);
+    state.pendingUrl = null;
+  }
+}
+
+export class LiveStreamClient extends EventTarget {
+  /**
+   * @param {Object} [options]
+   * @param {() => string | null} [options.getToken]
+   * @param {() => string} [options.buildUrl]
+   * @param {number} [options.baseBackoffMs=500]
+   * @param {number} [options.maxBackoffMs=10000]
+   */
+  constructor(options = {}) {
+    super();
+    this.getToken = options.getToken || (() => localStorage.getItem('oet_auth_token'));
+    this.buildUrl = options.buildUrl || (() => this.#defaultWsUrl());
+    this.baseBackoffMs = options.baseBackoffMs ?? 500;
+    this.maxBackoffMs = options.maxBackoffMs ?? 10000;
+
+    /** @type {Map<string, { cameraId: number, quality: string, yolo: boolean }>} */
+    this.activeStreams = new Map();
+
+    /** @type {WebSocket | null} */
+    this.ws = null;
+    this.#reconnectAttempt = 0;
+    this.#reconnectTimer = null;
+    this.#intentionalClose = false;
+  }
+
+  #reconnectAttempt;
+  #reconnectTimer;
+  #intentionalClose;
+
+  #defaultWsUrl() {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = new URL('/api/v1/stream/ws', `${proto}//${window.location.host}`);
+    const token = this.getToken?.();
+    if (token) {
+      url.searchParams.set('token', token);
+    }
+    return url.toString();
+  }
+
+  /**
+   * Start or reuse a live stream subscription for (cameraId, quality).
+   * Connects the WebSocket lazily on the first play request.
+   */
+  play(cameraId, quality = STREAM_QUALITY.GRID, { yolo = false } = {}) {
+    const key = streamKey(cameraId, quality);
+    this.activeStreams.set(key, {
+      cameraId: Number(cameraId),
+      quality,
+      yolo: Boolean(yolo),
+    });
+
+    this.#ensureConnected();
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.#sendJson({
+        type: 'play',
+        camera_id: Number(cameraId),
+        quality,
+        yolo: Boolean(yolo),
+      });
+    }
+  }
+
+  /**
+   * Stop a single stream subscription and close the WebSocket if none remain.
+   */
+  stop(cameraId, quality = STREAM_QUALITY.GRID) {
+    const key = streamKey(cameraId, quality);
+    const existed = this.activeStreams.delete(key);
+
+    if (existed && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.#sendJson({
+        type: 'stop',
+        camera_id: Number(cameraId),
+        quality,
+      });
+    }
+
+    if (this.activeStreams.size === 0) {
+      this.close();
+    }
+  }
+
+  /**
+   * Stop all active stream subscriptions and close the WebSocket cleanly.
+   */
+  stopAll() {
+    if (this.activeStreams.size === 0 && !this.ws) {
+      return;
+    }
+
+    this.activeStreams.clear();
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.#sendJson({ type: 'stop_all' });
+    }
+    this.close();
+  }
+
+  /**
+   * Toggle Live YOLO detections for an active stream.
+   */
+  setYolo(cameraId, quality = STREAM_QUALITY.HD, enabled = false) {
+    const key = streamKey(cameraId, quality);
+    const entry = this.activeStreams.get(key);
+    if (entry) {
+      entry.yolo = Boolean(enabled);
+    }
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.#sendJson({
+        type: 'set_yolo',
+        camera_id: Number(cameraId),
+        quality,
+        enabled: Boolean(enabled),
+      });
+    }
+  }
+
+  isActive(cameraId, quality = STREAM_QUALITY.GRID) {
+    return this.activeStreams.has(streamKey(cameraId, quality));
+  }
+
+  getActiveStreams() {
+    return Array.from(this.activeStreams.values(), (s) => ({ ...s }));
+  }
+
+  hasActiveStreams() {
+    return this.activeStreams.size > 0;
+  }
+
+  /**
+   * Close the WebSocket connection and cancel any pending reconnect timer.
+   */
+  close() {
+    this.#clearReconnectTimer();
+    this.#reconnectAttempt = 0;
+
+    if (this.ws) {
+      this.#intentionalClose = true;
+      const socket = this.ws;
+      this.ws = null;
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close(1000, 'Client closed');
+      }
+    }
+  }
+
+  #ensureConnected() {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    this.#clearReconnectTimer();
+    this.#intentionalClose = false;
+
+    const url = this.buildUrl();
+    const socket = new WebSocket(url);
+    socket.binaryType = 'arraybuffer';
+    this.ws = socket;
+
+    socket.addEventListener('open', () => {
+      if (this.ws !== socket) return;
+      this.#reconnectAttempt = 0;
+      this.dispatchEvent(new CustomEvent('ws:open'));
+
+      for (const stream of this.activeStreams.values()) {
+        this.#sendJson({
+          type: 'play',
+          camera_id: stream.cameraId,
+          quality: stream.quality,
+          yolo: stream.yolo,
+        });
+      }
+    });
+
+    socket.addEventListener('message', async (event) => {
+      if (this.ws !== socket) return;
+
+      if (event.data instanceof ArrayBuffer) {
+        this.#handleBinary(event.data);
+      } else if (event.data instanceof Blob) {
+        const buffer = await event.data.arrayBuffer();
+        this.#handleBinary(buffer);
+      } else if (typeof event.data === 'string') {
+        this.#handleText(event.data);
+      }
+    });
+
+    socket.addEventListener('close', (event) => {
+      if (this.ws === socket) {
+        this.ws = null;
+      }
+
+      const wasIntentional = this.#intentionalClose;
+      this.#intentionalClose = false;
+
+      this.dispatchEvent(new CustomEvent('ws:close', {
+        detail: { code: event.code, reason: event.reason, intentional: wasIntentional },
+      }));
+
+      if (!wasIntentional && this.activeStreams.size > 0) {
+        this.#scheduleReconnect();
+      }
+    });
+
+    socket.addEventListener('error', () => {
+      if (this.ws !== socket) return;
+      this.dispatchEvent(new CustomEvent('ws:error'));
+    });
+  }
+
+  #scheduleReconnect() {
+    this.#clearReconnectTimer();
+    const delay = Math.min(
+      this.maxBackoffMs,
+      this.baseBackoffMs * Math.pow(2, this.#reconnectAttempt)
+    );
+    this.#reconnectAttempt += 1;
+
+    for (const stream of this.activeStreams.values()) {
+      this.dispatchEvent(new CustomEvent('stream:status', {
+        detail: {
+          type: 'status',
+          camera_id: stream.cameraId,
+          quality: stream.quality,
+          state: 'connecting',
+          message: `Connection lost. Reconnecting in ${Math.round(delay / 100) / 10}s...`,
+        },
+      }));
+    }
+
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = null;
+      if (this.activeStreams.size > 0) {
+        this.#ensureConnected();
+      }
+    }, delay);
+  }
+
+  #clearReconnectTimer() {
+    if (this.#reconnectTimer !== null) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
+  }
+
+  #sendJson(payload) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  #handleBinary(buffer) {
+    const decoded = decodeBinaryFrame(buffer);
+    if (!decoded) return;
+    this.dispatchEvent(new CustomEvent('stream:frame', { detail: decoded }));
+  }
+
+  #handleText(text) {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'status') {
+      this.dispatchEvent(new CustomEvent('stream:status', { detail: msg }));
+    } else if (msg.type === 'detections') {
+      this.dispatchEvent(new CustomEvent('stream:detections', { detail: msg }));
+    }
+  }
+}
