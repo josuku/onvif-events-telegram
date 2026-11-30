@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import {
   AutoPauseController,
   LiveStreamClient,
+  ModalContinuityCoordinator,
   STREAM_QUALITY,
   computeLiveAllState,
   renderBlobToImage,
@@ -15,10 +16,9 @@ export class CamerasComponent {
     this.activeCameraId = null;
     this.activeBlobUrl = null;
     this.cardStates = new Map();
+    this.lastGridBlobs = new Map();
     this.modalLiveState = { state: 'snapshot', message: '' };
     this.modalLiveYoloEnabled = false;
-    this.pausedGridStreams = [];
-    this.modalGridPaused = false;
     this.externalPauseActive = false;
 
     this.liveStream = new LiveStreamClient({
@@ -30,6 +30,35 @@ export class CamerasComponent {
       getActiveGridCameraIds: () => this.getActiveGridCameraIds(),
       pauseAll: () => this.stopAllLive(),
       resumeCameras: (cameraIds) => this.resumeGridLive(cameraIds),
+    });
+
+    this.continuity = new ModalContinuityCoordinator({
+      getCardState: (cameraId) => this.getCardState(cameraId).state,
+      getActiveGridStreams: () =>
+        this.liveStream
+          .getActiveStreams()
+          .filter((s) => s.quality === STREAM_QUALITY.GRID),
+      startModalHd: (cameraId) => {
+        this.liveStream.play(Number(cameraId), STREAM_QUALITY.HD, { yolo: false });
+      },
+      stopModalHd: (cameraId) => {
+        this.liveStream.stop(Number(cameraId), STREAM_QUALITY.HD);
+      },
+      pauseGridStream: (cameraId) => {
+        this.liveStream.stop(Number(cameraId), STREAM_QUALITY.GRID);
+        this.resetCardToSnapshot(cameraId);
+      },
+      startGridStream: (cameraId, opts) => {
+        const loadedIds = new Set(this.cameras.map((c) => Number(c.id)));
+        if (loadedIds.has(Number(cameraId))) {
+          this.startCardLive(cameraId, opts);
+        }
+      },
+      canResumeGrid: () => {
+        const isHidden = typeof document !== 'undefined' && Boolean(document.hidden);
+        const notCamerasTab = Boolean(this.app && this.app.currentTab && this.app.currentTab !== 'cameras');
+        return !this.externalPauseActive && !isHidden && !notCamerasTab;
+      },
     });
 
     this.liveAllBtn = document.getElementById('live-all-btn');
@@ -109,7 +138,7 @@ export class CamerasComponent {
       if (this.modalLiveState.state === 'snapshot') {
         this.startModalLive();
       } else {
-        this.stopModalLive({ loadSnapshot: true });
+        this.stopModalLive({ loadSnapshot: true, explicit: true });
       }
     });
 
@@ -140,14 +169,14 @@ export class CamerasComponent {
     });
 
     document.getElementById('dialog-live-fallback-btn')?.addEventListener('click', () => {
-      this.stopModalLive({ loadSnapshot: true });
+      this.stopModalLive({ loadSnapshot: true, explicit: true });
     });
 
     // Dialog Refresh Snapshot button
     document.getElementById('dialog-refresh-snapshot-btn')?.addEventListener('click', () => {
       if (this.activeCameraId) {
-        if (this.modalLiveState.state !== 'snapshot' || this.modalGridPaused) {
-          this.stopModalLive({ loadSnapshot: false });
+        if (this.modalLiveState.state !== 'snapshot' || this.continuity.modalGridPaused) {
+          this.stopModalLive({ loadSnapshot: false, explicit: true });
         }
         this.loadSnapshotInDialog(this.activeCameraId);
       }
@@ -156,8 +185,8 @@ export class CamerasComponent {
     // Dialog Run YOLO Detect button
     document.getElementById('dialog-run-detect-btn')?.addEventListener('click', () => {
       if (this.activeCameraId) {
-        if (this.modalLiveState.state !== 'snapshot' || this.modalGridPaused) {
-          this.stopModalLive({ loadSnapshot: false });
+        if (this.modalLiveState.state !== 'snapshot' || this.continuity.modalGridPaused) {
+          this.stopModalLive({ loadSnapshot: false, explicit: true });
         }
         this.runDetectionInDialog(this.activeCameraId);
       }
@@ -165,9 +194,9 @@ export class CamerasComponent {
 
     // Clean up HD stream, canvas/blob, and restore paused grid streams when dialog closes
     this.mediaDialog?.addEventListener('close', () => {
-      if (this.modalLiveState.state !== 'snapshot' || this.modalGridPaused) {
-        this.stopModalLive({ loadSnapshot: false });
-      }
+      this.continuity.closeModal({ modalState: this.modalLiveState.state });
+      this.modalLiveYoloEnabled = false;
+      this.setModalLiveState('snapshot', '');
       if (this.activeBlobUrl) {
         URL.revokeObjectURL(this.activeBlobUrl);
         this.activeBlobUrl = null;
@@ -207,6 +236,8 @@ export class CamerasComponent {
 
       if (quality !== STREAM_QUALITY.GRID) return;
 
+      this.lastGridBlobs.set(Number(cameraId), blob);
+
       const card = this.gridEl?.querySelector(`[data-camera-id="${cameraId}"]`);
       if (!card) return;
 
@@ -244,7 +275,6 @@ export class CamerasComponent {
         } else if (state === 'stopped') {
           if (this.modalLiveState.state !== 'error' && this.modalLiveState.state !== 'snapshot') {
             this.setModalLiveState('snapshot', '');
-            this.restorePausedGridStreams();
           }
         }
         return;
@@ -382,6 +412,7 @@ export class CamerasComponent {
 
   resetCardToSnapshot(cameraId) {
     const id = Number(cameraId);
+    this.lastGridBlobs.delete(id);
     const card = this.gridEl?.querySelector(`[data-camera-id="${id}"]`);
     if (card) {
       const img = card.querySelector('.camera-preview-img');
@@ -397,8 +428,8 @@ export class CamerasComponent {
   }
 
   stopAllLive() {
-    this.pausedGridStreams = [];
-    this.modalGridPaused = false;
+    this.continuity.reset();
+    this.lastGridBlobs.clear();
     this.modalLiveYoloEnabled = false;
     this.setModalLiveState('snapshot', '');
     this.clearCanvas();
@@ -546,41 +577,8 @@ export class CamerasComponent {
     label.textContent = enabled ? 'Live YOLO: ON' : 'Live YOLO: OFF';
   }
 
-  pauseGridStreamsForModal() {
-    if (this.modalGridPaused) return;
-    const activeGrid = this.liveStream
-      .getActiveStreams()
-      .filter((s) => s.quality === STREAM_QUALITY.GRID);
-    this.pausedGridStreams = activeGrid.map((s) => ({ ...s }));
-    this.modalGridPaused = true;
-
-    for (const s of activeGrid) {
-      this.liveStream.stop(s.cameraId, STREAM_QUALITY.GRID);
-      this.resetCardToSnapshot(s.cameraId);
-    }
-  }
-
-  restorePausedGridStreams() {
-    const toRestore = this.pausedGridStreams;
-    this.pausedGridStreams = [];
-    this.modalGridPaused = false;
-
-    if (!toRestore.length) return;
-
-    const isHidden = typeof document !== 'undefined' && Boolean(document.hidden);
-    const notCamerasTab = Boolean(this.app && this.app.currentTab && this.app.currentTab !== 'cameras');
-    if (this.externalPauseActive || isHidden || notCamerasTab) {
-      return;
-    }
-
-    for (const s of toRestore) {
-      this.startCardLive(s.cameraId, { yolo: s.yolo });
-    }
-  }
-
   startModalLive() {
     if (!this.activeCameraId) return;
-    const id = Number(this.activeCameraId);
 
     this.hideLoading();
     this.clearCanvas();
@@ -591,20 +589,13 @@ export class CamerasComponent {
 
     this.modalLiveYoloEnabled = false;
     this.setModalLiveState('connecting', 'Connecting HD...');
-    // Start HD stream first so an active WebSocket stays open when background grid streams stop.
-    this.liveStream.play(id, STREAM_QUALITY.HD, { yolo: false });
-    this.pauseGridStreamsForModal();
+    this.continuity.startModalLive();
   }
 
-  stopModalLive({ loadSnapshot = true } = {}) {
+  stopModalLive({ loadSnapshot = true, explicit = true } = {}) {
     const id = this.activeCameraId !== null ? Number(this.activeCameraId) : null;
 
-    // Restore grid streams before stopping HD so a shared WebSocket stays open across the handoff.
-    this.restorePausedGridStreams();
-
-    if (id !== null) {
-      this.liveStream.stop(id, STREAM_QUALITY.HD);
-    }
+    this.continuity.stopModalLive({ explicit });
     this.modalLiveYoloEnabled = false;
     revokeImageBlobUrl(this.dialogImg);
     this.clearCanvas();
@@ -690,9 +681,9 @@ export class CamerasComponent {
         this.confirmDeleteCamera(cam);
       });
 
-      // Click on preview image opens dialog
+      // Click on preview image opens dialog (HD live if card is live/connecting, otherwise snapshot)
       card.querySelector('.camera-preview-box')?.addEventListener('click', () => {
-        this.openMediaDialog(cam.id, 'snapshot');
+        this.openMediaDialog(cam.id, 'preview-click');
       });
 
       this.applyCardLiveState(card, cam.id);
@@ -795,26 +786,57 @@ export class CamerasComponent {
     img.src = url;
   }
 
-  async openMediaDialog(cameraId, initialMode = 'snapshot') {
-    if (this.modalLiveState.state !== 'snapshot' || this.modalGridPaused) {
-      this.stopModalLive({ loadSnapshot: false });
+  async openMediaDialog(cameraId, intent = 'snapshot') {
+    if (this.continuity.activeCameraId !== null) {
+      this.continuity.closeModal({ modalState: this.modalLiveState.state });
     }
 
-    this.activeCameraId = Number(cameraId);
-    const camera = this.cameras.find(c => Number(c.id) === Number(cameraId));
+    const id = Number(cameraId);
+    this.activeCameraId = id;
+    const camera = this.cameras.find(c => Number(c.id) === id);
 
-    this.dialogTitle.textContent = camera ? camera.name : `Camera ${cameraId}`;
+    this.dialogTitle.textContent = camera ? camera.name : `Camera ${id}`;
     this.dialogSubtitle.textContent = camera ? camera.address || camera.uri : '';
     this.resultsBar.classList.add('hidden');
     this.clearCanvas();
-    this.setModalLiveState('snapshot', '');
+    this.hideLoading();
 
+    // Capture the card's current visible frame before continuity pauses/resets Grid cards.
+    const bridgeBlob = this.lastGridBlobs.get(id) || null;
+    const cardImgSrc =
+      this.gridEl?.querySelector(`[data-camera-id="${id}"] .camera-preview-img`)?.getAttribute('src') || null;
+
+    const { mode, bridgeFromCard } = this.continuity.openModal({ cameraId: id, intent });
+
+    if (mode === 'hd') {
+      this.modalLiveYoloEnabled = false;
+      this.setModalLiveState('connecting', 'Connecting HD...');
+      if (this.dialogSnapshotTimestamp) {
+        this.dialogSnapshotTimestamp.textContent = 'Connecting HD...';
+      }
+      if (bridgeFromCard) {
+        if (this.activeBlobUrl) {
+          URL.revokeObjectURL(this.activeBlobUrl);
+          this.activeBlobUrl = null;
+        }
+        if (bridgeBlob) {
+          renderBlobToImage(this.dialogImg, bridgeBlob);
+        } else if (cardImgSrc) {
+          revokeImageBlobUrl(this.dialogImg);
+          this.dialogImg.src = cardImgSrc;
+        }
+      }
+      this.mediaDialog.showModal();
+      return;
+    }
+
+    this.setModalLiveState('snapshot', '');
     this.mediaDialog.showModal();
 
-    if (initialMode === 'detect') {
-      await this.runDetectionInDialog(cameraId);
+    if (mode === 'detect') {
+      await this.runDetectionInDialog(id);
     } else {
-      await this.loadSnapshotInDialog(cameraId);
+      await this.loadSnapshotInDialog(id);
     }
   }
 
