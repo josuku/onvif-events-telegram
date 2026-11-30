@@ -526,3 +526,133 @@ export class AutoPauseController {
     }
   }
 }
+
+/**
+ * Coordinates Grid <-> Modal live stream continuity, explicit stop intent,
+ * and WebSocket handoff ordering (start target stream before stopping source).
+ */
+export class ModalContinuityCoordinator {
+  /**
+   * @param {Object} options
+   * @param {(cameraId: number) => string} options.getCardState
+   * @param {() => Array<{ cameraId: number, yolo?: boolean }>} options.getActiveGridStreams
+   * @param {(cameraId: number) => void} options.startModalHd
+   * @param {(cameraId: number) => void} options.stopModalHd
+   * @param {(cameraId: number) => void} options.pauseGridStream
+   * @param {(cameraId: number, opts?: { yolo?: boolean }) => void} options.startGridStream
+   * @param {() => boolean} [options.canResumeGrid]
+   */
+  constructor(options) {
+    this.getCardState = options.getCardState;
+    this.getActiveGridStreams = options.getActiveGridStreams;
+    this.startModalHd = options.startModalHd;
+    this.stopModalHd = options.stopModalHd;
+    this.pauseGridStream = options.pauseGridStream;
+    this.startGridStream = options.startGridStream;
+    this.canResumeGrid = options.canResumeGrid || (() => true);
+
+    this.activeCameraId = null;
+    this.pausedGridStreams = [];
+    this.modalGridPaused = false;
+    this.explicitlyStoppedLive = false;
+    this.launchOrigin = 'modal';
+  }
+
+  openModal({ cameraId, intent = 'preview-click', origin = 'modal' }) {
+    const id = Number(cameraId);
+    this.activeCameraId = id;
+    this.explicitlyStoppedLive = false;
+    this.launchOrigin = origin;
+
+    const cardState = this.getCardState(id);
+    if (intent === 'preview-click' && (cardState === 'live' || cardState === 'connecting')) {
+      this.startModalLive();
+      return { mode: 'hd', bridgeFromCard: true };
+    }
+
+    if (intent === 'detect') {
+      return { mode: 'detect', bridgeFromCard: false };
+    }
+
+    return { mode: 'snapshot', bridgeFromCard: false };
+  }
+
+  startModalLive() {
+    if (this.activeCameraId === null) return;
+    const id = this.activeCameraId;
+    this.explicitlyStoppedLive = false;
+
+    // Start HD before pausing background Grid streams so the WebSocket stays open.
+    this.startModalHd(id);
+    this.#pauseGridStreams();
+  }
+
+  stopModalLive({ explicit = false } = {}) {
+    if (explicit) {
+      this.explicitlyStoppedLive = true;
+    }
+    if (this.activeCameraId !== null) {
+      this.stopModalHd(this.activeCameraId);
+    }
+  }
+
+  closeModal({ modalState = 'snapshot' } = {}) {
+    const id = this.activeCameraId;
+    const restoreList = [];
+    const seen = new Set();
+
+    for (const s of this.pausedGridStreams) {
+      const camId = Number(s.cameraId);
+      if (camId === id && this.explicitlyStoppedLive) {
+        continue;
+      }
+      if (!seen.has(camId)) {
+        seen.add(camId);
+        restoreList.push({ cameraId: camId, yolo: Boolean(s.yolo) });
+      }
+    }
+
+    const modalWasLive = modalState === 'live' || modalState === 'connecting';
+    if (id !== null && modalWasLive && !this.explicitlyStoppedLive && !seen.has(id)) {
+      seen.add(id);
+      restoreList.push({ cameraId: id, yolo: false });
+    }
+
+    this.reset();
+
+    // Start restored Grid streams before stopping HD so the WebSocket stays open.
+    if (this.canResumeGrid()) {
+      for (const s of restoreList) {
+        this.startGridStream(s.cameraId, { yolo: s.yolo });
+      }
+    }
+
+    if (id !== null) {
+      this.stopModalHd(id);
+    }
+
+    return restoreList;
+  }
+
+  reset() {
+    this.pausedGridStreams = [];
+    this.modalGridPaused = false;
+    this.activeCameraId = null;
+    this.explicitlyStoppedLive = false;
+    this.launchOrigin = 'modal';
+  }
+
+  #pauseGridStreams() {
+    if (this.modalGridPaused) return;
+    const activeGrid = this.getActiveGridStreams() || [];
+    this.pausedGridStreams = activeGrid.map((s) => ({
+      cameraId: Number(s.cameraId),
+      yolo: Boolean(s.yolo),
+    }));
+    this.modalGridPaused = true;
+
+    for (const s of this.pausedGridStreams) {
+      this.pauseGridStream(s.cameraId);
+    }
+  }
+}
