@@ -552,16 +552,7 @@ fn spawn_worker_task(
                         }
                     }
                 }
-                _ = shared.viewer_changed.notified() => {
-                    if shared.active_viewers.load(Ordering::SeqCst) == 0 {
-                        if !grace_armed {
-                            grace_sleep.as_mut().reset(tokio::time::Instant::now() + grace_period);
-                            grace_armed = true;
-                        }
-                    } else {
-                        grace_armed = false;
-                    }
-                }
+                _ = shared.viewer_changed.notified() => {}
                 _ = &mut grace_sleep, if grace_armed => {
                     // Lock workers map before checking viewer count so a concurrent subscribe()
                     // cannot attach to a worker that is about to exit.

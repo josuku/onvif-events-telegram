@@ -303,32 +303,12 @@ async fn handle_text_command(
         WsClientCommand::Stop { camera_id, quality } => {
             let key = StreamKey { camera_id, quality };
             if let Some(session) = active_streams.remove(&key) {
-                session.task.abort();
-                send_status_event(
-                    outbound_tx,
-                    StreamStatusEvent {
-                        camera_id,
-                        quality,
-                        state: StreamStatusState::Stopped,
-                        message: None,
-                    },
-                )
-                .await;
+                stop_session_stream(key, session, outbound_tx).await;
             }
         }
         WsClientCommand::StopAll => {
             for (key, session) in active_streams.drain() {
-                session.task.abort();
-                send_status_event(
-                    outbound_tx,
-                    StreamStatusEvent {
-                        camera_id: key.camera_id,
-                        quality: key.quality,
-                        state: StreamStatusState::Stopped,
-                        message: None,
-                    },
-                )
-                .await;
+                stop_session_stream(key, session, outbound_tx).await;
             }
         }
         WsClientCommand::SetYolo {
@@ -344,6 +324,24 @@ async fn handle_text_command(
             }
         }
     }
+}
+
+async fn stop_session_stream(
+    key: StreamKey,
+    session: ActiveStreamSession,
+    outbound_tx: &mpsc::Sender<Message>,
+) {
+    session.task.abort();
+    send_status_event(
+        outbound_tx,
+        StreamStatusEvent {
+            camera_id: key.camera_id,
+            quality: key.quality,
+            state: StreamStatusState::Stopped,
+            message: None,
+        },
+    )
+    .await;
 }
 
 async fn send_status_event(outbound_tx: &mpsc::Sender<Message>, event: StreamStatusEvent) {

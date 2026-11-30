@@ -476,10 +476,6 @@ export class CamerasComponent {
     this.autoPause.handleBeforeUnload();
   }
 
-  setExternalPause(paused) {
-    this.externalPauseActive = Boolean(paused);
-  }
-
   setModalLiveState(state, message = '') {
     this.modalLiveState = { state, message };
     this.applyModalLiveState();
