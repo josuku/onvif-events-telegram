@@ -130,6 +130,11 @@ pub struct RecordingListQuery {
     pub clip_seconds: Option<u64>,
 }
 
+#[derive(Deserialize, Debug, Clone)]
+pub struct StreamQuery {
+    pub quality: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
 pub struct LoginRequest {
     #[schema(example = "admin")]

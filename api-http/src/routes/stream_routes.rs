@@ -1,15 +1,18 @@
 use crate::{
-    dto::{WsClientCommand, WsServerEvent},
+    dto::{GenericMessageResponse, StreamQuery, WsClientCommand, WsServerEvent},
     state::AppState,
 };
 use app_core::CameraId;
 use app_services::{StreamKey, StreamQuality, StreamStatusEvent, StreamStatusState};
 use axum::{
+    Json,
+    body::Body,
     extract::{
-        State, WebSocketUpgrade,
+        Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    response::IntoResponse,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
@@ -32,6 +35,111 @@ pub fn encode_binary_frame(camera_id: CameraId, quality: StreamQuality, jpeg_byt
 
 pub async fn ws_stream(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/cameras/{id}/stream",
+    tag = "Media",
+    params(
+        ("id" = i64, Path, description = "Camera ID"),
+        ("quality" = Option<String>, Query, description = "Stream quality profile ('grid' or 'hd', defaults to 'grid')")
+    ),
+    responses(
+        (status = 200, description = "MJPEG live video stream", content_type = "multipart/x-mixed-replace; boundary=frame"),
+        (status = 400, description = "Invalid stream quality", body = GenericMessageResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 404, description = "Camera not found", body = GenericMessageResponse)
+    )
+)]
+pub async fn get_camera_stream(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<StreamQuery>,
+) -> Result<Response, (StatusCode, Json<GenericMessageResponse>)> {
+    let quality = match query.quality.as_deref() {
+        Some(raw) => raw.parse::<StreamQuality>().map_err(|msg| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: msg,
+                }),
+            )
+        })?,
+        None => StreamQuality::Grid,
+    };
+
+    if let Err(err) = state.camera_service.get_camera(id).await {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(GenericMessageResponse {
+                success: false,
+                message: err.to_string(),
+            }),
+        ));
+    }
+
+    let sub = state
+        .stream_manager
+        .subscribe(id, quality)
+        .await
+        .map_err(|err| {
+            let status = if err.to_string().contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (
+                status,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: err.to_string(),
+                }),
+            )
+        })?;
+
+    let stream = futures_util::stream::unfold(sub, |mut sub| async move {
+        loop {
+            tokio::select! {
+                frame_res = sub.frames.recv() => {
+                    match frame_res {
+                        Ok(jpeg) => {
+                            let header = format!(
+                                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                                jpeg.len()
+                            );
+                            let mut chunk = BytesMut::with_capacity(header.len() + jpeg.len() + 2);
+                            chunk.put_slice(header.as_bytes());
+                            chunk.put_slice(&jpeg);
+                            chunk.put_slice(b"\r\n");
+                            return Some((Ok::<Bytes, std::convert::Infallible>(chunk.freeze()), sub));
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return None,
+                    }
+                }
+                changed = sub.status.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let status = sub.status.borrow().clone();
+                    if matches!(status.state, StreamStatusState::Error | StreamStatusState::Stopped) {
+                        return None;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("multipart/x-mixed-replace; boundary=frame"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    Ok((headers, Body::from_stream(stream)).into_response())
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
@@ -658,7 +766,10 @@ mod tests {
                 if json["type"] == "status" && json["state"] == "error" {
                     assert_eq!(json["camera_id"], 9);
                     let msg = json["message"].as_str().unwrap_or_default();
-                    assert!(msg.contains("No RTSP stream available"), "unexpected message: {msg}");
+                    assert!(
+                        msg.contains("No RTSP stream available"),
+                        "unexpected message: {msg}"
+                    );
                     assert!(!msg.contains("secret_ws_user"));
                     assert!(!msg.contains("secret_ws_pass"));
                     received_error = true;
@@ -667,5 +778,230 @@ mod tests {
             }
         }
         assert!(received_error, "expected JSON status error event");
+    }
+
+    #[tokio::test]
+    async fn test_mjpeg_stream_rejects_unauthenticated_request_when_auth_enabled() {
+        let (state, _) = build_test_state(true).await;
+        let app = create_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/7/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_mjpeg_stream_rejects_invalid_quality_with_400() {
+        let (state, _) = build_test_state(false).await;
+        let app = create_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/7/stream?quality=ultra")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_mjpeg_stream_returns_404_for_unknown_camera() {
+        use http_body_util::BodyExt;
+
+        let (state, _) = build_test_state(false).await;
+        let app = create_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/999/stream?quality=grid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let err: crate::dto::GenericMessageResponse = serde_json::from_slice(&body_bytes).unwrap();
+        assert!(!err.success);
+        assert!(err.message.contains("999"));
+    }
+
+    #[test]
+    fn test_openapi_includes_mjpeg_stream_endpoint() {
+        use utoipa::OpenApi;
+
+        let spec = crate::ApiDoc::openapi();
+        let path_item = spec
+            .paths
+            .paths
+            .get("/api/v1/cameras/{id}/stream")
+            .expect("OpenAPI spec should document /api/v1/cameras/{id}/stream");
+        let get_op = path_item
+            .get
+            .as_ref()
+            .expect("GET operation should be documented");
+        assert!(get_op.responses.responses.contains_key("200"));
+        assert!(get_op.responses.responses.contains_key("400"));
+        assert!(get_op.responses.responses.contains_key("401"));
+        assert!(get_op.responses.responses.contains_key("404"));
+    }
+
+    #[tokio::test]
+    async fn test_mjpeg_stream_delivers_multipart_jpeg_with_token_query() {
+        use http_body_util::BodyExt;
+
+        let (state, _) = build_test_state(true).await;
+        let token = state
+            .auth_service
+            .login(&app_services::LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+        let app = create_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/cameras/7/stream?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("multipart/x-mixed-replace; boundary=frame")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let mut body = response.into_body();
+        let mut collected = Vec::new();
+        let expected_header = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\n";
+        let expected_jpeg = [0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9];
+
+        let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame_res) = body.frame().await {
+                if let Ok(frame) = frame_res
+                    && let Some(data) = frame.data_ref()
+                {
+                    collected.extend_from_slice(data);
+                    if collected
+                        .windows(expected_header.len())
+                        .any(|w| w == expected_header)
+                        && collected
+                            .windows(expected_jpeg.len())
+                            .any(|w| w == expected_jpeg)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        assert!(read_res.is_ok(), "timed out waiting for MJPEG frame");
+        assert!(
+            collected
+                .windows(expected_header.len())
+                .any(|w| w == expected_header),
+            "expected multipart boundary header in MJPEG body"
+        );
+        assert!(
+            collected
+                .windows(expected_jpeg.len())
+                .any(|w| w == expected_jpeg),
+            "expected JPEG payload in MJPEG body"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mjpeg_stream_shares_stream_manager_fanout_with_ws() {
+        use http_body_util::BodyExt;
+
+        let (state, factory) = build_test_state(false).await;
+        let app = create_router(state);
+
+        let mut ws = connect_in_memory_ws(app.clone(), "/api/v1/stream/ws").await;
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"grid"}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut ws_got_frame = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Binary(bytes))) = ws.next().await {
+                assert_eq!(&bytes[..8], &7u64.to_be_bytes());
+                assert_eq!(bytes[8], 0);
+                ws_got_frame = true;
+                break;
+            }
+        }
+        assert!(ws_got_frame, "WS client should receive frame");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/7/stream?quality=grid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut body = response.into_body();
+        let expected_jpeg = [0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9];
+        let mut collected = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(frame_res) = body.frame().await {
+                if let Ok(frame) = frame_res
+                    && let Some(data) = frame.data_ref()
+                {
+                    collected.extend_from_slice(data);
+                    if collected
+                        .windows(expected_jpeg.len())
+                        .any(|w| w == expected_jpeg)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        assert!(read_res.is_ok(), "timed out waiting for MJPEG fan-out frame");
+        assert_eq!(
+            factory.open_calls.load(Ordering::SeqCst),
+            1,
+            "WS and MJPEG clients must share a single FrameSource"
+        );
     }
 }
