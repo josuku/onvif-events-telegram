@@ -11,8 +11,6 @@ import {
 } from '../live-stream.js';
 
 export class CamerasComponent {
-  #fullscreenVisibilityTimer = null;
-
   constructor(app) {
     this.app = app;
     this.cameras = [];
@@ -31,6 +29,7 @@ export class CamerasComponent {
     this.autoPause = new AutoPauseController({
       getCurrentTab: () => this.app.currentTab,
       getActiveGridCameraIds: () => this.getActiveGridCameraIds(),
+      hasActiveSession: () => this.liveStream.hasActiveStreams() || this.fullscreen.active,
       pauseAll: () => this.stopAllLive(),
       resumeCameras: (cameraIds) => this.resumeGridLive(cameraIds),
     });
@@ -163,31 +162,12 @@ export class CamerasComponent {
 
     // Dialog Live / Stop toggle button (HD stream)
     this.dialogLiveToggleBtn?.addEventListener('click', () => {
-      if (!this.activeCameraId) return;
-      if (this.modalLiveState.state === 'snapshot') {
-        this.startModalLive();
-      } else {
-        this.stopModalLive({ loadSnapshot: true, explicit: true });
-      }
+      this.handleLiveToggle();
     });
 
     // Dialog Live YOLO overlay toggle button (OFF by default)
     this.dialogLiveYoloBtn?.addEventListener('click', () => {
-      if (!this.activeCameraId) return;
-      if (this.modalLiveState.state !== 'connecting' && this.modalLiveState.state !== 'live') {
-        return;
-      }
-      this.modalLiveYoloEnabled = !this.modalLiveYoloEnabled;
-      this.liveStream.setYolo(
-        Number(this.activeCameraId),
-        STREAM_QUALITY.HD,
-        this.modalLiveYoloEnabled
-      );
-      this.applyModalLiveYoloState();
-      if (!this.modalLiveYoloEnabled) {
-        this.clearCanvas();
-        this.resultsBar?.classList.add('hidden');
-      }
+      this.handleLiveYoloToggle();
     });
 
     // Dialog Live error banner actions
@@ -203,12 +183,7 @@ export class CamerasComponent {
 
     // Dialog Refresh Snapshot button
     document.getElementById('dialog-refresh-snapshot-btn')?.addEventListener('click', () => {
-      if (this.activeCameraId) {
-        if (this.modalLiveState.state !== 'snapshot' || this.continuity.modalGridPaused) {
-          this.stopModalLive({ loadSnapshot: false, explicit: true });
-        }
-        this.loadSnapshotInDialog(this.activeCameraId);
-      }
+      this.handleRefreshSnapshot();
     });
 
     // Dialog Run YOLO Detect button
@@ -235,19 +210,19 @@ export class CamerasComponent {
 
     this.fullscreenLiveToggleBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.dialogLiveToggleBtn?.click();
+      this.handleLiveToggle();
       this.fullscreen.notifyHudInteraction();
     });
 
     this.fullscreenLiveYoloBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.dialogLiveYoloBtn?.click();
+      this.handleLiveYoloToggle();
       this.fullscreen.notifyHudInteraction();
     });
 
     this.fullscreenRefreshSnapshotBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
-      document.getElementById('dialog-refresh-snapshot-btn')?.click();
+      this.handleRefreshSnapshot();
       this.fullscreen.notifyHudInteraction();
     });
 
@@ -594,22 +569,6 @@ export class CamerasComponent {
 
   handleVisibilityChange(visibilityState) {
     this.autoPause.handleVisibilityChange(visibilityState);
-
-    if (visibilityState === 'hidden') {
-      if (this.fullscreen.active && !this.#fullscreenVisibilityTimer) {
-        this.#fullscreenVisibilityTimer = setTimeout(() => {
-          this.#fullscreenVisibilityTimer = null;
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && this.fullscreen.active) {
-            this.stopAllLive();
-          }
-        }, this.autoPause.graceMs);
-      }
-    } else if (visibilityState === 'visible') {
-      if (this.#fullscreenVisibilityTimer) {
-        clearTimeout(this.#fullscreenVisibilityTimer);
-        this.#fullscreenVisibilityTimer = null;
-      }
-    }
   }
 
   handleTabLeave() {
@@ -673,31 +632,31 @@ export class CamerasComponent {
   }
 
   applyModalLiveYoloState() {
-    const btn = this.dialogLiveYoloBtn;
-    const label = this.dialogLiveYoloLabel;
-    if (!btn || !label) return;
-
     const liveActive =
       this.modalLiveState.state === 'connecting' || this.modalLiveState.state === 'live';
 
-    btn.classList.toggle('hidden', !liveActive);
     if (!liveActive) {
       this.modalLiveYoloEnabled = false;
     }
 
     const enabled = liveActive && this.modalLiveYoloEnabled;
+    this.syncYoloToggleButton(this.dialogLiveYoloBtn, this.dialogLiveYoloLabel, {
+      visible: liveActive,
+      enabled,
+    });
+    this.syncYoloToggleButton(this.fullscreenLiveYoloBtn, this.fullscreenLiveYoloLabel, {
+      visible: liveActive,
+      enabled,
+    });
+  }
+
+  syncYoloToggleButton(btn, label, { visible, enabled }) {
+    if (!btn || !label) return;
+    btn.classList.toggle('hidden', !visible);
     btn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
     btn.classList.toggle('btn-primary', enabled);
     btn.classList.toggle('btn-secondary', !enabled);
     label.textContent = enabled ? 'Live YOLO: ON' : 'Live YOLO: OFF';
-
-    if (this.fullscreenLiveYoloBtn && this.fullscreenLiveYoloLabel) {
-      this.fullscreenLiveYoloBtn.classList.toggle('hidden', !liveActive);
-      this.fullscreenLiveYoloBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
-      this.fullscreenLiveYoloBtn.classList.toggle('btn-primary', enabled);
-      this.fullscreenLiveYoloBtn.classList.toggle('btn-secondary', !enabled);
-      this.fullscreenLiveYoloLabel.textContent = enabled ? 'Live YOLO: ON' : 'Live YOLO: OFF';
-    }
   }
 
   syncFullscreenHudState() {
@@ -759,9 +718,50 @@ export class CamerasComponent {
     }
   }
 
+  handleLiveToggle() {
+    if (!this.activeCameraId) return;
+    if (this.modalLiveState.state === 'snapshot') {
+      this.startModalLive();
+    } else {
+      this.stopModalLive({ loadSnapshot: true, explicit: true });
+    }
+  }
+
+  handleLiveYoloToggle() {
+    if (!this.activeCameraId) return;
+    if (this.modalLiveState.state !== 'connecting' && this.modalLiveState.state !== 'live') {
+      return;
+    }
+    this.modalLiveYoloEnabled = !this.modalLiveYoloEnabled;
+    this.liveStream.setYolo(
+      Number(this.activeCameraId),
+      STREAM_QUALITY.HD,
+      this.modalLiveYoloEnabled
+    );
+    this.applyModalLiveYoloState();
+    if (!this.modalLiveYoloEnabled) {
+      this.clearCanvas();
+      this.resultsBar?.classList.add('hidden');
+    }
+  }
+
+  handleRefreshSnapshot() {
+    if (!this.activeCameraId) return;
+    if (this.modalLiveState.state !== 'snapshot' || this.continuity.modalGridPaused) {
+      this.stopModalLive({ loadSnapshot: false, explicit: true });
+    }
+    this.loadSnapshotInDialog(this.activeCameraId);
+  }
+
   async openFullscreenFromCard(cameraId) {
-    await this.openMediaDialog(cameraId, 'preview-click', { origin: 'card-fullscreen' });
-    await this.enterFullscreen({ origin: 'card-fullscreen' });
+    // Enter fullscreen synchronously inside the user gesture before awaiting network/image loads.
+    const { id, mode } = this.#prepareMediaDialog(cameraId, 'preview-click', 'card-fullscreen');
+    const enterPromise = this.enterFullscreen({ origin: 'card-fullscreen' });
+    if (mode === 'snapshot') {
+      await Promise.all([enterPromise, this.loadSnapshotInDialog(id)]);
+    } else {
+      await enterPromise;
+    }
   }
 
   startModalLive() {
@@ -982,7 +982,7 @@ export class CamerasComponent {
     img.src = url;
   }
 
-  async openMediaDialog(cameraId, intent = 'snapshot', { origin = 'modal' } = {}) {
+  #prepareMediaDialog(cameraId, intent = 'snapshot', origin = 'modal') {
     if (this.continuity.activeCameraId !== null) {
       this.continuity.closeModal({ modalState: this.modalLiveState.state });
     }
@@ -1023,15 +1023,20 @@ export class CamerasComponent {
         }
       }
       this.mediaDialog.showModal();
-      return;
+      return { id, mode };
     }
 
     this.setModalLiveState('snapshot', '');
     this.mediaDialog.showModal();
+    return { id, mode };
+  }
+
+  async openMediaDialog(cameraId, intent = 'snapshot', { origin = 'modal' } = {}) {
+    const { id, mode } = this.#prepareMediaDialog(cameraId, intent, origin);
 
     if (mode === 'detect') {
       await this.runDetectionInDialog(id);
-    } else {
+    } else if (mode === 'snapshot') {
       await this.loadSnapshotInDialog(id);
     }
   }
