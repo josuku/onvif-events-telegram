@@ -17,6 +17,7 @@ class App {
 
     this.initTheme();
     this.initNavigation();
+    this.initLifecycle();
     this.initAuth();
     this.initConfirmation();
 
@@ -58,11 +59,26 @@ class App {
     });
   }
 
+  initLifecycle() {
+    document.addEventListener('visibilitychange', () => {
+      this.camerasComp.handleVisibilityChange(document.visibilityState);
+    });
+
+    window.addEventListener('beforeunload', () => {
+      this.camerasComp.handleBeforeUnload();
+    });
+  }
+
   switchTab(tabId, updateHash = true) {
+    const previousTab = this.currentTab;
     if (updateHash) {
       window.location.hash = `#${tabId}`;
     }
     this.currentTab = tabId;
+
+    if (previousTab === 'cameras' && tabId !== 'cameras') {
+      this.camerasComp.handleTabLeave();
+    }
 
     // Update tab buttons
     document.querySelectorAll('.nav-tab').forEach(btn => {

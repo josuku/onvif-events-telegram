@@ -406,6 +406,12 @@ body {
   flex-shrink: 0;
 }
 
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 .btn-primary {
   background-color: var(--primary);
   color: #ffffff;
