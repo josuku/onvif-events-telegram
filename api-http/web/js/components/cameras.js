@@ -1,7 +1,9 @@
 import { api } from '../api.js';
 import {
+  AutoPauseController,
   LiveStreamClient,
   STREAM_QUALITY,
+  computeLiveAllState,
   renderBlobToImage,
   revokeImageBlobUrl,
 } from '../live-stream.js';
@@ -18,6 +20,14 @@ export class CamerasComponent {
       getToken: () => api.getToken(),
     });
 
+    this.autoPause = new AutoPauseController({
+      getCurrentTab: () => this.app.currentTab,
+      getActiveGridCameraIds: () => this.getActiveGridCameraIds(),
+      pauseAll: () => this.stopAllLive(),
+      resumeCameras: (cameraIds) => this.resumeGridLive(cameraIds),
+    });
+
+    this.liveAllBtn = document.getElementById('live-all-btn');
     this.gridEl = document.getElementById('cameras-grid');
     this.emptyEl = document.getElementById('cameras-empty');
     this.mediaDialog = document.getElementById('media-dialog');
@@ -35,6 +45,19 @@ export class CamerasComponent {
   }
 
   initEvents() {
+    // Global Live All / Stop All button
+    this.liveAllBtn?.addEventListener('click', () => {
+      const { allActive } = computeLiveAllState(
+        this.cameras.map((c) => c.id),
+        (id) => this.getCardState(id)
+      );
+      if (allActive) {
+        this.stopAllLive();
+      } else {
+        this.startAllLive();
+      }
+    });
+
     // Refresh all cameras button
     document.getElementById('refresh-cameras-btn')?.addEventListener('click', () => {
       this.loadCameras(true);
@@ -151,6 +174,7 @@ export class CamerasComponent {
     if (card) {
       this.applyCardLiveState(card, id);
     }
+    this.syncLiveAllButton();
   }
 
   applyCardLiveState(card, cameraId) {
@@ -236,6 +260,70 @@ export class CamerasComponent {
         this.resetCardToSnapshot(cam.id);
       }
     }
+    this.syncLiveAllButton();
+  }
+
+  startAllLive() {
+    const { inactiveIds } = computeLiveAllState(
+      this.cameras.map((c) => c.id),
+      (id) => this.getCardState(id)
+    );
+    for (const id of inactiveIds) {
+      this.startCardLive(id);
+    }
+    this.syncLiveAllButton();
+  }
+
+  resumeGridLive(cameraIds) {
+    const loadedIds = new Set(this.cameras.map((c) => Number(c.id)));
+    for (const id of cameraIds) {
+      if (loadedIds.has(Number(id))) {
+        this.startCardLive(id);
+      }
+    }
+    this.syncLiveAllButton();
+  }
+
+  getActiveGridCameraIds() {
+    return this.liveStream
+      .getActiveStreams()
+      .filter((s) => s.quality === STREAM_QUALITY.GRID)
+      .map((s) => s.cameraId);
+  }
+
+  syncLiveAllButton() {
+    const btn = this.liveAllBtn;
+    if (!btn) return;
+
+    const { hasCameras, allActive } = computeLiveAllState(
+      this.cameras.map((c) => c.id),
+      (id) => this.getCardState(id)
+    );
+
+    btn.disabled = !hasCameras;
+    btn.setAttribute('aria-pressed', allActive ? 'true' : 'false');
+    btn.classList.toggle('btn-danger', allActive);
+    btn.classList.toggle('btn-secondary', !allActive);
+    btn.title = allActive
+      ? 'Stop all live camera streams'
+      : 'Start live streams for all cameras';
+
+    const label = btn.querySelector('.live-all-label');
+    if (label) {
+      label.textContent = allActive ? 'Stop All' : 'Live All';
+    }
+  }
+
+  handleVisibilityChange(visibilityState) {
+    this.autoPause.handleVisibilityChange(visibilityState);
+  }
+
+  handleTabLeave() {
+    this.autoPause.handleTabLeave();
+  }
+
+  handleBeforeUnload() {
+    this.autoPause.handleBeforeUnload();
   }
 
   async loadCameras(refreshSnapshots = false) {
@@ -256,6 +344,7 @@ export class CamerasComponent {
     if (!this.cameras || this.cameras.length === 0) {
       this.gridEl.innerHTML = '';
       this.emptyEl.classList.remove('hidden');
+      this.syncLiveAllButton();
       return;
     }
 
@@ -323,6 +412,8 @@ export class CamerasComponent {
         this.loadCardThumbnail(cam.id, card);
       }
     });
+
+    this.syncLiveAllButton();
   }
 
   createCameraCardHtml(cam) {

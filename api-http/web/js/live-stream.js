@@ -388,3 +388,141 @@ export class LiveStreamClient extends EventTarget {
     }
   }
 }
+
+export const VISIBILITY_GRACE_MS = 10000;
+
+function isCardLiveOrPending(state) {
+  return state === 'connecting' || state === 'live' || state === 'error';
+}
+
+/**
+ * Compute synchronized toolbar Live All / Stop All state from loaded cameras and card states.
+ * @param {number[]} cameraIds
+ * @param {(cameraId: number) => { state: string }} getCardState
+ * @returns {{ hasCameras: boolean, allActive: boolean, anyActive: boolean, inactiveIds: number[] }}
+ */
+export function computeLiveAllState(cameraIds, getCardState) {
+  const ids = Array.isArray(cameraIds) ? cameraIds : [];
+  const hasCameras = ids.length > 0;
+
+  if (!hasCameras) {
+    return {
+      hasCameras: false,
+      allActive: false,
+      anyActive: false,
+      inactiveIds: [],
+    };
+  }
+
+  let allActive = true;
+  let anyActive = false;
+  const inactiveIds = [];
+
+  for (const id of ids) {
+    const state = getCardState(id)?.state || 'snapshot';
+    if (!isCardLiveOrPending(state)) {
+      allActive = false;
+    }
+    if (state === 'connecting' || state === 'live') {
+      anyActive = true;
+    }
+    if (state === 'snapshot' || state === 'error') {
+      inactiveIds.push(id);
+    }
+  }
+
+  return {
+    hasCameras,
+    allActive,
+    anyActive,
+    inactiveIds,
+  };
+}
+
+/**
+ * Coordinates automatic stream pausing on SPA tab switch, document visibility
+ * grace period (10s), and browser beforeunload.
+ */
+export class AutoPauseController {
+  /**
+   * @param {Object} options
+   * @param {number} [options.graceMs=10000]
+   * @param {() => string} options.getCurrentTab
+   * @param {() => number[]} options.getActiveGridCameraIds
+   * @param {() => void} options.pauseAll
+   * @param {(cameraIds: number[]) => void} options.resumeCameras
+   * @param {(fn: () => void, ms: number) => any} [options.setTimer]
+   * @param {(id: any) => void} [options.clearTimer]
+   */
+  constructor(options) {
+    this.graceMs = options.graceMs ?? VISIBILITY_GRACE_MS;
+    this.getCurrentTab = options.getCurrentTab;
+    this.getActiveGridCameraIds = options.getActiveGridCameraIds;
+    this.pauseAll = options.pauseAll;
+    this.resumeCameras = options.resumeCameras;
+    this.setTimer = options.setTimer || ((fn, ms) => globalThis.setTimeout(fn, ms));
+    this.clearTimer = options.clearTimer || ((id) => globalThis.clearTimeout(id));
+
+    this.visibilityTimer = null;
+    this.pausedCameraIds = [];
+    this.isPausedByVisibility = false;
+  }
+
+  handleVisibilityChange(visibilityState) {
+    if (visibilityState === 'hidden') {
+      if (this.getCurrentTab() !== 'cameras') {
+        return;
+      }
+      if (this.visibilityTimer !== null || this.isPausedByVisibility) {
+        return;
+      }
+      const activeIds = this.getActiveGridCameraIds();
+      if (!activeIds || activeIds.length === 0) {
+        return;
+      }
+      this.visibilityTimer = this.setTimer(() => {
+        this.visibilityTimer = null;
+        const idsToPreserve = this.getActiveGridCameraIds();
+        if (idsToPreserve && idsToPreserve.length > 0 && this.getCurrentTab() === 'cameras') {
+          this.pausedCameraIds = [...idsToPreserve];
+          this.isPausedByVisibility = true;
+          this.pauseAll();
+        }
+      }, this.graceMs);
+      return;
+    }
+
+    if (visibilityState === 'visible') {
+      this.#cancelVisibilityTimer();
+      if (this.isPausedByVisibility) {
+        const toResume = [...this.pausedCameraIds];
+        this.pausedCameraIds = [];
+        this.isPausedByVisibility = false;
+        if (this.getCurrentTab() === 'cameras' && toResume.length > 0) {
+          this.resumeCameras(toResume);
+        }
+      }
+    }
+  }
+
+  handleTabLeave() {
+    this.#cancelVisibilityTimer();
+    this.pausedCameraIds = [];
+    this.isPausedByVisibility = false;
+    this.pauseAll();
+  }
+
+  handleBeforeUnload() {
+    this.#cancelVisibilityTimer();
+    this.pausedCameraIds = [];
+    this.isPausedByVisibility = false;
+    this.pauseAll();
+  }
+
+  #cancelVisibilityTimer() {
+    if (this.visibilityTimer !== null) {
+      this.clearTimer(this.visibilityTimer);
+      this.visibilityTimer = null;
+    }
+  }
+}
