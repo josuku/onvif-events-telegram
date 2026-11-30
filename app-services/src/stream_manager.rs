@@ -96,6 +96,14 @@ pub struct FrameSource {
     pub _guard: Option<Box<dyn Send + Sync>>,
 }
 
+impl FrameSource {
+    /// Receives the next frame while borrowing the entire `FrameSource` so `_guard`
+    /// cannot be dropped early by Rust 2021/2024 disjoint closure field capture.
+    pub async fn recv(&mut self) -> Option<Result<Bytes>> {
+        self.frames.recv().await
+    }
+}
+
 #[async_trait]
 pub trait FrameSourceFactory: Send + Sync {
     async fn open(
@@ -491,11 +499,14 @@ impl StreamManager {
 
 fn spawn_worker_task(
     shared: Arc<WorkerShared>,
-    mut source: FrameSource,
+    source: FrameSource,
     grace_period: Duration,
     workers: Arc<Mutex<HashMap<StreamKey, Arc<StreamWorker>>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        // Bind the full `FrameSource` inside the async block so `_guard` stays alive
+        // until this worker task exits (Rust 2024 disjoint field capture guard).
+        let mut source = source;
         let mut is_streaming = false;
         let grace_sleep = tokio::time::sleep(grace_period);
         tokio::pin!(grace_sleep);
@@ -514,7 +525,7 @@ fn spawn_worker_task(
             }
 
             tokio::select! {
-                maybe_frame = source.frames.recv() => {
+                maybe_frame = source.recv() => {
                     match maybe_frame {
                         Some(Ok(frame)) => {
                             if !is_streaming {
@@ -1028,5 +1039,99 @@ mod tests {
         let _ = sub.frames.recv().await.unwrap();
 
         assert_eq!(manager.latest_frame(key).await, Some(frame2));
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_keeps_frame_source_guard_alive_while_streaming() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DropFlagGuard(Arc<AtomicBool>);
+        impl Drop for DropFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct GuardedFactory {
+            guard_dropped: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl FrameSourceFactory for GuardedFactory {
+            async fn open(&self, _: &str, _: &StreamProfileConfig) -> Result<FrameSource> {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let frame = Bytes::from_static(&[0xFF, 0xD8, 0x01, 0xFF, 0xD9]);
+                    loop {
+                        if tx.send(Ok(frame.clone())).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+                Ok(FrameSource {
+                    frames: rx,
+                    _guard: Some(Box::new(DropFlagGuard(self.guard_dropped.clone()))),
+                })
+            }
+        }
+
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let repo = make_test_repo().await;
+        let manager = StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            Arc::new(GuardedFactory {
+                guard_dropped: guard_dropped.clone(),
+            }),
+            Duration::from_millis(50),
+        );
+
+        let mut sub = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(1), sub.frames.recv())
+            .await
+            .expect("should receive frame cleanly")
+            .unwrap();
+        assert_eq!(&frame[..], &[0xFF, 0xD8, 0x01, 0xFF, 0xD9]);
+        assert!(
+            !guard_dropped.load(Ordering::SeqCst),
+            "FrameSource._guard must stay alive while worker is streaming"
+        );
+
+        drop(sub);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            guard_dropped.load(Ordering::SeqCst),
+            "FrameSource._guard must drop once worker stops after grace period"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ffmpeg_factory_surfaces_ffmpeg_exit_error_through_stream_manager() {
+        let (repo, _) = make_test_repo_with_camera(
+            Some("rtsp://invalid-host-does-not-exist:554/stream".to_string()),
+            "camuser",
+            "campass",
+            Ok("rtsp://invalid-host-does-not-exist:554/stream".to_string()),
+        )
+        .await;
+        let manager = StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            Arc::new(FfmpegFrameSourceFactory),
+            Duration::from_millis(200),
+        );
+        let mut sub = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sub.status.changed())
+            .await
+            .expect("status should change")
+            .unwrap();
+        let next = sub.status.borrow().clone();
+        assert_eq!(next.state, StreamStatusState::Error);
+        let msg = next.message.unwrap_or_default();
+        assert!(
+            msg.contains("ffmpeg exited"),
+            "expected ffmpeg exit error (not guard-drop EOF), got: {msg}"
+        );
     }
 }
