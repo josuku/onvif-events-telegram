@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FullscreenViewerController } from '../web/js/live-stream.js';
+import { AutoPauseController, FullscreenViewerController } from '../web/js/live-stream.js';
 
 function createFakeTimers() {
   let nextId = 1;
@@ -235,5 +235,65 @@ test('exit() is a no-op when fullscreen is inactive', async () => {
   const res = await controller.exit();
   assert.deepEqual(res, { exited: false, origin: 'modal' });
   assert.deepEqual(events, []);
+});
+
+test('enter() invokes requestFullscreen synchronously before yielding to microtasks', async () => {
+  const callOrder = [];
+  const { controller, targetEl } = createHarness({
+    requestFullscreen: async (el) => {
+      callOrder.push(`sync-requestFullscreen:${el.id}`);
+    },
+  });
+
+  const enterPromise = controller.enter({
+    element: targetEl,
+    origin: 'card-fullscreen',
+    liveState: 'snapshot',
+  });
+  callOrder.push('after-sync-call');
+  assert.deepEqual(callOrder, ['sync-requestFullscreen:viewport', 'after-sync-call']);
+
+  await enterPromise;
+});
+
+test('AutoPauseController pauses active non-grid session (e.g. fullscreen/HD) after visibility grace period', () => {
+  const timers = createFakeTimers();
+  let pausedCount = 0;
+  let resumedIds = null;
+  let activeSession = true;
+
+  const autoPause = new AutoPauseController({
+    graceMs: 10000,
+    getCurrentTab: () => 'cameras',
+    getActiveGridCameraIds: () => [],
+    hasActiveSession: () => activeSession,
+    pauseAll: () => {
+      pausedCount += 1;
+      activeSession = false;
+    },
+    resumeCameras: (ids) => {
+      resumedIds = ids;
+    },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  autoPause.handleVisibilityChange('hidden');
+  assert.equal(timers.pendingCount(), 1);
+  assert.equal(pausedCount, 0);
+
+  // Returning to visible before grace period cancels timer
+  autoPause.handleVisibilityChange('visible');
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(pausedCount, 0);
+
+  // Staying hidden past grace period triggers pauseAll without marking grid cameras to auto-resume
+  autoPause.handleVisibilityChange('hidden');
+  assert.equal(timers.pendingCount(), 1);
+  timers.runAll();
+  assert.equal(pausedCount, 1);
+
+  autoPause.handleVisibilityChange('visible');
+  assert.equal(resumedIds, null);
 });
 

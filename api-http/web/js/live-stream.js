@@ -449,6 +449,7 @@ export class AutoPauseController {
    * @param {number} [options.graceMs=10000]
    * @param {() => string} options.getCurrentTab
    * @param {() => number[]} options.getActiveGridCameraIds
+   * @param {() => boolean} [options.hasActiveSession]
    * @param {() => void} options.pauseAll
    * @param {(cameraIds: number[]) => void} options.resumeCameras
    * @param {(fn: () => void, ms: number) => any} [options.setTimer]
@@ -458,6 +459,7 @@ export class AutoPauseController {
     this.graceMs = options.graceMs ?? VISIBILITY_GRACE_MS;
     this.getCurrentTab = options.getCurrentTab;
     this.getActiveGridCameraIds = options.getActiveGridCameraIds;
+    this.hasActiveSession = options.hasActiveSession || (() => false);
     this.pauseAll = options.pauseAll;
     this.resumeCameras = options.resumeCameras;
     this.setTimer = options.setTimer || ((fn, ms) => globalThis.setTimeout(fn, ms));
@@ -477,15 +479,22 @@ export class AutoPauseController {
         return;
       }
       const activeIds = this.getActiveGridCameraIds();
-      if (!activeIds || activeIds.length === 0) {
+      if ((!activeIds || activeIds.length === 0) && !this.hasActiveSession()) {
         return;
       }
       this.visibilityTimer = this.setTimer(() => {
         this.visibilityTimer = null;
-        const idsToPreserve = this.getActiveGridCameraIds();
-        if (idsToPreserve && idsToPreserve.length > 0 && this.getCurrentTab() === 'cameras') {
+        if (this.getCurrentTab() !== 'cameras') {
+          return;
+        }
+        const idsToPreserve = this.getActiveGridCameraIds() || [];
+        if (idsToPreserve.length > 0) {
           this.pausedCameraIds = [...idsToPreserve];
           this.isPausedByVisibility = true;
+          this.pauseAll();
+        } else if (this.hasActiveSession()) {
+          this.pausedCameraIds = [];
+          this.isPausedByVisibility = false;
           this.pauseAll();
         }
       }, this.graceMs);
