@@ -1,6 +1,6 @@
 # Spec 08 — Live RTSP Web Streaming & Live YOLO Overlay
 
-> **Status**: Design Specification (Planned — Pending Implementation; see [ADR-009](../adrs/ADR-009-live-rtsp-web-streaming.md))
+> **Status**: Implemented (see [ADR-009](../adrs/ADR-009-live-rtsp-web-streaming.md))
 
 ## Purpose
 
@@ -144,16 +144,22 @@ Protected by `auth_middleware` (accepting `HttpOnly` cookie `token`, `Authorizat
 ## Web SPA UX & Auto-Pause Rules
 
 1. **Default State**: `#cameras` loads snapshots as before (`<img>` thumbnails).
-2. **Card Controls**: Each camera card has a `Live` / `Stop` toggle button (disabled with tooltip if no `rtsp_uri` and ONVIF cannot resolve one).
+2. **Card Controls**: Each camera card has a `Live` / `Stop` toggle button, a `Snapshot` button, a `Detect` button, and a preview overlay with quick actions (`Fullscreen`, `Snapshot`, `Detect`).
 3. **Global Control**: Panel header includes `"Live All"` / `"Stop All"` toggling `grid` streams across all loaded cards.
-4. **Expanded Modal (`#media-dialog`)**:
-   - Supports switching between `Snapshot` mode and `Live` mode (`hd` quality), plus the `"Live YOLO"` toggle when Live mode is active.
-   - **Modal Focus Rule**: Entering `hd` Live mode in the modal pauses active background `grid` subscriptions (sending `stop_all` or `stop` for card streams while remembering which cards were live) so cameras do not serve simultaneous `grid` + `hd` RTSP connections. Closing the modal stops `hd` and restores previously active `grid` card streams with `play`.
-5. **Auto-Pause Lifecycle**:
-   - Leaving `#cameras` for `#detector`, `#recordings`, or `#settings` automatically pauses active streams (`stop_all`).
-   - Browser `document.visibilitychange` (`hidden`) starts a `10s` grace timer; if still hidden after `10s`, streams pause automatically and resume if the tab becomes visible again while on `#cameras`.
-   - `beforeunload` closes the WebSocket cleanly.
-6. **Frame Rendering**: Incoming binary frames are converted to a `Blob` (`image/jpeg`) and rendered via `URL.createObjectURL(blob)` onto the card `<img>` or `#dialog-snapshot-img` (revoking the previous object URL immediately on `onload` to prevent memory leaks).
+4. **Expanded Modal (`#media-dialog`) & `Modal Focus Rule`**:
+   - Clicking a `live` or `connecting` camera card preview opens `#media-dialog` directly in `hd` live mode (bridging the card's latest visible frame until the first `hd` frame arrives) while pausing background `grid` subscriptions. Clicking a `snapshot` card preview or explicitly pressing `Snapshot` / `Detect` honors that mode.
+   - Supports switching between `Snapshot` and `Live` (`hd` quality) modes, toggling `"Live YOLO"` when Live mode is active, and entering the `Fullscreen Video Viewer`.
+   - Closing the modal while `hd` is `live` or `connecting` restores previously paused `grid` streams and keeps the modal's camera streaming in `grid` mode (even if live playback was started inside the modal), starting `grid` streams before stopping `hd` so the WebSocket stays open. If the operator explicitly stopped live playback (`Stop`, `Refresh Snapshot`, or `Run YOLO Detect`), that camera remains in `Snapshot` mode on close while other paused `grid` cameras resume.
+5. **`Fullscreen Video Viewer`**:
+   - Can be entered from `#media-dialog` (`Live` or `Snapshot`/YOLO states) or directly from a camera card's quick-fullscreen overlay button (respecting the card's current state: `Snapshot` -> fullscreen snapshot, `live`/`connecting` -> fullscreen `hd` pausing background `grid` streams).
+   - Exiting modal-launched fullscreen returns to the open detail modal keeping its current mode; exiting card-launched fullscreen closes `#media-dialog` and returns directly to the Cameras grid applying the `Modal Focus Rule`.
+   - Uses native Fullscreen API + `screen.orientation.lock('landscape')` (`unlock()` on exit) on capable small/coarse-pointer viewports, syncing with `fullscreenchange` (`Escape` / OS back). When Fullscreen API is unavailable or rejected (e.g., iOS Safari), activates a fixed CSS fallback locking background scroll and rotating `.media-viewport-container` 90° in portrait (`100dvh × 100dvw`), resetting to `0°` when physically rotated to landscape, keeping `<img>` and `#dialog-detection-canvas` aligned.
+   - Renders auto-hiding floating top/bottom HUD bars (camera name, status badge, `Exit`; `Live / Stop`, `Live YOLO: ON/OFF`, `Refresh Snapshot`) respecting `safe-area-inset-*`, hiding after ~`3s` of inactivity during `live` playback and revealing on tap, pointer movement, or keyboard focus.
+6. **Auto-Pause Lifecycle**:
+   - Leaving `#cameras` for `#detector`, `#recordings`, or `#settings` automatically pauses active streams (`stop_all`) and exits fullscreen.
+   - Browser `document.visibilitychange` (`hidden`) starts a `10s` grace timer (`Visibility Grace Period`); if still hidden after `10s`, streams pause automatically (and active fullscreen exits cleanly), resuming `grid` streams if the tab becomes visible again while on `#cameras`.
+   - `401` auth reset and `beforeunload` exit fullscreen, unlock orientation, and close the WebSocket cleanly.
+7. **Frame Rendering**: Incoming binary frames are converted to a `Blob` (`image/jpeg`) and rendered via `URL.createObjectURL(blob)` onto the card `<img>` or `#dialog-snapshot-img` (revoking the previous object URL immediately on `onload` to prevent memory leaks).
 
 ## Edge Cases & Error Handling
 

@@ -1258,6 +1258,154 @@ dialog::backdrop {
   pointer-events: none;
 }
 
+/* Fullscreen Video Viewer (Hybrid Native + CSS 90deg Fallback) */
+html.fullscreen-scroll-locked,
+body.fullscreen-scroll-locked {
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
+}
+
+.media-viewport-container:not(.is-fullscreen) .fullscreen-hud {
+  display: none;
+}
+
+.media-viewport-container.is-fullscreen #dialog-live-badge {
+  display: none;
+}
+
+.media-viewport-container:fullscreen,
+.media-viewport-container.is-fullscreen-native {
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  aspect-ratio: auto;
+  border-radius: 0;
+  background-color: #000000;
+}
+
+.media-viewport-container.is-fullscreen-css {
+  position: fixed;
+  inset: 0;
+  width: 100dvw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0;
+  background-color: #000000;
+  z-index: 9999;
+}
+
+.media-viewport-container.is-fullscreen-css.is-rotated-portrait {
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  width: 100dvh;
+  height: 100dvw;
+  transform: translate(-50%, -50%) rotate(90deg);
+  transform-origin: center center;
+}
+
+.media-viewport-container.is-fullscreen .canvas-image-wrapper img,
+.media-viewport-container.is-fullscreen .canvas-image-wrapper canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.fullscreen-hud {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  z-index: 20;
+  transition: opacity 220ms ease;
+}
+
+.media-viewport-container.is-hud-hidden .fullscreen-hud {
+  opacity: 0;
+}
+
+.media-viewport-container.is-hud-hidden .fullscreen-hud:focus-within {
+  opacity: 1;
+}
+
+.fullscreen-hud-bar {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  color: #ffffff;
+}
+
+.media-viewport-container.is-hud-hidden .fullscreen-hud-bar {
+  pointer-events: none;
+}
+
+.media-viewport-container.is-hud-hidden .fullscreen-hud:focus-within .fullscreen-hud-bar {
+  pointer-events: auto;
+}
+
+.fullscreen-hud-top {
+  background: linear-gradient(to bottom, rgba(15, 23, 42, 0.82), rgba(15, 23, 42, 0));
+  padding: calc(0.75rem + var(--safe-area-top)) calc(1rem + var(--safe-area-right)) 1.5rem calc(1rem + var(--safe-area-left));
+}
+
+.fullscreen-hud-bottom {
+  justify-content: center;
+  flex-wrap: wrap;
+  background: linear-gradient(to top, rgba(15, 23, 42, 0.82), rgba(15, 23, 42, 0));
+  padding: 1.5rem calc(1rem + var(--safe-area-right)) calc(0.875rem + var(--safe-area-bottom)) calc(1rem + var(--safe-area-left));
+}
+
+.media-viewport-container.is-fullscreen-css.is-rotated-portrait .fullscreen-hud-top {
+  padding: calc(0.75rem + var(--safe-area-right)) calc(1rem + var(--safe-area-bottom)) 1.25rem calc(1rem + var(--safe-area-top));
+}
+
+.media-viewport-container.is-fullscreen-css.is-rotated-portrait .fullscreen-hud-bottom {
+  padding: 1.25rem calc(1rem + var(--safe-area-bottom)) calc(0.75rem + var(--safe-area-left)) calc(1rem + var(--safe-area-top));
+}
+
+.fullscreen-hud-title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.fullscreen-camera-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: #ffffff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+}
+
+.fullscreen-hud-top .camera-live-badge {
+  position: static;
+  flex-shrink: 0;
+}
+
+.fullscreen-hud-btn {
+  backdrop-filter: blur(6px);
+  min-height: 36px;
+}
+
+@media (pointer: coarse) {
+  .fullscreen-hud-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
 .media-spinner-overlay {
   position: absolute;
   inset: 0;

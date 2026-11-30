@@ -1,7 +1,7 @@
 # ADR-009: Live RTSP Web Streaming via Multiplexed Binary WebSocket & Shared FFmpeg Fan-out
 
-- **Status**: Accepted (Design Finalized — Pending Implementation)
-- **Date**: 2026-11-29
+- **Status**: Accepted (Implemented)
+- **Date**: 2026-11-29 (Updated 2026-11-30)
 
 ## Context
 
@@ -29,11 +29,15 @@ The embedded Web Dashboard (`api-http/web/`) displays camera snapshots by defaul
 3. **Shared `StreamManager` Fan-out & Lifecycle Rules**:
    - Maintain at most **one `ffmpeg` process per `(CameraId, StreamQuality)`** inside `app-services` (`StreamManager`), fanning out frames via a small bounded `tokio::sync::broadcast` channel (dropping lagged frames so latency stays ~0.5–1 s).
    - Terminate `ffmpeg` (`kill_on_drop(true)`) after the last subscriber disconnects (following a ~2 s grace window to avoid process thrashing on quick reconnects), with **no arbitrary session duration cap** while actively watched.
-   - **Modal focus rule**: Switching the expanded modal to `hd` live mode temporarily pauses background `grid` subscriptions so the camera does not open concurrent `grid` + `hd` RTSP sessions, resuming them when the modal closes.
-   - **Auto-pause in SPA**: Automatically stop/pause streams when leaving `#cameras`, when the browser tab stays hidden (`visibilitychange`) for >10 s (auto-resuming when visible again on `#cameras`), and on `beforeunload`.
+   - **Modal focus rule**: Clicking a `live` or `connecting` camera card preview opens the expanded modal directly in `hd` live mode (bridging the card's last visible frame to avoid black flicker) while temporarily pausing background `grid` subscriptions so cameras do not serve concurrent `grid` + `hd` RTSP sessions. Closing the modal while `hd` is `live` or `connecting` resumes previously paused `grid` streams and keeps the modal's camera streaming in `grid` mode (even if live playback was started inside the modal), unless the operator explicitly stopped live playback (`Stop`, `Refresh Snapshot`, or `Run YOLO Detect`).
+   - **Auto-pause in SPA**: Automatically stop/pause streams when leaving `#cameras`, when the browser tab stays hidden (`visibilitychange`) for >10 s (auto-resuming when visible again on `#cameras`), on `401` auth reset, and on `beforeunload`.
 4. **Non-Blocking Live YOLO Overlay in Modal**:
    - Controlled by an explicit `"Live YOLO"` toggle (**OFF by default** when opening Live mode).
    - Evaluates the **latest JPEG frame already buffered in `StreamManager`** every `live_yolo_interval_ms` using **`object_detector.try_lock()`** — skipping the cycle if the detector is busy processing an ONVIF event or `/detect`.
+5. **`Fullscreen Video Viewer` & Hybrid Orientation Engine**:
+   - Accessible from both the camera detail modal (`Live` and `Snapshot`/YOLO modes) and a quick-fullscreen overlay button on each camera card (respecting the card's current state and returning straight to the grid on exit when launched from a card, or returning to the modal when launched from the modal).
+   - Uses the native Fullscreen API plus `screen.orientation.lock('landscape')` (`unlock()` on exit) on capable small/coarse-pointer viewports, and falls back to a fixed CSS overlay that locks background scroll and rotates the shared `.media-viewport-container` stage 90° in portrait (`100dvh × 100dvw`, resetting to `0°` when physically rotated to landscape) for browsers without Fullscreen API support on non-`<video>` containers (such as iOS Safari).
+   - Renders auto-hiding floating top/bottom HUD controls (~3 s inactivity timer during active `live` playback, revealed on tap, pointer movement, or keyboard focus) while keeping `<img>` and `#dialog-detection-canvas` aligned inside the shared stage.
 
 ## Alternatives Considered
 
@@ -46,12 +50,13 @@ The embedded Web Dashboard (`api-http/web/`) displays camera snapshots by defaul
 ## Consequences
 
 - **Positive**: Bypasses the HTTP/1.1 6-connection limit cleanly; keeps latency around ~0.5–1 s; protects cheap cameras from duplicate RTSP sessions; works identically across desktop and mobile browsers without npm/bundlers; never delays ONVIF detection alerts.
-- **Negative / Trade-offs**: Transcoding 5–10 simultaneous streams to JPEG consumes noticeable CPU while active (mitigated by `grid` downscaling to 640px @ 5 fps and automatic tab/visibility pausing); video-only (no live audio); requires enabling `ws` on `axum` (`tokio-tungstenite`).
+- **Negative / Trade-offs**: Transcoding 5–10 simultaneous streams to JPEG consumes noticeable CPU while active (mitigated by `grid` downscaling to 640px @ 5 fps and automatic tab/visibility pausing); video-only (no live audio); requires enabling `ws` on `axum` (`tokio-tungstenite`); iOS Safari lacks native Fullscreen API and `screen.orientation.lock()` on `<div>`/`<img>` containers, requiring a CSS 90°-rotated portrait fallback overlay that cannot hide browser URL chrome.
 
-## Planned Code References
+## Code References
 
 - `app-core/src/domain/config.rs` (`StreamingConfig`, `StreamProfileConfig`)
 - `app-services/src/stream_manager.rs` (`StreamManager`, `StreamQuality`, frame fan-out & `try_lock()` YOLO loop)
 - `api-http/Cargo.toml` (`axum` `ws` feature)
 - `api-http/src/routes/stream_routes.rs` (`/api/v1/stream/ws`, `/api/v1/cameras/{id}/stream`)
-- `api-http/web/js/api.js` & `api-http/web/js/components/cameras.js`
+- `api-http/web/js/live-stream.js` (`LiveStreamClient`, `AutoPauseController`, `ModalContinuityCoordinator`, `FullscreenViewerController`)
+- `api-http/web/js/components/cameras.js`, `api-http/web/index.html`, `api-http/web/css/style.css`

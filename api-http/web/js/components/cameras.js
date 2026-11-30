@@ -1,6 +1,7 @@
 import { api } from '../api.js';
 import {
   AutoPauseController,
+  FullscreenViewerController,
   LiveStreamClient,
   ModalContinuityCoordinator,
   STREAM_QUALITY,
@@ -10,6 +11,8 @@ import {
 } from '../live-stream.js';
 
 export class CamerasComponent {
+  #fullscreenVisibilityTimer = null;
+
   constructor(app) {
     this.app = app;
     this.cameras = [];
@@ -61,10 +64,26 @@ export class CamerasComponent {
       },
     });
 
+    this.fullscreen = new FullscreenViewerController({
+      setScrollLock: (locked) => {
+        if (typeof document !== 'undefined') {
+          document.documentElement.classList.toggle('fullscreen-scroll-locked', locked);
+          document.body.classList.toggle('fullscreen-scroll-locked', locked);
+        }
+      },
+      onStateChange: (fsState) => this.applyFullscreenState(fsState),
+      onExternalExit: ({ origin }) => {
+        if (origin === 'card-fullscreen' && this.mediaDialog?.open) {
+          this.mediaDialog.close();
+        }
+      },
+    });
+
     this.liveAllBtn = document.getElementById('live-all-btn');
     this.gridEl = document.getElementById('cameras-grid');
     this.emptyEl = document.getElementById('cameras-empty');
     this.mediaDialog = document.getElementById('media-dialog');
+    this.viewportContainer = document.getElementById('media-viewport-container');
     this.dialogImg = document.getElementById('dialog-snapshot-img');
     this.dialogCanvas = document.getElementById('dialog-detection-canvas');
     this.loadingOverlay = document.getElementById('media-loading');
@@ -77,11 +96,21 @@ export class CamerasComponent {
     this.dialogLiveToggleLabel = document.getElementById('dialog-toggle-live-label');
     this.dialogLiveYoloBtn = document.getElementById('dialog-toggle-live-yolo-btn');
     this.dialogLiveYoloLabel = document.getElementById('dialog-toggle-live-yolo-label');
+    this.dialogFullscreenBtn = document.getElementById('dialog-fullscreen-btn');
     this.dialogLiveBadge = document.getElementById('dialog-live-badge');
     this.dialogLiveBadgeText = document.getElementById('dialog-live-badge-text');
     this.dialogLiveError = document.getElementById('dialog-live-error');
     this.dialogLiveErrorMsg = document.getElementById('dialog-live-error-msg');
     this.dialogSnapshotTimestamp = document.getElementById('snapshot-timestamp');
+    this.fullscreenCameraTitle = document.getElementById('fullscreen-camera-title');
+    this.fullscreenStatusBadge = document.getElementById('fullscreen-status-badge');
+    this.fullscreenStatusText = document.getElementById('fullscreen-status-text');
+    this.fullscreenExitBtn = document.getElementById('fullscreen-exit-btn');
+    this.fullscreenLiveToggleBtn = document.getElementById('fullscreen-toggle-live-btn');
+    this.fullscreenLiveToggleLabel = document.getElementById('fullscreen-toggle-live-label');
+    this.fullscreenLiveYoloBtn = document.getElementById('fullscreen-toggle-live-yolo-btn');
+    this.fullscreenLiveYoloLabel = document.getElementById('fullscreen-toggle-live-yolo-label');
+    this.fullscreenRefreshSnapshotBtn = document.getElementById('fullscreen-refresh-snapshot-btn');
 
     this.initEvents();
     this.initLiveStreamEvents();
@@ -192,8 +221,73 @@ export class CamerasComponent {
       }
     });
 
+    // Dialog Fullscreen toggle button
+    this.dialogFullscreenBtn?.addEventListener('click', () => {
+      if (!this.activeCameraId) return;
+      this.enterFullscreen({ origin: 'modal' });
+    });
+
+    // Fullscreen HUD buttons
+    this.fullscreenExitBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.exitFullscreen();
+    });
+
+    this.fullscreenLiveToggleBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.dialogLiveToggleBtn?.click();
+      this.fullscreen.notifyHudInteraction();
+    });
+
+    this.fullscreenLiveYoloBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.dialogLiveYoloBtn?.click();
+      this.fullscreen.notifyHudInteraction();
+    });
+
+    this.fullscreenRefreshSnapshotBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      document.getElementById('dialog-refresh-snapshot-btn')?.click();
+      this.fullscreen.notifyHudInteraction();
+    });
+
+    // Reveal HUD on tap, pointer movement, or keyboard focus
+    ['pointerdown', 'pointermove', 'focusin', 'keydown'].forEach((evt) => {
+      this.viewportContainer?.addEventListener(evt, (e) => {
+        if (!this.fullscreen.active) return;
+        if (evt === 'keydown' && e.key === 'Escape' && this.fullscreen.mode === 'css') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.exitFullscreen();
+          return;
+        }
+        this.fullscreen.notifyHudInteraction();
+      });
+    });
+
+    // Prevent Escape in CSS fallback fullscreen from closing the underlying modal when launched from modal
+    this.mediaDialog?.addEventListener('cancel', (e) => {
+      if (this.fullscreen.active && this.fullscreen.mode === 'css') {
+        e.preventDefault();
+        this.exitFullscreen();
+      }
+    });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', () => {
+        this.fullscreen.handleFullscreenChange();
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', () => this.fullscreen.handleViewportResize());
+      window.addEventListener('orientationchange', () => this.fullscreen.handleViewportResize());
+    }
+
     // Clean up HD stream, canvas/blob, and restore paused grid streams when dialog closes
     this.mediaDialog?.addEventListener('close', () => {
+      if (this.fullscreen.active) {
+        this.fullscreen.exit();
+      }
       this.continuity.closeModal({ modalState: this.modalLiveState.state });
       this.modalLiveYoloEnabled = false;
       this.setModalLiveState('snapshot', '');
@@ -428,6 +522,9 @@ export class CamerasComponent {
   }
 
   stopAllLive() {
+    if (this.fullscreen.active) {
+      this.fullscreen.exit();
+    }
     this.continuity.reset();
     this.lastGridBlobs.clear();
     this.modalLiveYoloEnabled = false;
@@ -497,6 +594,22 @@ export class CamerasComponent {
 
   handleVisibilityChange(visibilityState) {
     this.autoPause.handleVisibilityChange(visibilityState);
+
+    if (visibilityState === 'hidden') {
+      if (this.fullscreen.active && !this.#fullscreenVisibilityTimer) {
+        this.#fullscreenVisibilityTimer = setTimeout(() => {
+          this.#fullscreenVisibilityTimer = null;
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && this.fullscreen.active) {
+            this.stopAllLive();
+          }
+        }, this.autoPause.graceMs);
+      }
+    } else if (visibilityState === 'visible') {
+      if (this.#fullscreenVisibilityTimer) {
+        clearTimeout(this.#fullscreenVisibilityTimer);
+        this.#fullscreenVisibilityTimer = null;
+      }
+    }
   }
 
   handleTabLeave() {
@@ -555,6 +668,8 @@ export class CamerasComponent {
     }
 
     this.applyModalLiveYoloState();
+    this.syncFullscreenHudState();
+    this.fullscreen.setLiveState(state);
   }
 
   applyModalLiveYoloState() {
@@ -575,6 +690,78 @@ export class CamerasComponent {
     btn.classList.toggle('btn-primary', enabled);
     btn.classList.toggle('btn-secondary', !enabled);
     label.textContent = enabled ? 'Live YOLO: ON' : 'Live YOLO: OFF';
+
+    if (this.fullscreenLiveYoloBtn && this.fullscreenLiveYoloLabel) {
+      this.fullscreenLiveYoloBtn.classList.toggle('hidden', !liveActive);
+      this.fullscreenLiveYoloBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+      this.fullscreenLiveYoloBtn.classList.toggle('btn-primary', enabled);
+      this.fullscreenLiveYoloBtn.classList.toggle('btn-secondary', !enabled);
+      this.fullscreenLiveYoloLabel.textContent = enabled ? 'Live YOLO: ON' : 'Live YOLO: OFF';
+    }
+  }
+
+  syncFullscreenHudState() {
+    const { state, message } = this.modalLiveState;
+
+    if (this.fullscreenCameraTitle) {
+      this.fullscreenCameraTitle.textContent = this.dialogTitle?.textContent || 'Camera';
+    }
+
+    if (this.fullscreenStatusBadge && this.fullscreenStatusText) {
+      this.fullscreenStatusBadge.className = `camera-live-badge state-${state}`;
+      if (state === 'snapshot') {
+        this.fullscreenStatusText.textContent = 'Snapshot';
+      } else if (state === 'connecting') {
+        this.fullscreenStatusText.textContent = message || 'Connecting HD...';
+      } else if (state === 'live') {
+        this.fullscreenStatusText.textContent = 'LIVE HD';
+      } else if (state === 'error') {
+        this.fullscreenStatusText.textContent = 'Error';
+      }
+    }
+
+    if (this.fullscreenLiveToggleBtn && this.fullscreenLiveToggleLabel) {
+      const isLiveOrPending = state === 'connecting' || state === 'live' || state === 'error';
+      this.fullscreenLiveToggleBtn.setAttribute('aria-pressed', isLiveOrPending ? 'true' : 'false');
+      this.fullscreenLiveToggleBtn.classList.toggle('btn-danger', isLiveOrPending);
+      this.fullscreenLiveToggleBtn.classList.toggle('btn-secondary', !isLiveOrPending);
+      this.fullscreenLiveToggleLabel.textContent = isLiveOrPending ? 'Stop' : 'Live';
+      this.fullscreenLiveToggleBtn.title = isLiveOrPending ? 'Stop HD live stream' : 'Start HD live stream';
+    }
+  }
+
+  applyFullscreenState(fsState) {
+    const container = this.viewportContainer;
+    if (!container) return;
+
+    container.classList.toggle('is-fullscreen', fsState.active);
+    container.classList.toggle('is-fullscreen-native', fsState.active && fsState.mode === 'native');
+    container.classList.toggle('is-fullscreen-css', fsState.active && fsState.mode === 'css');
+    container.classList.toggle('is-rotated-portrait', fsState.active && fsState.mode === 'css' && fsState.rotated);
+    container.classList.toggle('is-hud-hidden', fsState.active && !fsState.hudVisible);
+  }
+
+  async enterFullscreen({ origin = 'modal' } = {}) {
+    if (!this.viewportContainer) return;
+    this.syncFullscreenHudState();
+    await this.fullscreen.enter({
+      element: this.viewportContainer,
+      origin,
+      liveState: this.modalLiveState.state,
+    });
+    this.viewportContainer.focus?.({ preventScroll: true });
+  }
+
+  async exitFullscreen() {
+    const { exited, origin } = await this.fullscreen.exit();
+    if (exited && origin === 'card-fullscreen' && this.mediaDialog?.open) {
+      this.mediaDialog.close();
+    }
+  }
+
+  async openFullscreenFromCard(cameraId) {
+    await this.openMediaDialog(cameraId, 'preview-click', { origin: 'card-fullscreen' });
+    await this.enterFullscreen({ origin: 'card-fullscreen' });
   }
 
   startModalLive() {
@@ -659,6 +846,12 @@ export class CamerasComponent {
         this.stopCardLive(cam.id);
       });
 
+      // Quick fullscreen button
+      card.querySelector('.btn-quick-fullscreen')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.openFullscreenFromCard(cam.id);
+      });
+
       // Quick snapshot buttons (both preview overlay and footer button)
       card.querySelectorAll('.btn-quick-snapshot').forEach(btn => {
         btn.addEventListener('click', (e) => {
@@ -734,11 +927,14 @@ export class CamerasComponent {
             </div>
           </div>
           <div class="preview-overlay-actions">
-            <button class="overlay-btn btn-quick-snapshot" title="Full Snapshot">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            <button type="button" class="overlay-btn btn-quick-fullscreen" title="Fullscreen" aria-label="Fullscreen">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
             </button>
-            <button class="overlay-btn btn-quick-detect" title="YOLO Detection">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24"/><path d="m14.83 9.17 4.24-4.24"/><path d="m14.83 14.83 4.24 4.24"/><path d="m9.17 14.83-4.24 4.24"/></svg>
+            <button class="overlay-btn btn-quick-snapshot" title="Full Snapshot" aria-label="Full Snapshot">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+            <button class="overlay-btn btn-quick-detect" title="YOLO Detection" aria-label="YOLO Detection">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24"/><path d="m14.83 9.17 4.24-4.24"/><path d="m14.83 14.83 4.24 4.24"/><path d="m9.17 14.83-4.24 4.24"/></svg>
             </button>
           </div>
         </div>
@@ -786,7 +982,7 @@ export class CamerasComponent {
     img.src = url;
   }
 
-  async openMediaDialog(cameraId, intent = 'snapshot') {
+  async openMediaDialog(cameraId, intent = 'snapshot', { origin = 'modal' } = {}) {
     if (this.continuity.activeCameraId !== null) {
       this.continuity.closeModal({ modalState: this.modalLiveState.state });
     }
@@ -806,7 +1002,7 @@ export class CamerasComponent {
     const cardImgSrc =
       this.gridEl?.querySelector(`[data-camera-id="${id}"] .camera-preview-img`)?.getAttribute('src') || null;
 
-    const { mode, bridgeFromCard } = this.continuity.openModal({ cameraId: id, intent });
+    const { mode, bridgeFromCard } = this.continuity.openModal({ cameraId: id, intent, origin });
 
     if (mode === 'hd') {
       this.modalLiveYoloEnabled = false;
