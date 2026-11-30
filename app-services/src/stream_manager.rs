@@ -29,6 +29,7 @@ use url::Url;
 const FRAME_BROADCAST_CAPACITY: usize = 8;
 const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const FFMPEG_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_FFMPEG_STDERR_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,6 +124,58 @@ impl Drop for AbortTaskGuard {
 
 pub struct FfmpegFrameSourceFactory;
 
+/// Builds FFmpeg CLI arguments for low-latency RTSP-to-MJPEG transcoding.
+pub fn build_ffmpeg_args(rtsp_uri_with_creds: &str, profile: &StreamProfileConfig) -> Vec<String> {
+    let vf = format!("scale={}:-2,fps={}", profile.width, profile.fps);
+    let qv = profile.jpeg_quality.to_string();
+
+    [
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+        "-timeout",
+        "10000000",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-i",
+        rtsp_uri_with_creds,
+        "-an",
+        "-vf",
+        &vf,
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-q:v",
+        &qv,
+        "pipe:1",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+async fn drain_bounded_stderr(mut stderr: tokio::process::ChildStderr) -> String {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < MAX_FFMPEG_STDERR_BYTES {
+                    let remaining = MAX_FFMPEG_STDERR_BYTES - captured.len();
+                    captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&captured).trim().to_string()
+}
+
 #[async_trait]
 impl FrameSourceFactory for FfmpegFrameSourceFactory {
     async fn open(
@@ -130,37 +183,12 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
         rtsp_uri_with_creds: &str,
         profile: &StreamProfileConfig,
     ) -> Result<FrameSource> {
-        let vf = format!("scale={}:-2,fps={}", profile.width, profile.fps);
-        let qv = profile.jpeg_quality.to_string();
+        let args = build_ffmpeg_args(rtsp_uri_with_creds, profile);
 
         let mut child = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-rtsp_transport",
-                "tcp",
-                "-rw_timeout",
-                "10000000",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-i",
-                rtsp_uri_with_creds,
-                "-an",
-                "-vf",
-                &vf,
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "-q:v",
-                &qv,
-                "pipe:1",
-            ])
+            .args(&args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .context("Failed to spawn ffmpeg process")?;
@@ -169,6 +197,21 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("ffmpeg stdout handle unavailable"))?;
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(drain_bounded_stderr(stderr)));
+
+        let parsed_url = Url::parse(rtsp_uri_with_creds).ok();
+        let uri_user = parsed_url
+            .as_ref()
+            .map(|u| u.username().to_string())
+            .unwrap_or_default();
+        let uri_pass = parsed_url
+            .as_ref()
+            .and_then(|u| u.password().map(ToString::to_string))
+            .unwrap_or_default();
+        let redacted_source_uri = rtsp_uri_with_creds.to_string();
 
         let (tx, rx) = mpsc::channel(FRAME_BROADCAST_CAPACITY);
         let task = tokio::spawn(async move {
@@ -179,9 +222,25 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
                 match timeout(FFMPEG_READ_TIMEOUT, stdout.read(&mut read_buf)).await {
                     Ok(Ok(0)) => {
                         let status = child.wait().await;
+                        let raw_stderr = match stderr_task {
+                            Some(handle) => timeout(Duration::from_millis(500), handle)
+                                .await
+                                .ok()
+                                .and_then(std::result::Result::ok)
+                                .unwrap_or_default(),
+                            None => String::new(),
+                        };
+                        let clean_stderr = redact_credentials(
+                            &raw_stderr.replace(&redacted_source_uri, "[REDACTED_URI]"),
+                            &uri_user,
+                            &uri_pass,
+                        );
                         let msg = match status {
                             Ok(s) if s.success() => "RTSP stream ended".to_string(),
-                            Ok(s) => format!("ffmpeg exited with status {s}"),
+                            Ok(s) if clean_stderr.is_empty() => {
+                                format!("ffmpeg exited with status {s}")
+                            }
+                            Ok(s) => format!("ffmpeg exited with status {s}: {clean_stderr}"),
                             Err(e) => format!("ffmpeg wait failed: {e}"),
                         };
                         let _ = tx.send(Err(anyhow!(msg))).await;
@@ -1106,6 +1165,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_build_ffmpeg_args_uses_rtsp_timeout_not_rw_timeout() {
+        let profile = StreamingConfig::default().grid;
+        let args = build_ffmpeg_args("rtsp://127.0.0.1:554/stream1", &profile);
+        assert!(
+            args.iter().any(|a| a == "-timeout"),
+            "expected RTSP demuxer -timeout flag, got: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "-rw_timeout"),
+            "must not pass unsupported -rw_timeout flag, got: {args:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_ffmpeg_factory_surfaces_ffmpeg_exit_error_through_stream_manager() {
         let (repo, _) = make_test_repo_with_camera(
@@ -1133,5 +1206,11 @@ mod tests {
             msg.contains("ffmpeg exited"),
             "expected ffmpeg exit error (not guard-drop EOF), got: {msg}"
         );
+        assert!(
+            msg.contains("Failed to resolve hostname") || msg.contains("Error opening input"),
+            "expected redacted ffmpeg stderr detail in error message, got: {msg}"
+        );
+        assert!(!msg.contains("camuser"), "username must be redacted: {msg}");
+        assert!(!msg.contains("campass"), "password must be redacted: {msg}");
     }
 }
