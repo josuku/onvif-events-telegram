@@ -136,6 +136,34 @@ impl MediaService {
         })
     }
 
+    /// Runs non-blocking object detection on an already-decoded JPEG frame.
+    /// Returns `None` immediately if the shared `ObjectDetector` mutex is currently held.
+    pub async fn try_detect_frame(&self, jpeg_bytes: &[u8]) -> Option<Vec<Object>> {
+        let config = self.repository.get_config().await;
+        let Ok(mut detector) = self.object_detector.try_lock() else {
+            return None;
+        };
+
+        match detector.detect(
+            jpeg_bytes,
+            config.detector.min_confidence,
+            &config.detector.types,
+        ) {
+            Ok(objs) => Some(
+                objs.into_iter()
+                    .filter(|obj| {
+                        obj.confidence >= config.detector.min_confidence
+                            && config.detector.types.contains(&obj.class)
+                    })
+                    .collect(),
+            ),
+            Err(err) => {
+                tracing::debug!("live YOLO detection error: {}", err);
+                Some(Vec::new())
+            }
+        }
+    }
+
     pub async fn get_recording_summary(
         &self,
         camera_id: CameraId,
