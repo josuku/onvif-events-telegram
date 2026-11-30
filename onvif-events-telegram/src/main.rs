@@ -52,16 +52,19 @@ async fn main() {
     ));
 
     let auth_service = Arc::new(app_services::AuthService::new(config.http.auth.clone()));
-    let camera_service = Arc::new(app_services::CameraService::new(repository.clone()));
+    let stream_manager = Arc::new(app_services::StreamManager::new(
+        repository.clone(),
+        config.http.streaming.clone(),
+    ));
+    let camera_service = Arc::new(app_services::CameraService::with_stream_manager(
+        repository.clone(),
+        stream_manager.clone(),
+    ));
     let media_service = Arc::new(app_services::MediaService::new(
         repository.clone(),
         object_detector.clone(),
     ));
     let config_service = Arc::new(app_services::ConfigService::new(repository.clone()));
-    let stream_manager = Arc::new(app_services::StreamManager::new(
-        repository.clone(),
-        config.http.streaming.clone(),
-    ));
 
     let app_command_processor: Arc<dyn CommandProcessor> = Arc::new(AppCommandProcessor::new(
         repository.clone(),

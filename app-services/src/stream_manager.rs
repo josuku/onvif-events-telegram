@@ -286,7 +286,7 @@ impl WorkerShared {
 
 struct StreamWorker {
     shared: Arc<WorkerShared>,
-    _task: JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 pub struct StreamManager {
@@ -351,16 +351,58 @@ impl StreamManager {
             .await
             .ok_or_else(|| anyhow!("Camera {camera_id} not found"))?;
 
-        let rtsp_uri = camera
+        let conn_data = camera.onvif_client.get_connection_data();
+        let rtsp_uri = match camera
             .rtsp_uri
             .as_deref()
-            .ok_or_else(|| anyhow!("Camera {camera_id} has no RTSP URI configured"))?;
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+        {
+            Some(uri) => uri.to_string(),
+            None => {
+                let resolved = camera.onvif_client.get_rtsp_uri().await.map_err(|err| {
+                    let safe_err =
+                        redact_credentials(&err.to_string(), &conn_data.username, &conn_data.password);
+                    warn!(
+                        "Failed to resolve RTSP URI on demand for camera {}: {}",
+                        camera_id, safe_err
+                    );
+                    anyhow!(
+                        "No RTSP stream available for camera {camera_id}: failed to resolve RTSP URI via ONVIF"
+                    )
+                })?;
+                let trimmed = resolved.trim();
+                if trimmed.is_empty() {
+                    warn!(
+                        "Camera {} returned an empty RTSP URI during on-demand lookup",
+                        camera_id
+                    );
+                    return Err(anyhow!(
+                        "No RTSP stream available for camera {camera_id}: camera returned an empty RTSP URI"
+                    ));
+                }
+                Url::parse(trimmed).map_err(|_| {
+                    anyhow!("No RTSP stream available for camera {camera_id}: invalid RTSP URI")
+                })?;
+                self.repository
+                    .update_rtsp_uri_from_camera(camera_id, trimmed)
+                    .await?;
+                trimmed.to_string()
+            }
+        };
 
-        let conn_data = camera.onvif_client.get_connection_data();
         let authenticated_uri =
-            inject_rtsp_credentials(rtsp_uri, &conn_data.username, &conn_data.password)?;
+            inject_rtsp_credentials(&rtsp_uri, &conn_data.username, &conn_data.password)?;
         let profile = self.profile_for(quality);
-        let source = self.factory.open(&authenticated_uri, &profile).await?;
+        let source = self
+            .factory
+            .open(&authenticated_uri, &profile)
+            .await
+            .map_err(|err| {
+                let safe_err =
+                    redact_credentials(&err.to_string(), &conn_data.username, &conn_data.password);
+                anyhow!(safe_err)
+            })?;
 
         let mut workers = self.workers.lock().await;
         if let Some(existing) = workers.get(&key) {
@@ -395,11 +437,33 @@ impl StreamManager {
             key,
             Arc::new(StreamWorker {
                 shared,
-                _task: task,
+                task,
             }),
         );
 
         Ok(sub)
+    }
+
+    pub async fn stop_camera(&self, camera_id: CameraId) {
+        let removed: Vec<Arc<StreamWorker>> = {
+            let mut workers = self.workers.lock().await;
+            let keys: Vec<StreamKey> = workers
+                .keys()
+                .filter(|k| k.camera_id == camera_id)
+                .copied()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| workers.remove(&k))
+                .collect()
+        };
+
+        for worker in removed {
+            worker.task.abort();
+            worker.shared.send_status(
+                StreamStatusState::Stopped,
+                Some("Stream stopped due to camera configuration update".to_string()),
+            );
+        }
     }
 
     pub async fn active_worker_count(&self) -> usize {
@@ -420,6 +484,17 @@ fn spawn_worker_task(
         let mut grace_armed = false;
 
         loop {
+            if shared.active_viewers.load(Ordering::SeqCst) == 0 {
+                if !grace_armed {
+                    grace_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + grace_period);
+                    grace_armed = true;
+                }
+            } else {
+                grace_armed = false;
+            }
+
             tokio::select! {
                 maybe_frame = source.frames.recv() => {
                     match maybe_frame {
@@ -504,6 +579,17 @@ fn inject_rtsp_credentials(rtsp_uri: &str, username: &str, password: &str) -> Re
     Ok(parsed.to_string())
 }
 
+fn redact_credentials(input: &str, username: &str, password: &str) -> String {
+    let mut out = input.to_string();
+    if !password.is_empty() {
+        out = out.replace(password, "***");
+    }
+    if !username.is_empty() {
+        out = out.replace(username, "***");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +604,7 @@ mod tests {
 
     struct DummyOnvifClient {
         conn: CameraConnectionData,
+        rtsp_uri_result: std::result::Result<String, String>,
     }
 
     #[async_trait]
@@ -526,7 +613,9 @@ mod tests {
             Ok(String::new())
         }
         async fn get_rtsp_uri(&self) -> Result<String> {
-            Ok("rtsp://127.0.0.1:554/stream1".to_string())
+            self.rtsp_uri_result
+                .clone()
+                .map_err(|msg| anyhow!(msg))
         }
         async fn get_rtsp_channels(&self) -> Result<Vec<(String, String)>> {
             Ok(vec![])
@@ -604,7 +693,12 @@ mod tests {
         }
     }
 
-    async fn make_test_repo() -> Arc<MemoryRepository> {
+    async fn make_test_repo_with_camera(
+        rtsp_uri: Option<String>,
+        username: &str,
+        password: &str,
+        rtsp_uri_result: std::result::Result<String, String>,
+    ) -> (Arc<MemoryRepository>, Arc<DbStore>) {
         let store = Arc::new(DbStore::new_in_memory().unwrap());
         let repo = Arc::new(MemoryRepository::new(
             app_core::domain::config::BotConfig {
@@ -620,22 +714,23 @@ mod tests {
                 },
                 manual_detection: Default::default(),
             },
-            store,
+            store.clone(),
         ));
         let client = Arc::new(DummyOnvifClient {
             conn: CameraConnectionData {
                 uri: "http://192.168.1.50/onvif/device_service".to_string(),
-                username: "camuser".to_string(),
-                password: "campass".to_string(),
+                username: username.to_string(),
+                password: password.to_string(),
             },
+            rtsp_uri_result,
         });
         repo.add_camera(CameraData {
-            id: 1,
+            id: 0,
             name: "Front Door".to_string(),
             address: "192.168.1.50".to_string(),
             snapshot_uri: None,
             snapshot_method: SnapshotMethod::Rtsp,
-            rtsp_uri: Some("rtsp://192.168.1.50:554/stream1".to_string()),
+            rtsp_uri,
             multi_channel_detection: false,
             device_info: None,
             onvif_client: client,
@@ -652,6 +747,17 @@ mod tests {
         })
         .await
         .unwrap();
+        (repo, store)
+    }
+
+    async fn make_test_repo() -> Arc<MemoryRepository> {
+        let (repo, _) = make_test_repo_with_camera(
+            Some("rtsp://192.168.1.50:554/stream1".to_string()),
+            "camuser",
+            "campass",
+            Ok("rtsp://127.0.0.1:554/stream1".to_string()),
+        )
+        .await;
         repo
     }
 
@@ -703,5 +809,153 @@ mod tests {
         assert_eq!(frames2.len(), 1);
         assert_eq!(&frames2[0][..], &[0xFF, 0xD8, 0xBB, 0xCC, 0xFF, 0xD9]);
         assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_resolves_missing_rtsp_uri_on_demand_and_persists_to_db() {
+        let (repo, store) = make_test_repo_with_camera(
+            None,
+            "camuser",
+            "campass",
+            Ok("rtsp://192.168.1.50:554/live0".to_string()),
+        )
+        .await;
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let manager = StreamManager::with_factory(
+            repo.clone(),
+            StreamingConfig::default(),
+            factory.clone(),
+            Duration::from_millis(80),
+        );
+
+        let mut sub = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        let frame = sub.frames.recv().await.unwrap();
+        assert_eq!(&frame[..], &[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+
+        assert_eq!(
+            factory.last_uri.lock().await.as_deref(),
+            Some("rtsp://camuser:campass@192.168.1.50:554/live0")
+        );
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().rtsp_uri.as_deref(),
+            Some("rtsp://192.168.1.50:554/live0")
+        );
+        let db_cameras = store.get_cameras().unwrap();
+        assert_eq!(
+            db_cameras[0].rtsp_uri.as_deref(),
+            Some("rtsp://192.168.1.50:554/live0")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_missing_rtsp_uri_lookup_failure_does_not_leak_credentials() {
+        let (repo, _store) = make_test_repo_with_camera(
+            None,
+            "secret_user",
+            "secret_pass",
+            Err("ONVIF failed for secret_user:secret_pass".to_string()),
+        )
+        .await;
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let manager = StreamManager::with_factory(
+            repo.clone(),
+            StreamingConfig::default(),
+            factory.clone(),
+            Duration::from_millis(80),
+        );
+
+        let err = match manager.subscribe(1, StreamQuality::Grid).await {
+            Ok(_) => panic!("expected subscribe to fail when RTSP URI lookup fails"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("No RTSP stream available"), "unexpected error: {msg}");
+        assert!(!msg.contains("secret_user"), "username leaked in error: {msg}");
+        assert!(!msg.contains("secret_pass"), "password leaked in error: {msg}");
+        assert_eq!(factory.open_calls.load(Ordering::SeqCst), 0);
+
+        // Also verify empty RTSP URI returned by ONVIF is rejected cleanly.
+        let (repo_empty, _) = make_test_repo_with_camera(
+            None,
+            "secret_user",
+            "secret_pass",
+            Ok("   ".to_string()),
+        )
+        .await;
+        let manager_empty = StreamManager::with_factory(
+            repo_empty.clone(),
+            StreamingConfig::default(),
+            factory.clone(),
+            Duration::from_millis(80),
+        );
+        let err_empty = match manager_empty.subscribe(1, StreamQuality::Grid).await {
+            Ok(_) => panic!("expected subscribe to fail for empty RTSP URI"),
+            Err(err) => err,
+        };
+        assert!(err_empty.to_string().contains("No RTSP stream available"));
+        assert!(repo_empty.get_camera(1).await.unwrap().rtsp_uri.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_stop_camera_tears_down_grid_and_hd_workers() {
+        let (repo, _) = make_test_repo_with_camera(
+            Some("rtsp://192.168.1.50:554/stream1".to_string()),
+            "camuser",
+            "campass",
+            Ok("rtsp://192.168.1.50:554/stream1".to_string()),
+        )
+        .await;
+        let client2 = Arc::new(DummyOnvifClient {
+            conn: CameraConnectionData {
+                uri: "http://192.168.1.51/onvif/device_service".to_string(),
+                username: "camuser".to_string(),
+                password: "campass".to_string(),
+            },
+            rtsp_uri_result: Ok("rtsp://192.168.1.51:554/stream1".to_string()),
+        });
+        repo.add_camera(CameraData {
+            id: 2,
+            name: "Backyard".to_string(),
+            address: "192.168.1.51".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: Some("rtsp://192.168.1.51:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: client2,
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let manager = StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            factory,
+            Duration::from_secs(5),
+        );
+
+        let mut sub1_grid = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        let mut sub1_hd = manager.subscribe(1, StreamQuality::Hd).await.unwrap();
+        let _sub2_grid = manager.subscribe(2, StreamQuality::Grid).await.unwrap();
+        assert_eq!(manager.active_worker_count().await, 3);
+
+        manager.stop_camera(1).await;
+
+        assert_eq!(manager.active_worker_count().await, 1);
+        sub1_grid.status.changed().await.unwrap();
+        assert_eq!(sub1_grid.status.borrow().state, StreamStatusState::Stopped);
+        sub1_hd.status.changed().await.unwrap();
+        assert_eq!(sub1_hd.status.borrow().state, StreamStatusState::Stopped);
     }
 }

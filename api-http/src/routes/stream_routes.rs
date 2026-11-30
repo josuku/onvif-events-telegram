@@ -233,6 +233,7 @@ mod tests {
 
     struct DummyOnvifClient {
         conn: CameraConnectionData,
+        fail_rtsp_lookup: bool,
     }
 
     #[async_trait]
@@ -241,6 +242,13 @@ mod tests {
             Ok(String::new())
         }
         async fn get_rtsp_uri(&self) -> anyhow::Result<String> {
+            if self.fail_rtsp_lookup {
+                anyhow::bail!(
+                    "ONVIF Media GetStreamUri failed for {}:{}",
+                    self.conn.username,
+                    self.conn.password
+                );
+            }
             Ok("rtsp://127.0.0.1:554/stream1".to_string())
         }
         async fn get_rtsp_channels(&self) -> anyhow::Result<Vec<(String, String)>> {
@@ -345,6 +353,7 @@ mod tests {
                     username: "admin".to_string(),
                     password: "secret".to_string(),
                 },
+                fail_rtsp_lookup: false,
             }),
             api_camera_client: None,
             subscriptors: vec![],
@@ -556,5 +565,107 @@ mod tests {
             }
         }
         assert!(got_hd_frame, "should stream hd binary frames when auth is disabled");
+    }
+
+    #[tokio::test]
+    async fn test_ws_stream_emits_error_status_when_rtsp_lookup_fails_without_secret_leak() {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+            },
+            store,
+        ));
+        repo.add_camera(CameraData {
+            id: 9,
+            name: "No RTSP Cam".to_string(),
+            address: "192.168.1.99".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient {
+                conn: CameraConnectionData {
+                    uri: "http://192.168.1.99/onvif/device_service".to_string(),
+                    username: "secret_ws_user".to_string(),
+                    password: "secret_ws_pass".to_string(),
+                },
+                fail_rtsp_lookup: true,
+            }),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let stream_manager = Arc::new(StreamManager::with_factory(
+            repo.clone(),
+            StreamingConfig::default(),
+            factory,
+            Duration::from_millis(80),
+        ));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(DummyDetector));
+        let auth_service = Arc::new(AuthService::new(AuthConfig {
+            enabled: false,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            jwt_secret: "test-jwt-secret".to_string(),
+            token_expiration_hours: 1,
+        }));
+        let state = AppState {
+            auth_service,
+            camera_service: Arc::new(CameraService::with_stream_manager(
+                repo.clone(),
+                stream_manager.clone(),
+            )),
+            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            config_service: Arc::new(ConfigService::new(repo)),
+            stream_manager,
+        };
+
+        let app = create_router(state);
+        let mut ws = connect_in_memory_ws(app, "/api/v1/stream/ws").await;
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":9,"quality":"grid"}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut received_error = false;
+        for _ in 0..10 {
+            if let Some(Ok(TungsteniteMsg::Text(txt))) = ws.next().await {
+                let json: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if json["type"] == "status" && json["state"] == "error" {
+                    assert_eq!(json["camera_id"], 9);
+                    let msg = json["message"].as_str().unwrap_or_default();
+                    assert!(msg.contains("No RTSP stream available"), "unexpected message: {msg}");
+                    assert!(!msg.contains("secret_ws_user"));
+                    assert!(!msg.contains("secret_ws_pass"));
+                    received_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(received_error, "expected JSON status error event");
     }
 }

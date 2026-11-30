@@ -1,3 +1,4 @@
+use crate::stream_manager::StreamManager;
 use anyhow::{Context, Result};
 use app_core::{
     CameraId,
@@ -14,11 +15,31 @@ use tracing::info;
 
 pub struct CameraService {
     repository: Arc<MemoryRepository>,
+    stream_manager: Option<Arc<StreamManager>>,
 }
 
 impl CameraService {
     pub fn new(repository: Arc<MemoryRepository>) -> Self {
-        Self { repository }
+        Self {
+            repository,
+            stream_manager: None,
+        }
+    }
+
+    pub fn with_stream_manager(
+        repository: Arc<MemoryRepository>,
+        stream_manager: Arc<StreamManager>,
+    ) -> Self {
+        Self {
+            repository,
+            stream_manager: Some(stream_manager),
+        }
+    }
+
+    async fn invalidate_camera_streams(&self, camera_id: CameraId) {
+        if let Some(stream_manager) = &self.stream_manager {
+            stream_manager.stop_camera(camera_id).await;
+        }
     }
 
     pub async fn get_cameras(&self) -> Vec<CameraData> {
@@ -114,7 +135,9 @@ impl CameraService {
 
     pub async fn delete_camera(&self, camera_id: CameraId) -> Result<()> {
         info!("Deleting camera with id: {}", camera_id);
-        self.repository.delete_camera(camera_id).await
+        self.repository.delete_camera(camera_id).await?;
+        self.invalidate_camera_streams(camera_id).await;
+        Ok(())
     }
 
     pub async fn set_credentials(
@@ -130,7 +153,9 @@ impl CameraService {
 
         self.repository
             .update_camera_credentials(camera_id, Arc::new(client), username, password)
-            .await
+            .await?;
+        self.invalidate_camera_streams(camera_id).await;
+        Ok(())
     }
 
     pub async fn set_snapshot_method(
@@ -193,6 +218,7 @@ impl CameraService {
                     DEFAULT_PASSWORD,
                 )
                 .await?;
+            self.invalidate_camera_streams(camera_id).await;
 
             Ok(fixed_uri)
         } else {
@@ -202,5 +228,223 @@ impl CameraService {
                 .await?;
             Ok(uri)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream_manager::{FrameSource, FrameSourceFactory, StreamManager, StreamQuality};
+    use anyhow::anyhow;
+    use app_core::{
+        domain::{
+            camera::{CameraConnectionData, DeviceInfo, OnvifCameraEvent},
+            config::{BotConfig, DetectorConfig, StreamProfileConfig, StreamingConfig},
+        },
+        traits::onvif_camera_client::OnvifCameraClient,
+    };
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use repository::db_store::DbStore;
+    use std::time::Duration;
+    use tokio::sync::{Mutex, mpsc};
+
+    struct DummyOnvifClient {
+        conn: CameraConnectionData,
+    }
+
+    #[async_trait]
+    impl OnvifCameraClient for DummyOnvifClient {
+        async fn get_snapshot_uri(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn get_rtsp_uri(&self) -> Result<String> {
+            Ok("rtsp://127.0.0.1:554/stream1".to_string())
+        }
+        async fn get_rtsp_channels(&self) -> Result<Vec<(String, String)>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp(&self) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp_uri(&self, _: &str) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn get_event_message(&self) -> Result<Option<OnvifCameraEvent>> {
+            Ok(None)
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn get_connection_data(&self) -> CameraConnectionData {
+            self.conn.clone()
+        }
+        async fn create_user_and_fix_snapshot_uri(&self, _: &str, _: &str) -> Result<String> {
+            Err(anyhow!("not implemented"))
+        }
+        async fn unsubscribe(&self) {}
+        async fn renew_subscription(&self, _: &str) {}
+        async fn get_device_info(&self) -> Result<DeviceInfo> {
+            Ok(DeviceInfo {
+                manufacturer: "Test".to_string(),
+                model: "Cam".to_string(),
+                firmware_version: "1.0".to_string(),
+                serial_number: "123".to_string(),
+            })
+        }
+    }
+
+    struct MockFrameSourceFactory {
+        last_uri: Mutex<Option<String>>,
+    }
+
+    impl MockFrameSourceFactory {
+        fn new() -> Self {
+            Self {
+                last_uri: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FrameSourceFactory for MockFrameSourceFactory {
+        async fn open(
+            &self,
+            rtsp_uri_with_creds: &str,
+            _profile: &StreamProfileConfig,
+        ) -> Result<FrameSource> {
+            *self.last_uri.lock().await = Some(rtsp_uri_with_creds.to_string());
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let frame = Bytes::from_static(&[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
+                loop {
+                    if tx.send(Ok(frame.clone())).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            Ok(FrameSource {
+                frames: rx,
+                _guard: None,
+            })
+        }
+    }
+
+    async fn setup_service_with_camera() -> (
+        Arc<MemoryRepository>,
+        Arc<MockFrameSourceFactory>,
+        Arc<StreamManager>,
+        CameraService,
+    ) {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+            },
+            store,
+        ));
+        let client = Arc::new(DummyOnvifClient {
+            conn: CameraConnectionData {
+                uri: "http://127.0.0.1:1/onvif/device_service".to_string(),
+                username: "olduser".to_string(),
+                password: "oldpass".to_string(),
+            },
+        });
+        repo.add_camera(CameraData {
+            id: 1,
+            name: "Front Door".to_string(),
+            address: "127.0.0.1".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: Some("rtsp://192.168.1.50:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: client,
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let stream_manager = Arc::new(StreamManager::with_factory(
+            repo.clone(),
+            StreamingConfig::default(),
+            factory.clone(),
+            Duration::from_secs(5),
+        ));
+        let service = CameraService::with_stream_manager(repo.clone(), stream_manager.clone());
+        (repo, factory, stream_manager, service)
+    }
+
+    #[tokio::test]
+    async fn test_set_credentials_invalidates_active_streams() {
+        let (_repo, factory, stream_manager, service) = setup_service_with_camera().await;
+
+        let _sub_grid = stream_manager
+            .subscribe(1, StreamQuality::Grid)
+            .await
+            .unwrap();
+        let _sub_hd = stream_manager
+            .subscribe(1, StreamQuality::Hd)
+            .await
+            .unwrap();
+        assert_eq!(stream_manager.active_worker_count().await, 2);
+        assert_eq!(
+            factory.last_uri.lock().await.as_deref(),
+            Some("rtsp://olduser:oldpass@192.168.1.50:554/stream1")
+        );
+
+        service
+            .set_credentials(1, "newuser", "newpass")
+            .await
+            .unwrap();
+
+        assert_eq!(stream_manager.active_worker_count().await, 0);
+
+        let _sub_after = stream_manager
+            .subscribe(1, StreamQuality::Grid)
+            .await
+            .unwrap();
+        assert_eq!(
+            factory.last_uri.lock().await.as_deref(),
+            Some("rtsp://newuser:newpass@192.168.1.50:554/stream1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_delete_camera_invalidates_active_streams() {
+        let (_repo, _factory, stream_manager, service) = setup_service_with_camera().await;
+
+        let _sub_grid = stream_manager
+            .subscribe(1, StreamQuality::Grid)
+            .await
+            .unwrap();
+        assert_eq!(stream_manager.active_worker_count().await, 1);
+
+        service.delete_camera(1).await.unwrap();
+        assert_eq!(stream_manager.active_worker_count().await, 0);
     }
 }
