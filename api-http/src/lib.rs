@@ -85,6 +85,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::media_routes::get_recording_summary,
         crate::routes::media_routes::get_recording_list,
         crate::routes::media_routes::download_recording,
+        crate::routes::stream_routes::get_camera_stream,
         crate::routes::config_routes::get_config,
         crate::routes::config_routes::reset_config,
         crate::routes::config_routes::get_available_detector_types,
@@ -201,6 +202,10 @@ pub fn create_router(state: AppState) -> Router {
         )
         // Streaming routes
         .route("/api/v1/stream/ws", axum::routing::get(ws_stream))
+        .route(
+            "/api/v1/cameras/{id}/stream",
+            axum::routing::get(get_camera_stream),
+        )
         // Config routes
         .route("/api/v1/config", axum::routing::get(get_config))
         .route("/api/v1/config/reset", axum::routing::post(reset_config))
