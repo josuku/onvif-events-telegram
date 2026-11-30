@@ -257,6 +257,7 @@ struct WorkerShared {
     key: StreamKey,
     tx: broadcast::Sender<Bytes>,
     status_tx: watch::Sender<StreamStatusEvent>,
+    latest_frame: std::sync::Mutex<Option<Bytes>>,
     active_viewers: Arc<AtomicUsize>,
     viewer_changed: Arc<Notify>,
 }
@@ -421,6 +422,7 @@ impl StreamManager {
             key,
             tx,
             status_tx,
+            latest_frame: std::sync::Mutex::new(None),
             active_viewers: Arc::new(AtomicUsize::new(0)),
             viewer_changed: Arc::new(Notify::new()),
         });
@@ -469,6 +471,22 @@ impl StreamManager {
     pub async fn active_worker_count(&self) -> usize {
         self.workers.lock().await.len()
     }
+
+    /// Returns the most recent JPEG frame received by the active worker for `key`, if any.
+    pub async fn latest_frame(&self, key: StreamKey) -> Option<Bytes> {
+        let worker = self.workers.lock().await.get(&key).cloned()?;
+        worker
+            .shared
+            .latest_frame
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Returns the configured Live YOLO evaluation interval, clamped to at least 500 ms.
+    pub fn live_yolo_interval(&self) -> Duration {
+        Duration::from_millis(self.config.live_yolo_interval_ms.max(500))
+    }
 }
 
 fn spawn_worker_task(
@@ -502,6 +520,9 @@ fn spawn_worker_task(
                             if !is_streaming {
                                 is_streaming = true;
                                 shared.send_status(StreamStatusState::Streaming, None);
+                            }
+                            if let Ok(mut guard) = shared.latest_frame.lock() {
+                                *guard = Some(frame.clone());
                             }
                             let _ = shared.tx.send(frame);
                         }
@@ -957,5 +978,64 @@ mod tests {
         assert_eq!(sub1_grid.status.borrow().state, StreamStatusState::Stopped);
         sub1_hd.status.changed().await.unwrap();
         assert_eq!(sub1_hd.status.borrow().state, StreamStatusState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_retains_latest_frame_and_clamps_yolo_interval() {
+        struct ManualFrameSourceFactory {
+            rx: Mutex<Option<mpsc::Receiver<Result<Bytes>>>>,
+        }
+
+        #[async_trait]
+        impl FrameSourceFactory for ManualFrameSourceFactory {
+            async fn open(&self, _: &str, _: &StreamProfileConfig) -> Result<FrameSource> {
+                let rx = self.rx.lock().await.take().expect("receiver already taken");
+                Ok(FrameSource {
+                    frames: rx,
+                    _guard: None,
+                })
+            }
+        }
+
+        let (repo, _) = make_test_repo_with_camera(
+            Some("rtsp://192.168.1.50:554/stream1".to_string()),
+            "camuser",
+            "campass",
+            Ok("rtsp://192.168.1.50:554/stream1".to_string()),
+        )
+        .await;
+
+        let (tx, rx) = mpsc::channel(8);
+        let factory = Arc::new(ManualFrameSourceFactory {
+            rx: Mutex::new(Some(rx)),
+        });
+        let config = StreamingConfig {
+            live_yolo_interval_ms: 100,
+            ..StreamingConfig::default()
+        };
+        let manager = StreamManager::with_factory(
+            repo,
+            config,
+            factory,
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(manager.live_yolo_interval(), Duration::from_millis(500));
+
+        let key = StreamKey {
+            camera_id: 1,
+            quality: StreamQuality::Hd,
+        };
+        assert!(manager.latest_frame(key).await.is_none());
+
+        let mut sub = manager.subscribe(1, StreamQuality::Hd).await.unwrap();
+        let frame1 = Bytes::from_static(&[0xFF, 0xD8, 0x01, 0xFF, 0xD9]);
+        let frame2 = Bytes::from_static(&[0xFF, 0xD8, 0x02, 0xFF, 0xD9]);
+        tx.send(Ok(frame1)).await.unwrap();
+        let _ = sub.frames.recv().await.unwrap();
+        tx.send(Ok(frame2.clone())).await.unwrap();
+        let _ = sub.frames.recv().await.unwrap();
+
+        assert_eq!(manager.latest_frame(key).await, Some(frame2));
     }
 }

@@ -16,6 +16,7 @@ export class CamerasComponent {
     this.activeBlobUrl = null;
     this.cardStates = new Map();
     this.modalLiveState = { state: 'snapshot', message: '' };
+    this.modalLiveYoloEnabled = false;
     this.pausedGridStreams = [];
     this.modalGridPaused = false;
     this.externalPauseActive = false;
@@ -45,6 +46,8 @@ export class CamerasComponent {
     this.dialogSubtitle = document.getElementById('media-dialog-subtitle');
     this.dialogLiveToggleBtn = document.getElementById('dialog-toggle-live-btn');
     this.dialogLiveToggleLabel = document.getElementById('dialog-toggle-live-label');
+    this.dialogLiveYoloBtn = document.getElementById('dialog-toggle-live-yolo-btn');
+    this.dialogLiveYoloLabel = document.getElementById('dialog-toggle-live-yolo-label');
     this.dialogLiveBadge = document.getElementById('dialog-live-badge');
     this.dialogLiveBadgeText = document.getElementById('dialog-live-badge-text');
     this.dialogLiveError = document.getElementById('dialog-live-error');
@@ -107,6 +110,25 @@ export class CamerasComponent {
         this.startModalLive();
       } else {
         this.stopModalLive({ loadSnapshot: true });
+      }
+    });
+
+    // Dialog Live YOLO overlay toggle button (OFF by default)
+    this.dialogLiveYoloBtn?.addEventListener('click', () => {
+      if (!this.activeCameraId) return;
+      if (this.modalLiveState.state !== 'connecting' && this.modalLiveState.state !== 'live') {
+        return;
+      }
+      this.modalLiveYoloEnabled = !this.modalLiveYoloEnabled;
+      this.liveStream.setYolo(
+        Number(this.activeCameraId),
+        STREAM_QUALITY.HD,
+        this.modalLiveYoloEnabled
+      );
+      this.applyModalLiveYoloState();
+      if (!this.modalLiveYoloEnabled) {
+        this.clearCanvas();
+        this.resultsBar?.classList.add('hidden');
       }
     });
 
@@ -245,6 +267,29 @@ export class CamerasComponent {
       }
     });
 
+    this.liveStream.addEventListener('stream:detections', (event) => {
+      const {
+        camera_id: cameraId,
+        quality,
+        frame_width: frameWidth,
+        frame_height: frameHeight,
+        objects,
+      } = event.detail || {};
+
+      if (
+        quality !== STREAM_QUALITY.HD ||
+        !this.mediaDialog?.open ||
+        Number(this.activeCameraId) !== Number(cameraId) ||
+        this.modalLiveState.state === 'snapshot' ||
+        !this.modalLiveYoloEnabled
+      ) {
+        return;
+      }
+
+      this.drawDetections(objects || [], frameWidth, frameHeight);
+      this.displayDetectionSummary(objects || []);
+    });
+
     this.liveStream.addEventListener('ws:error', () => {
       for (const stream of this.liveStream.getActiveStreams()) {
         if (stream.quality === STREAM_QUALITY.GRID && this.getCardState(stream.cameraId).state === 'connecting') {
@@ -354,7 +399,10 @@ export class CamerasComponent {
   stopAllLive() {
     this.pausedGridStreams = [];
     this.modalGridPaused = false;
+    this.modalLiveYoloEnabled = false;
     this.setModalLiveState('snapshot', '');
+    this.clearCanvas();
+    this.resultsBar?.classList.add('hidden');
     revokeImageBlobUrl(this.dialogImg);
     this.liveStream.stopAll();
     for (const cam of this.cameras) {
@@ -478,6 +526,28 @@ export class CamerasComponent {
       this.dialogLiveToggleLabel.textContent = isLiveOrPending ? 'Stop' : 'Live';
       this.dialogLiveToggleBtn.title = isLiveOrPending ? 'Stop HD live stream' : 'Start HD live stream';
     }
+
+    this.applyModalLiveYoloState();
+  }
+
+  applyModalLiveYoloState() {
+    const btn = this.dialogLiveYoloBtn;
+    const label = this.dialogLiveYoloLabel;
+    if (!btn || !label) return;
+
+    const liveActive =
+      this.modalLiveState.state === 'connecting' || this.modalLiveState.state === 'live';
+
+    btn.classList.toggle('hidden', !liveActive);
+    if (!liveActive) {
+      this.modalLiveYoloEnabled = false;
+    }
+
+    const enabled = liveActive && this.modalLiveYoloEnabled;
+    btn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    btn.classList.toggle('btn-primary', enabled);
+    btn.classList.toggle('btn-secondary', !enabled);
+    label.textContent = enabled ? 'Live YOLO: ON' : 'Live YOLO: OFF';
   }
 
   pauseGridStreamsForModal() {
@@ -523,6 +593,7 @@ export class CamerasComponent {
       this.dialogSnapshotTimestamp.textContent = 'Connecting HD...';
     }
 
+    this.modalLiveYoloEnabled = false;
     this.setModalLiveState('connecting', 'Connecting HD...');
     // Start HD stream first so an active WebSocket stays open when background grid streams stop.
     this.liveStream.play(id, STREAM_QUALITY.HD, { yolo: false });
@@ -538,7 +609,10 @@ export class CamerasComponent {
     if (id !== null) {
       this.liveStream.stop(id, STREAM_QUALITY.HD);
     }
+    this.modalLiveYoloEnabled = false;
     revokeImageBlobUrl(this.dialogImg);
+    this.clearCanvas();
+    this.resultsBar?.classList.add('hidden');
     this.setModalLiveState('snapshot', '');
 
     if (loadSnapshot && id !== null && this.mediaDialog?.open) {
@@ -806,25 +880,33 @@ export class CamerasComponent {
     }
   }
 
-  drawDetections(objects) {
+  drawDetections(objects, frameWidth = 0, frameHeight = 0) {
     const img = this.dialogImg;
     const canvas = this.dialogCanvas;
-    if (!img.complete || img.naturalWidth === 0) return;
+    if (!canvas) return;
 
-    // Match canvas coordinate size to image natural size
-    canvas.width = img.naturalWidth;
-    canvas.height = img.naturalHeight;
+    const targetWidth = frameWidth > 0 ? frameWidth : img?.naturalWidth || 0;
+    const targetHeight = frameHeight > 0 ? frameHeight : img?.naturalHeight || 0;
+    if (targetWidth === 0 || targetHeight === 0) return;
+
+    // Match canvas coordinate size to the active frame dimensions
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
 
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     if (!objects || objects.length === 0) return;
 
-    objects.forEach(obj => {
-      const x = obj.x1;
-      const y = obj.y1;
-      const width = obj.x2 - obj.x1;
-      const height = obj.y2 - obj.y1;
+    objects.forEach((obj) => {
+      const [x1, y1, x2, y2] = Array.isArray(obj.bbox)
+        ? obj.bbox
+        : [obj.x1, obj.y1, obj.x2, obj.y2];
+      const x = x1;
+      const y = y1;
+      const width = x2 - x1;
+      const height = y2 - y1;
+      const classLabel = obj.label ?? obj.class ?? 'object';
 
       // Box styling
       ctx.strokeStyle = '#22c55e'; // Vibrant green
@@ -833,7 +915,7 @@ export class CamerasComponent {
 
       // Label background & text
       const confidencePercent = Math.round(obj.confidence * 100);
-      const label = `${obj.class} ${confidencePercent}%`;
+      const label = `${classLabel} ${confidencePercent}%`;
 
       const fontSize = Math.max(14, Math.round(canvas.width / 50));
       ctx.font = `bold ${fontSize}px sans-serif`;
@@ -858,8 +940,9 @@ export class CamerasComponent {
     }
 
     const counts = {};
-    objects.forEach(o => {
-      counts[o.class] = (counts[o.class] || 0) + 1;
+    objects.forEach((o) => {
+      const cls = o.label ?? o.class ?? 'object';
+      counts[cls] = (counts[cls] || 0) + 1;
     });
 
     const summaryParts = Object.entries(counts).map(([cls, count]) => `${count} ${cls}${count > 1 ? 's' : ''}`);

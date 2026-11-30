@@ -171,12 +171,36 @@ pub enum WsClientCommand {
     Play {
         camera_id: app_core::CameraId,
         quality: app_services::StreamQuality,
+        #[serde(default)]
+        yolo: bool,
     },
     Stop {
         camera_id: app_core::CameraId,
         quality: app_services::StreamQuality,
     },
     StopAll,
+    SetYolo {
+        camera_id: app_core::CameraId,
+        quality: app_services::StreamQuality,
+        enabled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WsDetectedObject {
+    pub label: String,
+    pub confidence: f32,
+    pub bbox: [f32; 4],
+}
+
+impl From<app_core::domain::object::Object> for WsDetectedObject {
+    fn from(obj: app_core::domain::object::Object) -> Self {
+        Self {
+            label: obj.class.to_string(),
+            confidence: obj.confidence,
+            bbox: [obj.bbox.x1, obj.bbox.y1, obj.bbox.x2, obj.bbox.y2],
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +212,13 @@ pub enum WsServerEvent {
         state: app_services::StreamStatusState,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+    Detections {
+        camera_id: app_core::CameraId,
+        quality: app_services::StreamQuality,
+        frame_width: u32,
+        frame_height: u32,
+        objects: Vec<WsDetectedObject>,
     },
 }
 

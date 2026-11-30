@@ -1,5 +1,7 @@
 use crate::{
-    dto::{GenericMessageResponse, StreamQuery, WsClientCommand, WsServerEvent},
+    dto::{
+        GenericMessageResponse, StreamQuery, WsClientCommand, WsDetectedObject, WsServerEvent,
+    },
     state::AppState,
 };
 use app_core::CameraId;
@@ -18,12 +20,17 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use tokio::{
-    sync::{broadcast::error::RecvError, mpsc},
+    sync::{broadcast::error::RecvError, mpsc, watch},
     task::JoinHandle,
 };
 use tracing::{debug, warn};
 
 const WS_OUTBOUND_CAPACITY: usize = 64;
+
+struct ActiveStreamSession {
+    task: JoinHandle<()>,
+    yolo_tx: watch::Sender<bool>,
+}
 
 pub fn encode_binary_frame(camera_id: CameraId, quality: StreamQuality, jpeg_bytes: &[u8]) -> Bytes {
     let mut buf = BytesMut::with_capacity(9 + jpeg_bytes.len());
@@ -154,7 +161,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     });
 
-    let mut active_streams: HashMap<StreamKey, JoinHandle<()>> = HashMap::new();
+    let mut active_streams: HashMap<StreamKey, ActiveStreamSession> = HashMap::new();
 
     while let Some(incoming) = ws_rx.next().await {
         match incoming {
@@ -170,8 +177,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
-    for (_, task) in active_streams.drain() {
-        task.abort();
+    for (_, session) in active_streams.drain() {
+        session.task.abort();
     }
     writer_task.abort();
 }
@@ -180,7 +187,7 @@ async fn handle_text_command(
     text: &str,
     state: &AppState,
     outbound_tx: &mpsc::Sender<Message>,
-    active_streams: &mut HashMap<StreamKey, JoinHandle<()>>,
+    active_streams: &mut HashMap<StreamKey, ActiveStreamSession>,
 ) {
     let cmd: WsClientCommand = match serde_json::from_str(text) {
         Ok(c) => c,
@@ -191,20 +198,33 @@ async fn handle_text_command(
     };
 
     match cmd {
-        WsClientCommand::Play { camera_id, quality } => {
+        WsClientCommand::Play {
+            camera_id,
+            quality,
+            yolo,
+        } => {
             let key = StreamKey { camera_id, quality };
             if let Some(existing) = active_streams.get(&key)
-                && !existing.is_finished()
+                && !existing.task.is_finished()
             {
+                let _ = existing.yolo_tx.send(yolo);
                 return;
             }
 
             match state.stream_manager.subscribe(camera_id, quality).await {
                 Ok(mut sub) => {
                     let tx = outbound_tx.clone();
+                    let state_clone = state.clone();
+                    let (yolo_tx, mut yolo_rx) = watch::channel(yolo);
+                    let interval_dur = state.stream_manager.live_yolo_interval();
+
                     let task = tokio::spawn(async move {
                         let initial = sub.status.borrow().clone();
                         send_status_event(&tx, initial).await;
+
+                        let mut yolo_enabled = *yolo_rx.borrow();
+                        let mut yolo_interval = tokio::time::interval(interval_dur);
+                        yolo_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
                         loop {
                             tokio::select! {
@@ -231,10 +251,40 @@ async fn handle_text_command(
                                         break;
                                     }
                                 }
+                                res = yolo_rx.changed() => {
+                                    if res.is_err() {
+                                        break;
+                                    }
+                                    let next_enabled = *yolo_rx.borrow();
+                                    if next_enabled && !yolo_enabled {
+                                        // Re-arm interval so enabling Live YOLO runs immediately on the next tick.
+                                        yolo_interval = tokio::time::interval(interval_dur);
+                                        yolo_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                    }
+                                    yolo_enabled = next_enabled;
+                                }
+                                _ = yolo_interval.tick(), if yolo_enabled => {
+                                    let Some(frame) = state_clone.stream_manager.latest_frame(key).await else {
+                                        continue;
+                                    };
+                                    let Some(objects) = state_clone.media_service.try_detect_frame(&frame).await else {
+                                        continue;
+                                    };
+                                    let (frame_width, frame_height) =
+                                        parse_jpeg_dimensions(&frame).unwrap_or((0, 0));
+                                    let event = WsServerEvent::Detections {
+                                        camera_id,
+                                        quality,
+                                        frame_width,
+                                        frame_height,
+                                        objects: objects.into_iter().map(WsDetectedObject::from).collect(),
+                                    };
+                                    send_ws_event(&tx, event).await;
+                                }
                             }
                         }
                     });
-                    active_streams.insert(key, task);
+                    active_streams.insert(key, ActiveStreamSession { task, yolo_tx });
                 }
                 Err(err) => {
                     send_status_event(
@@ -252,8 +302,8 @@ async fn handle_text_command(
         }
         WsClientCommand::Stop { camera_id, quality } => {
             let key = StreamKey { camera_id, quality };
-            if let Some(task) = active_streams.remove(&key) {
-                task.abort();
+            if let Some(session) = active_streams.remove(&key) {
+                session.task.abort();
                 send_status_event(
                     outbound_tx,
                     StreamStatusEvent {
@@ -267,8 +317,8 @@ async fn handle_text_command(
             }
         }
         WsClientCommand::StopAll => {
-            for (key, task) in active_streams.drain() {
-                task.abort();
+            for (key, session) in active_streams.drain() {
+                session.task.abort();
                 send_status_event(
                     outbound_tx,
                     StreamStatusEvent {
@@ -281,14 +331,81 @@ async fn handle_text_command(
                 .await;
             }
         }
+        WsClientCommand::SetYolo {
+            camera_id,
+            quality,
+            enabled,
+        } => {
+            let key = StreamKey { camera_id, quality };
+            if let Some(session) = active_streams.get(&key)
+                && !session.task.is_finished()
+            {
+                let _ = session.yolo_tx.send(enabled);
+            }
+        }
     }
 }
 
 async fn send_status_event(outbound_tx: &mpsc::Sender<Message>, event: StreamStatusEvent) {
-    let payload: WsServerEvent = event.into();
+    send_ws_event(outbound_tx, event.into()).await;
+}
+
+async fn send_ws_event(outbound_tx: &mpsc::Sender<Message>, payload: WsServerEvent) {
     if let Ok(json) = serde_json::to_string(&payload) {
         let _ = outbound_tx.send(Message::Text(json.into())).await;
     }
+}
+
+/// Extracts `(width, height)` from a JPEG SOF marker without decoding pixel data.
+pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+
+    let mut pos = 2;
+    while pos + 1 < jpeg.len() {
+        while pos < jpeg.len() && jpeg[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            break;
+        }
+
+        let marker = jpeg[pos];
+        pos += 1;
+
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+
+        if pos + 2 > jpeg.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > jpeg.len() {
+            break;
+        }
+
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let height = u16::from_be_bytes([jpeg[pos + 3], jpeg[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]) as u32;
+            return Some((width, height));
+        }
+
+        pos += seg_len;
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1002,6 +1119,379 @@ mod tests {
             factory.open_calls.load(Ordering::SeqCst),
             1,
             "WS and MJPEG clients must share a single FrameSource"
+        );
+    }
+
+    fn minimal_jpeg_with_dimensions(width: u16, height: u16) -> Bytes {
+        let mut bytes = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, // SOF0
+            0x00, 0x11, // length = 17
+            0x08, // precision = 8
+        ];
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[
+            0x03, // components
+            0x01, 0x11, 0x00, // Y
+            0x02, 0x11, 0x01, // Cb
+            0x03, 0x11, 0x01, // Cr
+            0xFF, 0xD9, // EOI
+        ]);
+        Bytes::from(bytes)
+    }
+
+    struct CustomFrameFactory {
+        frame: Bytes,
+    }
+
+    #[async_trait]
+    impl FrameSourceFactory for CustomFrameFactory {
+        async fn open(&self, _: &str, _: &StreamProfileConfig) -> anyhow::Result<FrameSource> {
+            let (tx, rx) = mpsc::channel(8);
+            let frame = self.frame.clone();
+            tokio::spawn(async move {
+                loop {
+                    if tx.send(Ok(frame.clone())).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            Ok(FrameSource {
+                frames: rx,
+                _guard: None,
+            })
+        }
+    }
+
+    struct MockYoloDetector {
+        calls: Arc<AtomicUsize>,
+        objects: Vec<Object>,
+    }
+
+    impl ObjectDetector for MockYoloDetector {
+        fn detect(&mut self, _: &[u8], _: f32, _: &[ObjectClass]) -> anyhow::Result<Vec<Object>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.objects.clone())
+        }
+    }
+
+    async fn build_yolo_test_state(
+        detector: Arc<Mutex<dyn ObjectDetector>>,
+        bot_config: BotConfig,
+        streaming_config: StreamingConfig,
+        frame: Bytes,
+    ) -> AppState {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(bot_config, store));
+        repo.add_camera(CameraData {
+            id: 7,
+            name: "Yard".to_string(),
+            address: "192.168.1.77".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient {
+                conn: CameraConnectionData {
+                    uri: "http://192.168.1.77/onvif/device_service".to_string(),
+                    username: "admin".to_string(),
+                    password: "secret".to_string(),
+                },
+                fail_rtsp_lookup: false,
+            }),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let factory = Arc::new(CustomFrameFactory { frame });
+        let stream_manager = Arc::new(StreamManager::with_factory(
+            repo.clone(),
+            streaming_config,
+            factory,
+            Duration::from_millis(80),
+        ));
+        let auth_service = Arc::new(AuthService::new(AuthConfig {
+            enabled: false,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            jwt_secret: "test-jwt-secret".to_string(),
+            token_expiration_hours: 1,
+        }));
+
+        AppState {
+            auth_service,
+            camera_service: Arc::new(CameraService::new(repo.clone())),
+            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            config_service: Arc::new(ConfigService::new(repo)),
+            stream_manager,
+        }
+    }
+
+    #[test]
+    fn test_parse_jpeg_dimensions() {
+        let jpeg = minimal_jpeg_with_dimensions(1280, 720);
+        assert_eq!(parse_jpeg_dimensions(&jpeg), Some((1280, 720)));
+        assert_eq!(parse_jpeg_dimensions(&[0x00, 0x01, 0x02]), None);
+    }
+
+    #[tokio::test]
+    async fn test_ws_live_yolo_detections_filtering_and_schema() {
+        use app_core::domain::object::BoundingBox;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(MockYoloDetector {
+            calls: calls.clone(),
+            objects: vec![
+                Object {
+                    class: ObjectClass::Person,
+                    confidence: 0.91,
+                    bbox: BoundingBox {
+                        x1: 10.0,
+                        y1: 20.0,
+                        x2: 110.0,
+                        y2: 220.0,
+                    },
+                },
+                Object {
+                    class: ObjectClass::Car,
+                    confidence: 0.85,
+                    bbox: BoundingBox {
+                        x1: 0.0,
+                        y1: 0.0,
+                        x2: 50.0,
+                        y2: 50.0,
+                    },
+                },
+                Object {
+                    class: ObjectClass::Person,
+                    confidence: 0.30,
+                    bbox: BoundingBox {
+                        x1: 5.0,
+                        y1: 5.0,
+                        x2: 15.0,
+                        y2: 15.0,
+                    },
+                },
+            ],
+        }));
+
+        let bot_config = BotConfig {
+            polling_seconds: 1,
+            between_seconds: 600,
+            send_errors: false,
+            auto_renewal: false,
+            recording_clip: 10,
+            detector: DetectorConfig {
+                enable: true,
+                min_confidence: 0.60,
+                types: vec![ObjectClass::Person],
+            },
+            manual_detection: Default::default(),
+        };
+
+        let state = build_yolo_test_state(
+            detector,
+            bot_config,
+            StreamingConfig::default(),
+            minimal_jpeg_with_dimensions(1280, 720),
+        )
+        .await;
+        let app = create_router(state);
+        let mut ws = connect_in_memory_ws(app, "/api/v1/stream/ws").await;
+
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"hd","yolo":false}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        // Wait for at least one binary frame while YOLO is OFF, ensuring no detections arrive.
+        let mut saw_frame = false;
+        for _ in 0..15 {
+            match ws.next().await {
+                Some(Ok(TungsteniteMsg::Binary(_))) => {
+                    saw_frame = true;
+                    break;
+                }
+                Some(Ok(TungsteniteMsg::Text(txt))) => {
+                    let val: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    assert_ne!(val["type"], "detections", "YOLO should be OFF initially");
+                }
+                _ => break,
+            }
+        }
+        assert!(saw_frame, "expected binary frame before enabling YOLO");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Enable Live YOLO via set_yolo
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"set_yolo","camera_id":7,"quality":"hd","enabled":true}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let detection_json = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let TungsteniteMsg::Text(txt) = msg {
+                    let val: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    if val["type"] == "detections" {
+                        return Some(val);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for detections event")
+        .expect("stream closed before detections event");
+
+        assert_eq!(detection_json["camera_id"], 7);
+        assert_eq!(detection_json["quality"], "hd");
+        assert_eq!(detection_json["frame_width"], 1280);
+        assert_eq!(detection_json["frame_height"], 720);
+        let objects = detection_json["objects"].as_array().unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["label"], "person");
+        assert!((objects[0]["confidence"].as_f64().unwrap() - 0.91).abs() < 1e-4);
+        assert_eq!(objects[0]["bbox"], serde_json::json!([10.0, 20.0, 110.0, 220.0]));
+    }
+
+    #[tokio::test]
+    async fn test_ws_live_yolo_enforces_minimum_500ms_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(MockYoloDetector {
+            calls: calls.clone(),
+            objects: vec![],
+        }));
+
+        let bot_config = BotConfig {
+            polling_seconds: 1,
+            between_seconds: 600,
+            send_errors: false,
+            auto_renewal: false,
+            recording_clip: 10,
+            detector: DetectorConfig {
+                enable: true,
+                min_confidence: 0.5,
+                types: vec![ObjectClass::Person],
+            },
+            manual_detection: Default::default(),
+        };
+
+        let streaming_config = StreamingConfig {
+            live_yolo_interval_ms: 50,
+            ..StreamingConfig::default()
+        };
+
+        let state = build_yolo_test_state(
+            detector,
+            bot_config,
+            streaming_config,
+            minimal_jpeg_with_dimensions(640, 360),
+        )
+        .await;
+        let app = create_router(state);
+        let mut ws = connect_in_memory_ws(app, "/api/v1/stream/ws").await;
+
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"grid","yolo":true}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let _ = tokio::time::timeout(Duration::from_millis(650), async {
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await;
+
+        let count = calls.load(Ordering::SeqCst);
+        assert!(
+            count <= 2,
+            "500ms floor must limit calls over 650ms to at most 2, got {count}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ws_live_yolo_skips_immediately_when_detector_mutex_held() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(MockYoloDetector {
+            calls: calls.clone(),
+            objects: vec![],
+        }));
+
+        let bot_config = BotConfig {
+            polling_seconds: 1,
+            between_seconds: 600,
+            send_errors: false,
+            auto_renewal: false,
+            recording_clip: 10,
+            detector: DetectorConfig {
+                enable: true,
+                min_confidence: 0.5,
+                types: vec![ObjectClass::Person],
+            },
+            manual_detection: Default::default(),
+        };
+
+        let state = build_yolo_test_state(
+            detector.clone(),
+            bot_config,
+            StreamingConfig {
+                live_yolo_interval_ms: 500,
+                ..StreamingConfig::default()
+            },
+            minimal_jpeg_with_dimensions(640, 360),
+        )
+        .await;
+
+        // Hold the ObjectDetector mutex externally (simulating ONVIF alert classification).
+        let _external_guard = detector.lock().await;
+
+        let app = create_router(state);
+        let mut ws = connect_in_memory_ws(app, "/api/v1/stream/ws").await;
+
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"grid","yolo":true}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut frame_count = 0usize;
+        let _ = tokio::time::timeout(Duration::from_millis(650), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    TungsteniteMsg::Binary(_) => frame_count += 1,
+                    TungsteniteMsg::Text(txt) => {
+                        let val: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                        assert_ne!(
+                            val["type"], "detections",
+                            "no detections should be emitted while detector mutex is held"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        assert!(frame_count > 0, "video frames must continue flowing");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "detector must be skipped via try_lock without blocking"
         );
     }
 }
