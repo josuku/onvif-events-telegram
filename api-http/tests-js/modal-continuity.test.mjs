@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ModalContinuityCoordinator } from '../web/js/live-stream.js';
+import {
+  LiveStreamClient,
+  ModalContinuityCoordinator,
+  STREAM_QUALITY,
+} from '../web/js/live-stream.js';
 
 function createHarness({ cardStates = {}, activeGrid = [], canResumeGrid = true } = {}) {
   const events = [];
@@ -10,11 +14,27 @@ function createHarness({ cardStates = {}, activeGrid = [], canResumeGrid = true 
   const coordinator = new ModalContinuityCoordinator({
     getCardState: (cameraId) => cards.get(Number(cameraId)) || 'snapshot',
     getActiveGridStreams: () => Array.from(gridStreams.values(), (s) => ({ ...s })),
-    startModalHd: (cameraId) => {
-      events.push(`startHd:${cameraId}`);
+    startModalStream: (cameraId, quality = STREAM_QUALITY.GRID, opts = {}) => {
+      const yolo = Boolean(opts.yolo);
+      events.push(`startModal:${cameraId}:${quality}:yolo=${yolo}`);
     },
-    stopModalHd: (cameraId) => {
-      events.push(`stopHd:${cameraId}`);
+    stopModalStream: (cameraId, quality = STREAM_QUALITY.GRID) => {
+      events.push(`stopModal:${cameraId}:${quality}`);
+      if (quality === STREAM_QUALITY.GRID) {
+        gridStreams.delete(Number(cameraId));
+        cards.set(Number(cameraId), 'snapshot');
+      }
+    },
+    switchStreamQuality: (cameraId, fromQuality, toQuality, opts = {}) => {
+      const yolo = Boolean(opts.yolo);
+      events.push(`switchQuality:${cameraId}:${fromQuality}->${toQuality}:yolo=${yolo}`);
+      if (fromQuality === STREAM_QUALITY.GRID) {
+        gridStreams.delete(Number(cameraId));
+      }
+      if (toQuality === STREAM_QUALITY.GRID) {
+        gridStreams.set(Number(cameraId), { cameraId: Number(cameraId), yolo });
+        cards.set(Number(cameraId), 'connecting');
+      }
     },
     pauseGridStream: (cameraId) => {
       events.push(`pauseGrid:${cameraId}`);
@@ -27,13 +47,16 @@ function createHarness({ cardStates = {}, activeGrid = [], canResumeGrid = true 
       gridStreams.set(Number(cameraId), { cameraId: Number(cameraId), yolo });
       cards.set(Number(cameraId), 'connecting');
     },
+    setStreamYolo: (cameraId, quality, enabled) => {
+      events.push(`setYolo:${cameraId}:${quality}:${Boolean(enabled)}`);
+    },
     canResumeGrid: () => canResumeGrid,
   });
 
   return { coordinator, events, gridStreams, cards };
 }
 
-test('preview-click on a live card opens Hd mode, pauses Grid streams, and starts Hd before stopping Grid', () => {
+test('preview-click on a live card reuses its active grid stream with zero reconnects and pauses only other grid cameras', () => {
   const { coordinator, events, gridStreams } = createHarness({
     cardStates: { 1: 'live', 2: 'connecting' },
     activeGrid: [
@@ -44,17 +67,19 @@ test('preview-click on a live card opens Hd mode, pauses Grid streams, and start
 
   const result = coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
 
-  assert.deepEqual(result, { mode: 'hd', bridgeFromCard: true });
-  assert.equal(gridStreams.size, 0);
-  assert.deepEqual(events, [
-    'startHd:1',
-    'pauseGrid:1',
-    'pauseGrid:2',
-  ]);
+  assert.deepEqual(result, {
+    mode: 'live',
+    quality: STREAM_QUALITY.GRID,
+    initialState: 'live',
+    bridgeFromCard: true,
+  });
+  assert.equal(gridStreams.has(1), true);
+  assert.equal(gridStreams.has(2), false);
+  assert.deepEqual(events, ['pauseGrid:2']);
 });
 
-test('preview-click on a connecting card opens Hd mode and pauses background Grid streams', () => {
-  const { coordinator, events } = createHarness({
+test('preview-click on a connecting card reuses its pending grid stream and pauses only other grid cameras', () => {
+  const { coordinator, events, gridStreams } = createHarness({
     cardStates: { 1: 'connecting', 2: 'live' },
     activeGrid: [
       { cameraId: 1, yolo: false },
@@ -64,12 +89,14 @@ test('preview-click on a connecting card opens Hd mode and pauses background Gri
 
   const result = coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
 
-  assert.deepEqual(result, { mode: 'hd', bridgeFromCard: true });
-  assert.deepEqual(events, [
-    'startHd:1',
-    'pauseGrid:1',
-    'pauseGrid:2',
-  ]);
+  assert.deepEqual(result, {
+    mode: 'live',
+    quality: STREAM_QUALITY.GRID,
+    initialState: 'connecting',
+    bridgeFromCard: true,
+  });
+  assert.equal(gridStreams.has(1), true);
+  assert.deepEqual(events, ['pauseGrid:2']);
 });
 
 test('preview-click on a snapshot card opens Snapshot mode without pausing Grid streams', () => {
@@ -80,7 +107,11 @@ test('preview-click on a snapshot card opens Snapshot mode without pausing Grid 
 
   const result = coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
 
-  assert.deepEqual(result, { mode: 'snapshot', bridgeFromCard: false });
+  assert.deepEqual(result, {
+    mode: 'snapshot',
+    quality: STREAM_QUALITY.GRID,
+    bridgeFromCard: false,
+  });
   assert.equal(gridStreams.size, 1);
   assert.deepEqual(events, []);
 });
@@ -95,6 +126,7 @@ test('explicit snapshot and detect intents on a live card honor their modes with
   });
   assert.deepEqual(c1.openModal({ cameraId: 1, intent: 'snapshot' }), {
     mode: 'snapshot',
+    quality: STREAM_QUALITY.GRID,
     bridgeFromCard: false,
   });
   assert.equal(g1.size, 2);
@@ -109,13 +141,14 @@ test('explicit snapshot and detect intents on a live card honor their modes with
   });
   assert.deepEqual(c2.openModal({ cameraId: 1, intent: 'detect' }), {
     mode: 'detect',
+    quality: STREAM_QUALITY.GRID,
     bridgeFromCard: false,
   });
   assert.equal(g2.size, 2);
   assert.deepEqual(e2, []);
 });
 
-test('closing modal while live or connecting restores paused Grid streams before stopping Hd', () => {
+test('closing modal while live on grid keeps camera 1 running uninterrupted, resets modal YOLO, and resumes other grid cameras', () => {
   const { coordinator, events } = createHarness({
     cardStates: { 1: 'live', 2: 'live' },
     activeGrid: [
@@ -127,20 +160,19 @@ test('closing modal while live or connecting restores paused Grid streams before
   coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
   events.length = 0;
 
-  const restored = coordinator.closeModal({ modalState: 'connecting' });
+  const closed = coordinator.closeModal({ modalState: 'live', modalYoloEnabled: true });
 
-  assert.deepEqual(restored, [
-    { cameraId: 1, yolo: false },
-    { cameraId: 2, yolo: true },
-  ]);
+  assert.deepEqual(closed, {
+    keptGridCameraId: 1,
+    resumedCameras: [{ cameraId: 2, yolo: true }],
+  });
   assert.deepEqual(events, [
-    'startGrid:1:yolo=false',
     'startGrid:2:yolo=true',
-    'stopHd:1',
+    'setYolo:1:grid:false',
   ]);
 });
 
-test('closing modal keeps modal camera streaming in Grid even if live was started inside modal', () => {
+test('starting live inside a snapshot modal defaults to grid quality and keeps camera live in grid on close without reconnects', () => {
   const { coordinator, events } = createHarness({
     cardStates: { 1: 'snapshot', 2: 'live' },
     activeGrid: [{ cameraId: 2, yolo: false }],
@@ -149,25 +181,70 @@ test('closing modal keeps modal camera streaming in Grid even if live was starte
   coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
   coordinator.startModalLive();
   assert.deepEqual(events, [
-    'startHd:1',
+    'startModal:1:grid:yolo=false',
     'pauseGrid:2',
   ]);
 
   events.length = 0;
-  const restored = coordinator.closeModal({ modalState: 'live' });
+  const closed = coordinator.closeModal({ modalState: 'live', modalYoloEnabled: false });
 
-  assert.deepEqual(restored, [
-    { cameraId: 2, yolo: false },
-    { cameraId: 1, yolo: false },
-  ]);
+  assert.deepEqual(closed, {
+    keptGridCameraId: 1,
+    resumedCameras: [{ cameraId: 2, yolo: false }],
+  });
+  assert.deepEqual(events, ['startGrid:2:yolo=false']);
+});
+
+test('switching quality inside modal uses non-overlapping switchQuality and hands back hd->grid on close', () => {
+  const { coordinator, events } = createHarness({
+    cardStates: { 1: 'live', 2: 'live' },
+    activeGrid: [
+      { cameraId: 1, yolo: false },
+      { cameraId: 2, yolo: true },
+    ],
+  });
+
+  coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
+  events.length = 0;
+
+  assert.equal(coordinator.switchModalQuality(STREAM_QUALITY.HD, { yolo: true }), true);
+  assert.deepEqual(events, ['switchQuality:1:grid->hd:yolo=true']);
+
+  events.length = 0;
+  const closed = coordinator.closeModal({ modalState: 'live', modalYoloEnabled: true });
+  assert.deepEqual(closed, {
+    keptGridCameraId: 1,
+    resumedCameras: [{ cameraId: 2, yolo: true }],
+  });
   assert.deepEqual(events, [
-    'startGrid:2:yolo=false',
-    'startGrid:1:yolo=false',
-    'stopHd:1',
+    'startGrid:2:yolo=true',
+    'switchQuality:1:hd->grid:yolo=false',
   ]);
 });
 
-test('explicit stop inside modal prevents restarting modal camera in Grid while resuming other paused Grid cameras', () => {
+test('switching grid->hd->grid inside modal then closing keeps camera 1 running without extra restart', () => {
+  const { coordinator, events } = createHarness({
+    cardStates: { 1: 'live', 2: 'live' },
+    activeGrid: [
+      { cameraId: 1, yolo: false },
+      { cameraId: 2, yolo: false },
+    ],
+  });
+
+  coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
+  coordinator.switchModalQuality(STREAM_QUALITY.HD, { yolo: false });
+  coordinator.switchModalQuality(STREAM_QUALITY.GRID, { yolo: false });
+  events.length = 0;
+
+  const closed = coordinator.closeModal({ modalState: 'live', modalYoloEnabled: false });
+  assert.deepEqual(closed, {
+    keptGridCameraId: 1,
+    resumedCameras: [{ cameraId: 2, yolo: false }],
+  });
+  assert.deepEqual(events, ['startGrid:2:yolo=false']);
+});
+
+test('explicit stop inside modal stops active quality and prevents keeping modal camera on close while resuming others', () => {
   const { coordinator, events } = createHarness({
     cardStates: { 1: 'live', 2: 'live' },
     activeGrid: [
@@ -180,19 +257,19 @@ test('explicit stop inside modal prevents restarting modal camera in Grid while 
   events.length = 0;
 
   coordinator.stopModalLive({ explicit: true });
-  assert.deepEqual(events, ['stopHd:1']);
+  assert.deepEqual(events, ['stopModal:1:grid']);
 
   events.length = 0;
-  const restored = coordinator.closeModal({ modalState: 'snapshot' });
+  const closed = coordinator.closeModal({ modalState: 'snapshot' });
 
-  assert.deepEqual(restored, [{ cameraId: 2, yolo: true }]);
-  assert.deepEqual(events, [
-    'startGrid:2:yolo=true',
-    'stopHd:1',
-  ]);
+  assert.deepEqual(closed, {
+    keptGridCameraId: null,
+    resumedCameras: [{ cameraId: 2, yolo: true }],
+  });
+  assert.deepEqual(events, ['startGrid:2:yolo=true']);
 });
 
-test('restarting live inside modal after an explicit stop clears explicit stop flag for close', () => {
+test('restarting live inside modal after explicit stop clears explicit stop flag for close', () => {
   const { coordinator, events } = createHarness({
     cardStates: { 1: 'live', 2: 'live' },
     activeGrid: [
@@ -206,38 +283,37 @@ test('restarting live inside modal after an explicit stop clears explicit stop f
   coordinator.startModalLive();
   events.length = 0;
 
-  const restored = coordinator.closeModal({ modalState: 'live' });
+  const closed = coordinator.closeModal({ modalState: 'live' });
 
-  assert.deepEqual(restored, [
-    { cameraId: 1, yolo: false },
-    { cameraId: 2, yolo: false },
-  ]);
-  assert.deepEqual(events, [
-    'startGrid:1:yolo=false',
-    'startGrid:2:yolo=false',
-    'stopHd:1',
-  ]);
+  assert.deepEqual(closed, {
+    keptGridCameraId: 1,
+    resumedCameras: [{ cameraId: 2, yolo: false }],
+  });
+  assert.deepEqual(events, ['startGrid:2:yolo=false']);
 });
 
-test('closing modal does not resume Grid streams when canResumeGrid is false', () => {
+test('closing modal when canResumeGrid is false stops modal stream and does not resume paused grid cameras', () => {
   let resumeAllowed = true;
   const events = [];
   const coordinator = new ModalContinuityCoordinator({
     getCardState: () => 'live',
     getActiveGridStreams: () => [{ cameraId: 1, yolo: false }, { cameraId: 2, yolo: false }],
-    startModalHd: (id) => events.push(`startHd:${id}`),
-    stopModalHd: (id) => events.push(`stopHd:${id}`),
+    startModalStream: (id, q) => events.push(`startModal:${id}:${q}`),
+    stopModalStream: (id, q) => events.push(`stopModal:${id}:${q}`),
+    switchStreamQuality: (id, fromQ, toQ) => events.push(`switchQuality:${id}:${fromQ}->${toQ}`),
     pauseGridStream: (id) => events.push(`pauseGrid:${id}`),
     startGridStream: (id) => events.push(`startGrid:${id}`),
     canResumeGrid: () => resumeAllowed,
   });
 
   coordinator.openModal({ cameraId: 1, intent: 'preview-click' });
+  coordinator.switchModalQuality(STREAM_QUALITY.HD, { yolo: false });
   resumeAllowed = false;
   events.length = 0;
 
-  coordinator.closeModal({ modalState: 'live' });
-  assert.deepEqual(events, ['stopHd:1']);
+  const closed = coordinator.closeModal({ modalState: 'live' });
+  assert.deepEqual(closed, { keptGridCameraId: null, resumedCameras: [] });
+  assert.deepEqual(events, ['stopModal:1:hd']);
 });
 
 test('reset clears paused Grid and modal state', () => {
@@ -250,7 +326,63 @@ test('reset clears paused Grid and modal state', () => {
   coordinator.reset();
   events.length = 0;
 
-  const restored = coordinator.closeModal({ modalState: 'snapshot' });
-  assert.deepEqual(restored, []);
+  const closed = coordinator.closeModal({ modalState: 'snapshot' });
+  assert.deepEqual(closed, { keptGridCameraId: null, resumedCameras: [] });
   assert.deepEqual(events, []);
+});
+
+test('LiveStreamClient.switchQuality keeps WebSocket open and sends stop before play', () => {
+  const sent = [];
+  let closedCount = 0;
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.binaryType = 'arraybuffer';
+      this.listeners = new Map();
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+
+    send(data) {
+      sent.push(JSON.parse(data));
+    }
+
+    close() {
+      closedCount += 1;
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+
+  const prevWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  try {
+    const client = new LiveStreamClient({
+      buildUrl: () => 'ws://localhost/api/v1/stream/ws',
+    });
+
+    client.play(1, STREAM_QUALITY.GRID, { yolo: false });
+    sent.length = 0;
+
+    client.switchQuality(1, STREAM_QUALITY.GRID, STREAM_QUALITY.HD, { yolo: true });
+
+    assert.equal(closedCount, 0);
+    assert.equal(client.isActive(1, STREAM_QUALITY.GRID), false);
+    assert.equal(client.isActive(1, STREAM_QUALITY.HD), true);
+    assert.deepEqual(sent, [
+      { type: 'stop', camera_id: 1, quality: 'grid' },
+      { type: 'play', camera_id: 1, quality: 'hd', yolo: true },
+    ]);
+  } finally {
+    globalThis.WebSocket = prevWebSocket;
+  }
 });

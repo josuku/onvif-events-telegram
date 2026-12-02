@@ -19,6 +19,7 @@ export class CamerasComponent {
     this.cardStates = new Map();
     this.lastGridBlobs = new Map();
     this.modalLiveState = { state: 'snapshot', message: '' };
+    this.modalQuality = STREAM_QUALITY.GRID;
     this.modalLiveYoloEnabled = false;
     this.externalPauseActive = false;
 
@@ -40,21 +41,29 @@ export class CamerasComponent {
         this.liveStream
           .getActiveStreams()
           .filter((s) => s.quality === STREAM_QUALITY.GRID),
-      startModalHd: (cameraId) => {
-        this.liveStream.play(Number(cameraId), STREAM_QUALITY.HD, { yolo: false });
+      startModalStream: (cameraId, quality = STREAM_QUALITY.GRID, opts = {}) => {
+        this.liveStream.play(Number(cameraId), quality, opts);
       },
-      stopModalHd: (cameraId) => {
-        this.liveStream.stop(Number(cameraId), STREAM_QUALITY.HD);
+      stopModalStream: (cameraId, quality = STREAM_QUALITY.GRID) => {
+        this.liveStream.stop(Number(cameraId), quality);
+      },
+      switchStreamQuality: (cameraId, fromQuality, toQuality, opts = {}) => {
+        this.liveStream.switchQuality(Number(cameraId), fromQuality, toQuality, opts);
+        if (toQuality === STREAM_QUALITY.GRID) {
+          this.setCardLiveState(cameraId, 'connecting', 'Connecting...');
+        }
       },
       pauseGridStream: (cameraId) => {
-        this.liveStream.stop(Number(cameraId), STREAM_QUALITY.GRID);
-        this.resetCardToSnapshot(cameraId);
+        this.pauseCardLive(cameraId);
       },
       startGridStream: (cameraId, opts) => {
         const loadedIds = new Set(this.cameras.map((c) => Number(c.id)));
         if (loadedIds.has(Number(cameraId))) {
           this.startCardLive(cameraId, opts);
         }
+      },
+      setStreamYolo: (cameraId, quality, enabled) => {
+        this.liveStream.setYolo(Number(cameraId), quality, enabled);
       },
       canResumeGrid: () => {
         const isHidden = typeof document !== 'undefined' && Boolean(document.hidden);
@@ -93,6 +102,8 @@ export class CamerasComponent {
     this.dialogSubtitle = document.getElementById('media-dialog-subtitle');
     this.dialogLiveToggleBtn = document.getElementById('dialog-toggle-live-btn');
     this.dialogLiveToggleLabel = document.getElementById('dialog-toggle-live-label');
+    this.dialogQualityToggleBtn = document.getElementById('dialog-toggle-quality-btn');
+    this.dialogQualityToggleLabel = document.getElementById('dialog-toggle-quality-label');
     this.dialogLiveYoloBtn = document.getElementById('dialog-toggle-live-yolo-btn');
     this.dialogLiveYoloLabel = document.getElementById('dialog-toggle-live-yolo-label');
     this.dialogFullscreenBtn = document.getElementById('dialog-fullscreen-btn');
@@ -107,6 +118,8 @@ export class CamerasComponent {
     this.fullscreenExitBtn = document.getElementById('fullscreen-exit-btn');
     this.fullscreenLiveToggleBtn = document.getElementById('fullscreen-toggle-live-btn');
     this.fullscreenLiveToggleLabel = document.getElementById('fullscreen-toggle-live-label');
+    this.fullscreenQualityToggleBtn = document.getElementById('fullscreen-toggle-quality-btn');
+    this.fullscreenQualityToggleLabel = document.getElementById('fullscreen-toggle-quality-label');
     this.fullscreenLiveYoloBtn = document.getElementById('fullscreen-toggle-live-yolo-btn');
     this.fullscreenLiveYoloLabel = document.getElementById('fullscreen-toggle-live-yolo-label');
     this.fullscreenRefreshSnapshotBtn = document.getElementById('fullscreen-refresh-snapshot-btn');
@@ -160,9 +173,14 @@ export class CamerasComponent {
       }
     });
 
-    // Dialog Live / Stop toggle button (HD stream)
+    // Dialog Live / Stop toggle button
     this.dialogLiveToggleBtn?.addEventListener('click', () => {
       this.handleLiveToggle();
+    });
+
+    // Dialog HD / SD quality toggle button
+    this.dialogQualityToggleBtn?.addEventListener('click', () => {
+      this.handleQualityToggle();
     });
 
     // Dialog Live YOLO overlay toggle button (OFF by default)
@@ -173,7 +191,7 @@ export class CamerasComponent {
     // Dialog Live error banner actions
     document.getElementById('dialog-live-retry-btn')?.addEventListener('click', () => {
       if (this.activeCameraId) {
-        this.startModalLive();
+        this.startModalLive({ quality: this.modalQuality });
       }
     });
 
@@ -211,6 +229,12 @@ export class CamerasComponent {
     this.fullscreenLiveToggleBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.handleLiveToggle();
+      this.fullscreen.notifyHudInteraction();
+    });
+
+    this.fullscreenQualityToggleBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.handleQualityToggle();
       this.fullscreen.notifyHudInteraction();
     });
 
@@ -263,7 +287,29 @@ export class CamerasComponent {
       if (this.fullscreen.active) {
         this.fullscreen.exit();
       }
-      this.continuity.closeModal({ modalState: this.modalLiveState.state });
+      const closingModalState = this.modalLiveState.state;
+      const closingQuality = this.modalQuality;
+      const { keptGridCameraId } = this.continuity.closeModal({
+        modalState: closingModalState,
+        modalYoloEnabled: this.modalLiveYoloEnabled,
+      });
+      if (keptGridCameraId !== null) {
+        const card = this.gridEl?.querySelector(`[data-camera-id="${keptGridCameraId}"]`);
+        const cardImg = card?.querySelector('.camera-preview-img');
+        const lastBlob = this.lastGridBlobs.get(Number(keptGridCameraId));
+        if (cardImg && lastBlob) {
+          cardImg.style.display = '';
+          const placeholder = card.querySelector('.preview-placeholder');
+          if (placeholder) placeholder.style.display = 'none';
+          renderBlobToImage(cardImg, lastBlob);
+        }
+        if (closingQuality === STREAM_QUALITY.GRID && closingModalState === 'live') {
+          this.setCardLiveState(keptGridCameraId, 'live');
+        } else {
+          this.setCardLiveState(keptGridCameraId, 'connecting', 'Connecting...');
+        }
+      }
+      this.modalQuality = STREAM_QUALITY.GRID;
       this.modalLiveYoloEnabled = false;
       this.setModalLiveState('snapshot', '');
       if (this.activeBlobUrl) {
@@ -281,31 +327,37 @@ export class CamerasComponent {
   initLiveStreamEvents() {
     this.liveStream.addEventListener('stream:frame', (event) => {
       const { cameraId, quality, blob } = event.detail;
-      if (quality === STREAM_QUALITY.HD) {
-        if (
-          this.mediaDialog?.open &&
-          Number(this.activeCameraId) === Number(cameraId) &&
-          this.modalLiveState.state !== 'snapshot'
-        ) {
-          this.hideLoading();
-          if (this.activeBlobUrl) {
-            URL.revokeObjectURL(this.activeBlobUrl);
-            this.activeBlobUrl = null;
-          }
-          renderBlobToImage(this.dialogImg, blob);
-          if (this.dialogSnapshotTimestamp) {
-            this.dialogSnapshotTimestamp.textContent = 'Live HD';
-          }
-          if (this.modalLiveState.state !== 'live') {
-            this.setModalLiveState('live');
-          }
+      if (quality === STREAM_QUALITY.GRID) {
+        this.lastGridBlobs.set(Number(cameraId), blob);
+      }
+
+      const isActiveModalStream =
+        this.mediaDialog?.open &&
+        Number(this.activeCameraId) === Number(cameraId) &&
+        this.modalLiveState.state !== 'snapshot' &&
+        quality === this.modalQuality;
+
+      if (isActiveModalStream) {
+        this.hideLoading();
+        if (this.activeBlobUrl) {
+          URL.revokeObjectURL(this.activeBlobUrl);
+          this.activeBlobUrl = null;
+        }
+        renderBlobToImage(this.dialogImg, blob);
+        if (this.dialogSnapshotTimestamp) {
+          this.dialogSnapshotTimestamp.textContent =
+            quality === STREAM_QUALITY.HD ? 'Live HD' : 'Live';
+        }
+        if (this.modalLiveState.state !== 'live') {
+          this.setModalLiveState('live');
+        }
+        if (quality === STREAM_QUALITY.GRID && this.getCardState(cameraId).state !== 'live') {
+          this.setCardLiveState(cameraId, 'live');
         }
         return;
       }
 
       if (quality !== STREAM_QUALITY.GRID) return;
-
-      this.lastGridBlobs.set(Number(cameraId), blob);
 
       const card = this.gridEl?.querySelector(`[data-camera-id="${cameraId}"]`);
       if (!card) return;
@@ -325,25 +377,35 @@ export class CamerasComponent {
 
     this.liveStream.addEventListener('stream:status', (event) => {
       const { camera_id: cameraId, quality, state, message } = event.detail;
-      if (quality === STREAM_QUALITY.HD) {
-        if (
-          !this.mediaDialog?.open ||
-          Number(this.activeCameraId) !== Number(cameraId) ||
-          this.modalLiveState.state === 'snapshot'
-        ) {
-          return;
-        }
+      const isActiveModalStream =
+        this.mediaDialog?.open &&
+        Number(this.activeCameraId) === Number(cameraId) &&
+        this.modalLiveState.state !== 'snapshot' &&
+        quality === this.modalQuality;
 
+      if (isActiveModalStream) {
         if (state === 'connecting' || state === 'starting') {
-          this.setModalLiveState('connecting', message || 'Connecting HD...');
+          this.setModalLiveState(
+            'connecting',
+            message || (quality === STREAM_QUALITY.HD ? 'Connecting HD...' : 'Connecting...')
+          );
         } else if (state === 'streaming') {
           this.setModalLiveState('live');
         } else if (state === 'error') {
-          this.liveStream.stop(cameraId, STREAM_QUALITY.HD);
-          this.setModalLiveState('error', message || 'Failed to start HD live stream');
+          this.liveStream.stop(cameraId, quality);
+          this.setModalLiveState(
+            'error',
+            message || (quality === STREAM_QUALITY.HD ? 'Failed to start HD live stream' : 'Failed to start live stream')
+          );
+          if (quality === STREAM_QUALITY.GRID) {
+            this.setCardLiveState(cameraId, 'error', message || 'Failed to start live stream');
+          }
         } else if (state === 'stopped') {
           if (this.modalLiveState.state !== 'error' && this.modalLiveState.state !== 'snapshot') {
             this.setModalLiveState('snapshot', '');
+          }
+          if (quality === STREAM_QUALITY.GRID && this.getCardState(cameraId).state !== 'error') {
+            this.setCardLiveState(cameraId, 'snapshot', '');
           }
         }
         return;
@@ -360,7 +422,12 @@ export class CamerasComponent {
         this.liveStream.stop(cameraId, STREAM_QUALITY.GRID);
         this.setCardLiveState(cameraId, 'error', message || 'Failed to start live stream');
       } else if (state === 'stopped') {
-        if (this.getCardState(cameraId).state !== 'error') {
+        if (Number(this.activeCameraId) === Number(cameraId) && this.mediaDialog?.open) {
+          // Switching grid -> hd stopped grid while modal is open: avoid triggering /snapshot.
+          if (this.getCardState(cameraId).state !== 'error') {
+            this.setCardLiveState(cameraId, 'snapshot', '');
+          }
+        } else if (this.getCardState(cameraId).state !== 'error') {
           this.resetCardToSnapshot(cameraId);
         }
       }
@@ -376,7 +443,7 @@ export class CamerasComponent {
       } = event.detail || {};
 
       if (
-        quality !== STREAM_QUALITY.HD ||
+        quality !== this.modalQuality ||
         !this.mediaDialog?.open ||
         Number(this.activeCameraId) !== Number(cameraId) ||
         this.modalLiveState.state === 'snapshot' ||
@@ -391,15 +458,21 @@ export class CamerasComponent {
 
     this.liveStream.addEventListener('ws:error', () => {
       for (const stream of this.liveStream.getActiveStreams()) {
-        if (stream.quality === STREAM_QUALITY.GRID && this.getCardState(stream.cameraId).state === 'connecting') {
-          this.setCardLiveState(stream.cameraId, 'connecting', 'Connecting...');
-        } else if (
-          stream.quality === STREAM_QUALITY.HD &&
+        if (
           this.mediaDialog?.open &&
           Number(this.activeCameraId) === Number(stream.cameraId) &&
+          stream.quality === this.modalQuality &&
           this.modalLiveState.state === 'connecting'
         ) {
-          this.setModalLiveState('connecting', 'Connecting HD...');
+          this.setModalLiveState(
+            'connecting',
+            stream.quality === STREAM_QUALITY.HD ? 'Connecting HD...' : 'Connecting...'
+          );
+        } else if (
+          stream.quality === STREAM_QUALITY.GRID &&
+          this.getCardState(stream.cameraId).state === 'connecting'
+        ) {
+          this.setCardLiveState(stream.cameraId, 'connecting', 'Connecting...');
         }
       }
     });
@@ -479,6 +552,12 @@ export class CamerasComponent {
     this.resetCardToSnapshot(id);
   }
 
+  pauseCardLive(cameraId) {
+    const id = Number(cameraId);
+    this.liveStream.stop(id, STREAM_QUALITY.GRID);
+    this.setCardLiveState(id, 'snapshot', '');
+  }
+
   resetCardToSnapshot(cameraId) {
     const id = Number(cameraId);
     this.lastGridBlobs.delete(id);
@@ -502,6 +581,7 @@ export class CamerasComponent {
     }
     this.continuity.reset();
     this.lastGridBlobs.clear();
+    this.modalQuality = STREAM_QUALITY.GRID;
     this.modalLiveYoloEnabled = false;
     this.setModalLiveState('snapshot', '');
     this.clearCanvas();
@@ -597,10 +677,12 @@ export class CamerasComponent {
         this.dialogLiveBadgeText.textContent = '';
       } else if (state === 'connecting') {
         this.dialogLiveBadge.classList.remove('hidden');
-        this.dialogLiveBadgeText.textContent = message || 'Connecting HD...';
+        this.dialogLiveBadgeText.textContent =
+          message || (this.modalQuality === STREAM_QUALITY.HD ? 'Connecting HD...' : 'Connecting...');
       } else if (state === 'live') {
         this.dialogLiveBadge.classList.remove('hidden');
-        this.dialogLiveBadgeText.textContent = 'LIVE HD';
+        this.dialogLiveBadgeText.textContent =
+          this.modalQuality === STREAM_QUALITY.HD ? 'LIVE HD' : 'LIVE';
       } else if (state === 'error') {
         this.dialogLiveBadge.classList.remove('hidden');
         this.dialogLiveBadgeText.textContent = 'Error';
@@ -609,7 +691,8 @@ export class CamerasComponent {
 
     if (this.dialogLiveError && this.dialogLiveErrorMsg) {
       if (state === 'error') {
-        this.dialogLiveErrorMsg.textContent = message || 'HD live stream unavailable.';
+        this.dialogLiveErrorMsg.textContent =
+          message || (this.modalQuality === STREAM_QUALITY.HD ? 'HD live stream unavailable.' : 'Live stream unavailable.');
         this.dialogLiveError.classList.remove('hidden');
       } else {
         this.dialogLiveErrorMsg.textContent = '';
@@ -623,12 +706,38 @@ export class CamerasComponent {
       this.dialogLiveToggleBtn.classList.toggle('btn-danger', isLiveOrPending);
       this.dialogLiveToggleBtn.classList.toggle('btn-secondary', !isLiveOrPending);
       this.dialogLiveToggleLabel.textContent = isLiveOrPending ? 'Stop' : 'Live';
-      this.dialogLiveToggleBtn.title = isLiveOrPending ? 'Stop HD live stream' : 'Start HD live stream';
+      this.dialogLiveToggleBtn.title = isLiveOrPending ? 'Stop live stream' : 'Start live stream';
     }
 
+    this.applyModalQualityState();
     this.applyModalLiveYoloState();
     this.syncFullscreenHudState();
     this.fullscreen.setLiveState(state);
+  }
+
+  applyModalQualityState() {
+    const state = this.modalLiveState.state;
+    const visible = state === 'connecting' || state === 'live' || state === 'error';
+    const isHd = this.modalQuality === STREAM_QUALITY.HD;
+
+    this.syncQualityToggleButton(this.dialogQualityToggleBtn, this.dialogQualityToggleLabel, {
+      visible,
+      isHd,
+    });
+    this.syncQualityToggleButton(this.fullscreenQualityToggleBtn, this.fullscreenQualityToggleLabel, {
+      visible,
+      isHd,
+    });
+  }
+
+  syncQualityToggleButton(btn, label, { visible, isHd }) {
+    if (!btn || !label) return;
+    btn.classList.toggle('hidden', !visible);
+    btn.setAttribute('aria-pressed', isHd ? 'true' : 'false');
+    btn.classList.toggle('btn-primary', isHd);
+    btn.classList.toggle('btn-secondary', !isHd);
+    label.textContent = isHd ? 'HD: ON' : 'HD: OFF';
+    btn.title = isHd ? 'Switch to standard (Grid) live stream' : 'Switch to HD live stream';
   }
 
   applyModalLiveYoloState() {
@@ -671,9 +780,11 @@ export class CamerasComponent {
       if (state === 'snapshot') {
         this.fullscreenStatusText.textContent = 'Snapshot';
       } else if (state === 'connecting') {
-        this.fullscreenStatusText.textContent = message || 'Connecting HD...';
+        this.fullscreenStatusText.textContent =
+          message || (this.modalQuality === STREAM_QUALITY.HD ? 'Connecting HD...' : 'Connecting...');
       } else if (state === 'live') {
-        this.fullscreenStatusText.textContent = 'LIVE HD';
+        this.fullscreenStatusText.textContent =
+          this.modalQuality === STREAM_QUALITY.HD ? 'LIVE HD' : 'LIVE';
       } else if (state === 'error') {
         this.fullscreenStatusText.textContent = 'Error';
       }
@@ -685,7 +796,7 @@ export class CamerasComponent {
       this.fullscreenLiveToggleBtn.classList.toggle('btn-danger', isLiveOrPending);
       this.fullscreenLiveToggleBtn.classList.toggle('btn-secondary', !isLiveOrPending);
       this.fullscreenLiveToggleLabel.textContent = isLiveOrPending ? 'Stop' : 'Live';
-      this.fullscreenLiveToggleBtn.title = isLiveOrPending ? 'Stop HD live stream' : 'Start HD live stream';
+      this.fullscreenLiveToggleBtn.title = isLiveOrPending ? 'Stop live stream' : 'Start live stream';
     }
   }
 
@@ -721,10 +832,31 @@ export class CamerasComponent {
   handleLiveToggle() {
     if (!this.activeCameraId) return;
     if (this.modalLiveState.state === 'snapshot') {
-      this.startModalLive();
+      this.startModalLive({ quality: STREAM_QUALITY.GRID });
     } else {
       this.stopModalLive({ loadSnapshot: true, explicit: true });
     }
+  }
+
+  handleQualityToggle() {
+    if (!this.activeCameraId) return;
+    const state = this.modalLiveState.state;
+    if (state !== 'connecting' && state !== 'live' && state !== 'error') {
+      return;
+    }
+
+    const nextQuality =
+      this.modalQuality === STREAM_QUALITY.HD ? STREAM_QUALITY.GRID : STREAM_QUALITY.HD;
+    this.modalQuality = nextQuality;
+    this.clearCanvas();
+    this.resultsBar?.classList.add('hidden');
+    const statusMsg =
+      nextQuality === STREAM_QUALITY.HD ? 'Switching to HD...' : 'Switching to SD...';
+    if (this.dialogSnapshotTimestamp) {
+      this.dialogSnapshotTimestamp.textContent = statusMsg;
+    }
+    this.setModalLiveState('connecting', statusMsg);
+    this.continuity.switchModalQuality(nextQuality, { yolo: this.modalLiveYoloEnabled });
   }
 
   handleLiveYoloToggle() {
@@ -735,7 +867,7 @@ export class CamerasComponent {
     this.modalLiveYoloEnabled = !this.modalLiveYoloEnabled;
     this.liveStream.setYolo(
       Number(this.activeCameraId),
-      STREAM_QUALITY.HD,
+      this.modalQuality,
       this.modalLiveYoloEnabled
     );
     this.applyModalLiveYoloState();
@@ -764,19 +896,21 @@ export class CamerasComponent {
     }
   }
 
-  startModalLive() {
+  startModalLive({ quality = STREAM_QUALITY.GRID } = {}) {
     if (!this.activeCameraId) return;
 
+    this.modalQuality = quality;
     this.hideLoading();
     this.clearCanvas();
     this.resultsBar?.classList.add('hidden');
+    const msg = quality === STREAM_QUALITY.HD ? 'Connecting HD...' : 'Connecting...';
     if (this.dialogSnapshotTimestamp) {
-      this.dialogSnapshotTimestamp.textContent = 'Connecting HD...';
+      this.dialogSnapshotTimestamp.textContent = msg;
     }
 
     this.modalLiveYoloEnabled = false;
-    this.setModalLiveState('connecting', 'Connecting HD...');
-    this.continuity.startModalLive();
+    this.setModalLiveState('connecting', msg);
+    this.continuity.startModalLive({ quality, yolo: false });
   }
 
   stopModalLive({ loadSnapshot = true, explicit = true } = {}) {
@@ -784,10 +918,14 @@ export class CamerasComponent {
 
     this.continuity.stopModalLive({ explicit });
     this.modalLiveYoloEnabled = false;
+    this.modalQuality = STREAM_QUALITY.GRID;
     revokeImageBlobUrl(this.dialogImg);
     this.clearCanvas();
     this.resultsBar?.classList.add('hidden');
     this.setModalLiveState('snapshot', '');
+    if (explicit && id !== null) {
+      this.setCardLiveState(id, 'snapshot', '');
+    }
 
     if (loadSnapshot && id !== null && this.mediaDialog?.open) {
       this.loadSnapshotInDialog(id);
@@ -984,7 +1122,10 @@ export class CamerasComponent {
 
   #prepareMediaDialog(cameraId, intent = 'snapshot', origin = 'modal') {
     if (this.continuity.activeCameraId !== null) {
-      this.continuity.closeModal({ modalState: this.modalLiveState.state });
+      this.continuity.closeModal({
+        modalState: this.modalLiveState.state,
+        modalYoloEnabled: this.modalLiveYoloEnabled,
+      });
     }
 
     const id = Number(cameraId);
@@ -1002,13 +1143,18 @@ export class CamerasComponent {
     const cardImgSrc =
       this.gridEl?.querySelector(`[data-camera-id="${id}"] .camera-preview-img`)?.getAttribute('src') || null;
 
-    const { mode, bridgeFromCard } = this.continuity.openModal({ cameraId: id, intent, origin });
+    const { mode, quality, initialState, bridgeFromCard } = this.continuity.openModal({
+      cameraId: id,
+      intent,
+      origin,
+    });
 
-    if (mode === 'hd') {
+    if (mode === 'live') {
+      this.modalQuality = quality || STREAM_QUALITY.GRID;
       this.modalLiveYoloEnabled = false;
-      this.setModalLiveState('connecting', 'Connecting HD...');
+      const isAlreadyLive = initialState === 'live';
       if (this.dialogSnapshotTimestamp) {
-        this.dialogSnapshotTimestamp.textContent = 'Connecting HD...';
+        this.dialogSnapshotTimestamp.textContent = isAlreadyLive ? 'Live' : 'Connecting...';
       }
       if (bridgeFromCard) {
         if (this.activeBlobUrl) {
@@ -1022,10 +1168,15 @@ export class CamerasComponent {
           this.dialogImg.src = cardImgSrc;
         }
       }
+      this.setModalLiveState(
+        isAlreadyLive ? 'live' : 'connecting',
+        isAlreadyLive ? '' : 'Connecting...'
+      );
       this.mediaDialog.showModal();
       return { id, mode };
     }
 
+    this.modalQuality = STREAM_QUALITY.GRID;
     this.setModalLiveState('snapshot', '');
     this.mediaDialog.showModal();
     return { id, mode };

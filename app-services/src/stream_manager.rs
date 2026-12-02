@@ -114,11 +114,19 @@ pub trait FrameSourceFactory: Send + Sync {
     ) -> Result<FrameSource>;
 }
 
-struct AbortTaskGuard(JoinHandle<()>);
+struct FfmpegTaskGuard {
+    task: JoinHandle<()>,
+    child: Arc<std::sync::Mutex<Option<tokio::process::Child>>>,
+}
 
-impl Drop for AbortTaskGuard {
+impl Drop for FfmpegTaskGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
+        }
     }
 }
 
@@ -213,6 +221,9 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
             .unwrap_or_default();
         let redacted_source_uri = rtsp_uri_with_creds.to_string();
 
+        let child_ref = Arc::new(std::sync::Mutex::new(Some(child)));
+        let task_child = child_ref.clone();
+
         let (tx, rx) = mpsc::channel(FRAME_BROADCAST_CAPACITY);
         let task = tokio::spawn(async move {
             let mut read_buf = [0u8; 32 * 1024];
@@ -221,7 +232,11 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
             loop {
                 match timeout(FFMPEG_READ_TIMEOUT, stdout.read(&mut read_buf)).await {
                     Ok(Ok(0)) => {
-                        let status = child.wait().await;
+                        let taken_child = task_child.lock().ok().and_then(|mut g| g.take());
+                        let status = match taken_child {
+                            Some(mut c) => Some(c.wait().await),
+                            None => None,
+                        };
                         let raw_stderr = match stderr_task {
                             Some(handle) => timeout(Duration::from_millis(500), handle)
                                 .await
@@ -236,12 +251,13 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
                             &uri_pass,
                         );
                         let msg = match status {
-                            Ok(s) if s.success() => "RTSP stream ended".to_string(),
-                            Ok(s) if clean_stderr.is_empty() => {
+                            Some(Ok(s)) if s.success() => "RTSP stream ended".to_string(),
+                            Some(Ok(s)) if clean_stderr.is_empty() => {
                                 format!("ffmpeg exited with status {s}")
                             }
-                            Ok(s) => format!("ffmpeg exited with status {s}: {clean_stderr}"),
-                            Err(e) => format!("ffmpeg wait failed: {e}"),
+                            Some(Ok(s)) => format!("ffmpeg exited with status {s}: {clean_stderr}"),
+                            Some(Err(e)) => format!("ffmpeg wait failed: {e}"),
+                            None => "RTSP stream ended".to_string(),
                         };
                         let _ = tx.send(Err(anyhow!(msg))).await;
                         break;
@@ -270,7 +286,10 @@ impl FrameSourceFactory for FfmpegFrameSourceFactory {
 
         Ok(FrameSource {
             frames: rx,
-            _guard: Some(Box::new(AbortTaskGuard(task))),
+            _guard: Some(Box::new(FfmpegTaskGuard {
+                task,
+                child: child_ref,
+            })),
         })
     }
 }
@@ -362,7 +381,7 @@ pub struct StreamManager {
     config: StreamingConfig,
     factory: Arc<dyn FrameSourceFactory>,
     grace_period: Duration,
-    workers: Arc<Mutex<HashMap<StreamKey, Arc<StreamWorker>>>>,
+    workers: Arc<Mutex<HashMap<StreamKey, StreamWorker>>>,
 }
 
 impl StreamManager {
@@ -404,12 +423,32 @@ impl StreamManager {
     ) -> Result<StreamSubscription> {
         let key = StreamKey { camera_id, quality };
 
-        // Fast path: reuse existing active worker.
-        {
-            let workers = self.workers.lock().await;
+        // Fast path: reuse existing active worker; otherwise release any idle sibling
+        // quality for this camera before opening a new RTSP session.
+        let idle_siblings: Vec<StreamWorker> = {
+            let mut workers = self.workers.lock().await;
             if let Some(worker) = workers.get(&key) {
                 return Ok(worker.shared.subscribe());
             }
+            let sibling_keys: Vec<StreamKey> = workers
+                .iter()
+                .filter(|(k, w)| {
+                    k.camera_id == camera_id
+                        && k.quality != quality
+                        && w.shared.active_viewers.load(Ordering::SeqCst) == 0
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            sibling_keys
+                .into_iter()
+                .filter_map(|k| workers.remove(&k))
+                .collect()
+        };
+
+        for worker in idle_siblings {
+            worker.task.abort();
+            let _ = worker.task.await;
+            worker.shared.send_status(StreamStatusState::Stopped, None);
         }
 
         // Resolve camera and RTSP URI without holding the workers lock.
@@ -502,19 +541,13 @@ impl StreamManager {
             self.workers.clone(),
         );
 
-        workers.insert(
-            key,
-            Arc::new(StreamWorker {
-                shared,
-                task,
-            }),
-        );
+        workers.insert(key, StreamWorker { shared, task });
 
         Ok(sub)
     }
 
     pub async fn stop_camera(&self, camera_id: CameraId) {
-        let removed: Vec<Arc<StreamWorker>> = {
+        let removed: Vec<StreamWorker> = {
             let mut workers = self.workers.lock().await;
             let keys: Vec<StreamKey> = workers
                 .keys()
@@ -528,6 +561,7 @@ impl StreamManager {
 
         for worker in removed {
             worker.task.abort();
+            let _ = worker.task.await;
             worker.shared.send_status(
                 StreamStatusState::Stopped,
                 Some("Stream stopped due to camera configuration update".to_string()),
@@ -541,9 +575,8 @@ impl StreamManager {
 
     /// Returns the most recent JPEG frame received by the active worker for `key`, if any.
     pub async fn latest_frame(&self, key: StreamKey) -> Option<Bytes> {
-        let worker = self.workers.lock().await.get(&key).cloned()?;
-        worker
-            .shared
+        let shared = self.workers.lock().await.get(&key)?.shared.clone();
+        shared
             .latest_frame
             .lock()
             .ok()
@@ -560,7 +593,7 @@ fn spawn_worker_task(
     shared: Arc<WorkerShared>,
     source: FrameSource,
     grace_period: Duration,
-    workers: Arc<Mutex<HashMap<StreamKey, Arc<StreamWorker>>>>,
+    workers: Arc<Mutex<HashMap<StreamKey, StreamWorker>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         // Bind the full `FrameSource` inside the async block so `_guard` stays alive
@@ -1212,5 +1245,100 @@ mod tests {
         );
         assert!(!msg.contains("camuser"), "username must be redacted: {msg}");
         assert!(!msg.contains("campass"), "password must be redacted: {msg}");
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_releases_idle_sibling_quality_before_opening_new_quality() {
+        struct SessionDropGuard(Arc<AtomicUsize>);
+        impl Drop for SessionDropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct SingleSessionFrameSourceFactory {
+            active_sessions: Arc<AtomicUsize>,
+            max_seen_sessions: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl FrameSourceFactory for SingleSessionFrameSourceFactory {
+            async fn open(&self, _: &str, _: &StreamProfileConfig) -> Result<FrameSource> {
+                let current = self.active_sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen_sessions.fetch_max(current, Ordering::SeqCst);
+                if current > 1 {
+                    self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+                    anyhow::bail!(
+                        "ffmpeg exited with status exit code: 0xffffffff: Error opening input: Operation not permitted"
+                    );
+                }
+
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let frame = Bytes::from_static(&[0xFF, 0xD8, 0x01, 0xFF, 0xD9]);
+                    loop {
+                        if tx.send(Ok(frame.clone())).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+
+                Ok(FrameSource {
+                    frames: rx,
+                    _guard: Some(Box::new(SessionDropGuard(self.active_sessions.clone()))),
+                })
+            }
+        }
+
+        let active_sessions = Arc::new(AtomicUsize::new(0));
+        let max_seen_sessions = Arc::new(AtomicUsize::new(0));
+        let repo = make_test_repo().await;
+        let manager = StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            Arc::new(SingleSessionFrameSourceFactory {
+                active_sessions: active_sessions.clone(),
+                max_seen_sessions: max_seen_sessions.clone(),
+            }),
+            Duration::from_secs(5),
+        );
+
+        let mut sub_grid = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        let _ = sub_grid.frames.recv().await.unwrap();
+        drop(sub_grid);
+
+        let mut sub_hd = manager
+            .subscribe(1, StreamQuality::Hd)
+            .await
+            .expect("idle grid sibling must be torn down before opening hd");
+        let _ = sub_hd.frames.recv().await.unwrap();
+        drop(sub_hd);
+
+        let mut sub_grid2 = manager
+            .subscribe(1, StreamQuality::Grid)
+            .await
+            .expect("idle hd sibling must be torn down before opening grid");
+        let _ = sub_grid2.frames.recv().await.unwrap();
+        assert_eq!(max_seen_sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_stream_manager_keeps_active_sibling_quality_with_viewers() {
+        let repo = make_test_repo().await;
+        let factory = Arc::new(MockFrameSourceFactory::new());
+        let manager = StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            factory,
+            Duration::from_secs(5),
+        );
+
+        let mut sub_grid = manager.subscribe(1, StreamQuality::Grid).await.unwrap();
+        let mut sub_hd = manager.subscribe(1, StreamQuality::Hd).await.unwrap();
+
+        assert_eq!(manager.active_worker_count().await, 2);
+        let _ = sub_grid.frames.recv().await.unwrap();
+        let _ = sub_hd.frames.recv().await.unwrap();
     }
 }

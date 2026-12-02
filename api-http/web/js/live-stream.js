@@ -178,6 +178,43 @@ export class LiveStreamClient extends EventTarget {
   }
 
   /**
+   * Switch an active camera stream between qualities (e.g. grid <-> hd)
+   * without dropping the WebSocket or overlapping concurrent RTSP sessions.
+   */
+  switchQuality(cameraId, fromQuality, toQuality, { yolo = false } = {}) {
+    const id = Number(cameraId);
+    if (fromQuality === toQuality) {
+      this.play(id, toQuality, { yolo });
+      return;
+    }
+
+    const prevKey = streamKey(id, fromQuality);
+    const nextKey = streamKey(id, toQuality);
+    this.activeStreams.delete(prevKey);
+    this.activeStreams.set(nextKey, {
+      cameraId: id,
+      quality: toQuality,
+      yolo: Boolean(yolo),
+    });
+
+    this.#ensureConnected();
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.#sendJson({
+        type: 'stop',
+        camera_id: id,
+        quality: fromQuality,
+      });
+      this.#sendJson({
+        type: 'play',
+        camera_id: id,
+        quality: toQuality,
+        yolo: Boolean(yolo),
+      });
+    }
+  }
+
+  /**
    * Stop a single stream subscription and close the WebSocket if none remain.
    */
   stop(cameraId, quality = STREAM_QUALITY.GRID) {
@@ -537,31 +574,42 @@ export class AutoPauseController {
 }
 
 /**
- * Coordinates Grid <-> Modal live stream continuity, explicit stop intent,
- * and WebSocket handoff ordering (start target stream before stopping source).
+ * Coordinates Grid <-> Modal <-> Fullscreen live stream continuity, optional
+ * quality switching, explicit stop intent, and non-overlapping WebSocket handoff.
  */
 export class ModalContinuityCoordinator {
   /**
    * @param {Object} options
    * @param {(cameraId: number) => string} options.getCardState
    * @param {() => Array<{ cameraId: number, yolo?: boolean }>} options.getActiveGridStreams
-   * @param {(cameraId: number) => void} options.startModalHd
-   * @param {(cameraId: number) => void} options.stopModalHd
+   * @param {(cameraId: number, quality: string, opts?: { yolo?: boolean }) => void} [options.startModalStream]
+   * @param {(cameraId: number, quality: string) => void} [options.stopModalStream]
+   * @param {(cameraId: number, fromQuality: string, toQuality: string, opts?: { yolo?: boolean }) => void} options.switchStreamQuality
    * @param {(cameraId: number) => void} options.pauseGridStream
    * @param {(cameraId: number, opts?: { yolo?: boolean }) => void} options.startGridStream
+   * @param {(cameraId: number, quality: string, enabled: boolean) => void} [options.setStreamYolo]
    * @param {() => boolean} [options.canResumeGrid]
    */
   constructor(options) {
     this.getCardState = options.getCardState;
     this.getActiveGridStreams = options.getActiveGridStreams;
-    this.startModalHd = options.startModalHd;
-    this.stopModalHd = options.stopModalHd;
+    this.startModalStream =
+      options.startModalStream ||
+      ((cameraId, quality = STREAM_QUALITY.GRID, opts = {}) =>
+        options.startModalHd?.(cameraId, quality, opts));
+    this.stopModalStream =
+      options.stopModalStream ||
+      ((cameraId, quality = STREAM_QUALITY.GRID) => options.stopModalHd?.(cameraId, quality));
+    this.switchStreamQuality = options.switchStreamQuality;
     this.pauseGridStream = options.pauseGridStream;
     this.startGridStream = options.startGridStream;
+    this.setStreamYolo = options.setStreamYolo || (() => {});
     this.canResumeGrid = options.canResumeGrid || (() => true);
 
     this.activeCameraId = null;
-    this.pausedGridStreams = [];
+    this.modalQuality = STREAM_QUALITY.GRID;
+    this.adoptedCameraOrigYolo = false;
+    this.pausedOtherGridStreams = [];
     this.modalGridPaused = false;
     this.explicitlyStoppedLive = false;
     this.launchOrigin = 'modal';
@@ -570,30 +618,55 @@ export class ModalContinuityCoordinator {
   openModal({ cameraId, intent = 'preview-click', origin = 'modal' }) {
     const id = Number(cameraId);
     this.activeCameraId = id;
+    this.modalQuality = STREAM_QUALITY.GRID;
     this.explicitlyStoppedLive = false;
     this.launchOrigin = origin;
 
     const cardState = this.getCardState(id);
     if (intent === 'preview-click' && (cardState === 'live' || cardState === 'connecting')) {
-      this.startModalLive();
-      return { mode: 'hd', bridgeFromCard: true };
+      const activeGrid = this.getActiveGridStreams() || [];
+      const adoptedEntry = activeGrid.find((s) => Number(s.cameraId) === id);
+      this.adoptedCameraOrigYolo = Boolean(adoptedEntry?.yolo);
+      this.#pauseOtherGridStreams(id);
+      return {
+        mode: 'live',
+        quality: STREAM_QUALITY.GRID,
+        initialState: cardState,
+        bridgeFromCard: true,
+      };
     }
 
+    this.adoptedCameraOrigYolo = false;
     if (intent === 'detect') {
-      return { mode: 'detect', bridgeFromCard: false };
+      return { mode: 'detect', quality: STREAM_QUALITY.GRID, bridgeFromCard: false };
     }
 
-    return { mode: 'snapshot', bridgeFromCard: false };
+    return { mode: 'snapshot', quality: STREAM_QUALITY.GRID, bridgeFromCard: false };
   }
 
-  startModalLive() {
+  startModalLive({ quality = STREAM_QUALITY.GRID, yolo = false } = {}) {
     if (this.activeCameraId === null) return;
     const id = this.activeCameraId;
     this.explicitlyStoppedLive = false;
+    this.modalQuality = quality;
 
-    // Start HD before pausing background Grid streams so the WebSocket stays open.
-    this.startModalHd(id);
-    this.#pauseGridStreams();
+    // Start target stream before pausing other Grid streams so the WebSocket stays open.
+    this.startModalStream(id, quality, { yolo: Boolean(yolo) });
+    this.#pauseOtherGridStreams(id);
+  }
+
+  switchModalQuality(targetQuality, { yolo = false } = {}) {
+    if (this.activeCameraId === null) return false;
+    if (targetQuality === this.modalQuality) return false;
+
+    const prevQuality = this.modalQuality;
+    this.modalQuality = targetQuality;
+    this.explicitlyStoppedLive = false;
+    this.switchStreamQuality(this.activeCameraId, prevQuality, targetQuality, {
+      yolo: Boolean(yolo),
+    });
+    this.#pauseOtherGridStreams(this.activeCameraId);
+    return true;
   }
 
   stopModalLive({ explicit = false } = {}) {
@@ -601,66 +674,70 @@ export class ModalContinuityCoordinator {
       this.explicitlyStoppedLive = true;
     }
     if (this.activeCameraId !== null) {
-      this.stopModalHd(this.activeCameraId);
+      this.stopModalStream(this.activeCameraId, this.modalQuality);
     }
   }
 
-  closeModal({ modalState = 'snapshot' } = {}) {
+  closeModal({ modalState = 'snapshot', modalYoloEnabled = false } = {}) {
     const id = this.activeCameraId;
-    const restoreList = [];
-    const seen = new Set();
-
-    for (const s of this.pausedGridStreams) {
-      const camId = Number(s.cameraId);
-      if (camId === id && this.explicitlyStoppedLive) {
-        continue;
-      }
-      if (!seen.has(camId)) {
-        seen.add(camId);
-        restoreList.push({ cameraId: camId, yolo: Boolean(s.yolo) });
-      }
-    }
-
+    const quality = this.modalQuality;
+    const origYolo = this.adoptedCameraOrigYolo;
+    const otherPaused = [...this.pausedOtherGridStreams];
+    const explicitStop = this.explicitlyStoppedLive;
     const modalWasLive = modalState === 'live' || modalState === 'connecting';
-    if (id !== null && modalWasLive && !this.explicitlyStoppedLive && !seen.has(id)) {
-      seen.add(id);
-      restoreList.push({ cameraId: id, yolo: false });
-    }
 
     this.reset();
 
-    // Start restored Grid streams before stopping HD so the WebSocket stays open.
-    if (this.canResumeGrid()) {
-      for (const s of restoreList) {
-        this.startGridStream(s.cameraId, { yolo: s.yolo });
+    if (!this.canResumeGrid()) {
+      if (id !== null && modalWasLive) {
+        this.stopModalStream(id, quality);
       }
+      return { keptGridCameraId: null, resumedCameras: [] };
     }
 
-    if (id !== null) {
-      this.stopModalHd(id);
+    for (const s of otherPaused) {
+      this.startGridStream(s.cameraId, { yolo: s.yolo });
     }
 
-    return restoreList;
+    let keptGridCameraId = null;
+    if (id !== null && modalWasLive && !explicitStop) {
+      keptGridCameraId = id;
+      if (quality === STREAM_QUALITY.GRID) {
+        if (modalYoloEnabled && !origYolo) {
+          this.setStreamYolo(id, STREAM_QUALITY.GRID, false);
+        }
+      } else {
+        this.switchStreamQuality(id, quality, STREAM_QUALITY.GRID, { yolo: origYolo });
+      }
+    } else if (id !== null && !explicitStop && quality === STREAM_QUALITY.HD) {
+      this.stopModalStream(id, STREAM_QUALITY.HD);
+    }
+
+    return { keptGridCameraId, resumedCameras: otherPaused };
   }
 
   reset() {
-    this.pausedGridStreams = [];
+    this.pausedOtherGridStreams = [];
     this.modalGridPaused = false;
     this.activeCameraId = null;
+    this.modalQuality = STREAM_QUALITY.GRID;
+    this.adoptedCameraOrigYolo = false;
     this.explicitlyStoppedLive = false;
     this.launchOrigin = 'modal';
   }
 
-  #pauseGridStreams() {
+  #pauseOtherGridStreams(activeId) {
     if (this.modalGridPaused) return;
     const activeGrid = this.getActiveGridStreams() || [];
-    this.pausedGridStreams = activeGrid.map((s) => ({
-      cameraId: Number(s.cameraId),
-      yolo: Boolean(s.yolo),
-    }));
+    this.pausedOtherGridStreams = activeGrid
+      .filter((s) => Number(s.cameraId) !== Number(activeId))
+      .map((s) => ({
+        cameraId: Number(s.cameraId),
+        yolo: Boolean(s.yolo),
+      }));
     this.modalGridPaused = true;
 
-    for (const s of this.pausedGridStreams) {
+    for (const s of this.pausedOtherGridStreams) {
       this.pauseGridStream(s.cameraId);
     }
   }

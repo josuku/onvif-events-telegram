@@ -332,6 +332,7 @@ async fn stop_session_stream(
     outbound_tx: &mpsc::Sender<Message>,
 ) {
     session.task.abort();
+    let _ = session.task.await;
     send_status_event(
         outbound_tx,
         StreamStatusEvent {
@@ -1491,5 +1492,159 @@ mod tests {
             0,
             "detector must be skipped via try_lock without blocking"
         );
+    }
+
+    #[tokio::test]
+    async fn test_ws_stream_stop_then_play_switches_quality_without_concurrent_rtsp_overlap() {
+        struct SessionDropGuard(Arc<AtomicUsize>);
+        impl Drop for SessionDropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct SingleSessionFactory {
+            active_sessions: Arc<AtomicUsize>,
+            max_seen_sessions: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl FrameSourceFactory for SingleSessionFactory {
+            async fn open(&self, _: &str, _: &StreamProfileConfig) -> anyhow::Result<FrameSource> {
+                let current = self.active_sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen_sessions.fetch_max(current, Ordering::SeqCst);
+                if current > 1 {
+                    self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+                    anyhow::bail!(
+                        "ffmpeg exited with status exit code: 0xffffffff: Error opening input: Operation not permitted"
+                    );
+                }
+
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    let frame = Bytes::from_static(&[0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
+                    loop {
+                        if tx.send(Ok(frame.clone())).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+
+                Ok(FrameSource {
+                    frames: rx,
+                    _guard: Some(Box::new(SessionDropGuard(self.active_sessions.clone()))),
+                })
+            }
+        }
+
+        let (mut state, _) = build_test_state(false).await;
+        let active_sessions = Arc::new(AtomicUsize::new(0));
+        let max_seen_sessions = Arc::new(AtomicUsize::new(0));
+
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+            },
+            store,
+        ));
+        repo.add_camera(CameraData {
+            id: 7,
+            name: "Yard".to_string(),
+            address: "192.168.1.77".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient {
+                conn: CameraConnectionData {
+                    uri: "http://192.168.1.77/onvif/device_service".to_string(),
+                    username: "admin".to_string(),
+                    password: "secret".to_string(),
+                },
+                fail_rtsp_lookup: false,
+            }),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        state.stream_manager = Arc::new(StreamManager::with_factory(
+            repo,
+            StreamingConfig::default(),
+            Arc::new(SingleSessionFactory {
+                active_sessions: active_sessions.clone(),
+                max_seen_sessions: max_seen_sessions.clone(),
+            }),
+            Duration::from_secs(5),
+        ));
+
+        let app = create_router(state);
+        let mut ws = connect_in_memory_ws(app, "/api/v1/stream/ws").await;
+
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"grid"}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_grid_frame = false;
+        for _ in 0..15 {
+            if let Some(Ok(TungsteniteMsg::Binary(bytes))) = ws.next().await
+                && bytes[8] == 0
+            {
+                got_grid_frame = true;
+                break;
+            }
+        }
+        assert!(got_grid_frame, "should receive grid frame first");
+
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"stop","camera_id":7,"quality":"grid"}"#.into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(TungsteniteMsg::Text(
+            r#"{"type":"play","camera_id":7,"quality":"hd"}"#.into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut got_hd_frame = false;
+        for _ in 0..30 {
+            match ws.next().await {
+                Some(Ok(TungsteniteMsg::Binary(bytes))) if bytes[8] == 1 => {
+                    got_hd_frame = true;
+                    break;
+                }
+                Some(Ok(TungsteniteMsg::Text(txt))) if txt.contains("\"error\"") => {
+                    panic!("unexpected error status during non-overlapping quality switch: {txt}");
+                }
+                _ => {}
+            }
+        }
+        assert!(got_hd_frame, "should receive hd frame without overlap");
+        assert_eq!(max_seen_sessions.load(Ordering::SeqCst), 1);
     }
 }
