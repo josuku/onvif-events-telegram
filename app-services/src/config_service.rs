@@ -1,5 +1,8 @@
 use anyhow::Result;
-use app_core::domain::{config::BotConfig, object::ObjectClass};
+use app_core::domain::{
+    config::{BotConfig, CleanupMode},
+    object::ObjectClass,
+};
 use repository::memory_repository::MemoryRepository;
 use std::sync::Arc;
 use tracing::info;
@@ -89,6 +92,22 @@ impl ConfigService {
         );
         self.repository
             .config_manual_detection(enable, interval, types, 0)
+            .await;
+        Ok(())
+    }
+
+    pub async fn set_events_retention(
+        &self,
+        max_storage_mb: Option<u64>,
+        max_age_days: Option<u64>,
+        cleanup_mode: Option<CleanupMode>,
+    ) -> Result<()> {
+        info!(
+            "Updating events retention max_storage_mb:{:?} max_age_days:{:?} cleanup_mode:{:?}",
+            max_storage_mb, max_age_days, cleanup_mode
+        );
+        self.repository
+            .config_events_retention(max_storage_mb, max_age_days, cleanup_mode, 0)
             .await;
         Ok(())
     }

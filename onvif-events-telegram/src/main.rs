@@ -94,7 +94,7 @@ async fn main() {
         media_service: media_service.clone(),
         config_service: config_service.clone(),
         stream_manager,
-        event_service,
+        event_service: event_service.clone(),
     };
 
     let http_config = config.http.clone();
@@ -103,6 +103,7 @@ async fn main() {
         _ = start_bot(telegram_bot) => (),
         _ = start_http_server(http_state, http_config) => (),
         _ = start_event_persister(event_persister) => (),
+        _ = start_event_retention_worker(event_service, repository.clone()) => (),
         _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone()) => (),
         _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector) => (),
         _ = renew_subscriptions(repository.clone()) => (),
@@ -136,6 +137,34 @@ async fn start_event_persister(persister: app_services::EventPersister) {
     persister.run().await;
     error!("EventPersister stopped unexpectedly; keeping branch pending");
     std::future::pending::<()>().await;
+}
+
+const EVENT_RETENTION_INTERVAL_SECS: u64 = 300;
+
+async fn start_event_retention_worker(
+    event_service: Arc<app_services::EventService>,
+    repository: Arc<MemoryRepository>,
+) {
+    loop {
+        let policy = repository.get_config().await.events;
+        match event_service.enforce_retention(&policy).await {
+            Ok(result) => {
+                if result.deleted_events > 0 || result.deleted_snapshots > 0 {
+                    info!(
+                        "Event retention cleanup completed: deleted_events={} deleted_snapshots={} freed_bytes={}",
+                        result.deleted_events, result.deleted_snapshots, result.freed_bytes
+                    );
+                }
+            }
+            Err(err) => {
+                error!("Event retention cleanup failed: {}", err);
+            }
+        }
+        tokio::time::sleep(tokio::time::Duration::from_secs(
+            EVENT_RETENTION_INTERVAL_SECS,
+        ))
+        .await;
+    }
 }
 
 fn read_config() -> AppConfig {
@@ -250,5 +279,11 @@ mod tests {
         let cfg: AppConfig =
             serde_yaml::from_str(raw).expect("config.yaml.example should parse as AppConfig");
         assert_eq!(cfg.events.snapshots_dir, "./data/snapshots");
+        assert_eq!(cfg.bot_config.events.max_storage_mb, 1024);
+        assert_eq!(cfg.bot_config.events.max_age_days, 30);
+        assert_eq!(
+            cfg.bot_config.events.cleanup_mode,
+            app_core::domain::config::CleanupMode::DeleteAll
+        );
     }
 }

@@ -828,6 +828,7 @@ mod tests {
                     types: vec![],
                 },
                 manual_detection: Default::default(),
+                events: Default::default(),
             },
             store.clone(),
         ));

@@ -1,4 +1,8 @@
-use app_core::domain::{event::StoredEvent, object::ObjectClass};
+use app_core::domain::{
+    config::CleanupMode,
+    event::StoredEvent,
+    object::ObjectClass,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -118,6 +122,19 @@ pub struct UpdateManualDetectionConfigRequest {
     pub enable: bool,
     pub interval_seconds: Option<u64>,
     pub types: Option<Vec<ObjectClass>>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct UpdateEventsRetentionConfigRequest {
+    pub max_storage_mb: Option<u64>,
+    pub max_age_days: Option<u64>,
+    pub cleanup_mode: Option<CleanupMode>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Default)]
+pub struct PurgeEventsRequest {
+    #[serde(default)]
+    pub all: bool,
 }
 
 #[derive(Deserialize, Debug, Clone)]

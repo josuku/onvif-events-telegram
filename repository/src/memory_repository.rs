@@ -3,7 +3,7 @@ use app_core::{
     CameraId, ChatId,
     domain::{
         camera::{CameraConnectionData, CameraData, CameraStatus, DeviceInfo, SnapshotMethod},
-        config::BotConfig,
+        config::{BotConfig, CleanupMode},
         discovery_device::DiscoveryDevice,
         object::ObjectClass,
     },
@@ -408,6 +408,26 @@ impl MemoryRepository {
         }
         if let Some(t) = types {
             config.manual_detection.types = t;
+        }
+        self.repo_store.update_config(chat_id, &config);
+    }
+
+    pub async fn config_events_retention(
+        &self,
+        max_storage_mb: Option<u64>,
+        max_age_days: Option<u64>,
+        cleanup_mode: Option<CleanupMode>,
+        chat_id: ChatId,
+    ) {
+        let mut config = self.config.lock().await;
+        if let Some(mb) = max_storage_mb {
+            config.events.max_storage_mb = mb;
+        }
+        if let Some(days) = max_age_days {
+            config.events.max_age_days = days;
+        }
+        if let Some(mode) = cleanup_mode {
+            config.events.cleanup_mode = mode;
         }
         self.repo_store.update_config(chat_id, &config);
     }

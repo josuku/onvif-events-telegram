@@ -48,3 +48,7 @@ default_config: # can be overriden by bot user
     enable: false
     interval_seconds: 30
     types: []
+  events:
+    max_storage_mb: 1024
+    max_age_days: 30
+    cleanup_mode: delete_all # delete_all | delete_snapshot_only

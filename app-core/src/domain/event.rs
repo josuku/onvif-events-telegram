@@ -1,6 +1,6 @@
 use crate::{
     CameraId, EventId,
-    domain::{camera::CameraEventType, object::Object},
+    domain::{camera::CameraEventType, config::EventRetentionConfig, object::Object},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,25 @@ pub struct EventPage {
     pub total: u64,
     pub page: u32,
     pub limit: u32,
+}
+
+/// Aggregated event history storage statistics and active retention policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EventStats {
+    pub total_events: u64,
+    pub total_snapshot_bytes: u64,
+    pub snapshots_count: u64,
+    pub retention: EventRetentionConfig,
+}
+
+/// Summary of a retention or manual purge execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PurgeResult {
+    pub deleted_events: u64,
+    pub deleted_snapshots: u64,
+    pub freed_bytes: u64,
 }
 
 #[cfg(test)]

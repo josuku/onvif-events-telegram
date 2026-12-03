@@ -3,10 +3,12 @@ use app_core::{
     EventId,
     domain::{
         camera::CameraEvent,
-        event::{EventPage, NewStoredEvent, StoredEvent},
+        config::{CleanupMode, EventRetentionConfig},
+        event::{EventPage, EventStats, NewStoredEvent, PurgeResult, StoredEvent},
     },
 };
-use repository::db_store::DbStore;
+use chrono::{Duration, Utc};
+use repository::db_store::{DbStore, EventCleanupTarget};
 use std::{
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -15,6 +17,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use tracing::warn;
 
 /// Application service managing persisted camera events and on-disk JPEG snapshots.
 pub struct EventService {
@@ -97,6 +100,162 @@ impl EventService {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err).with_context(|| {
                 format!("failed to read snapshot file {}", full_path.display())
+            }),
+        }
+    }
+
+    pub async fn get_stats(&self, retention: EventRetentionConfig) -> Result<EventStats> {
+        let (total_events, total_snapshot_bytes, snapshots_count) =
+            self.db_store.get_event_storage_stats()?;
+        Ok(EventStats {
+            total_events,
+            total_snapshot_bytes,
+            snapshots_count,
+            retention,
+        })
+    }
+
+    pub async fn enforce_retention(&self, policy: &EventRetentionConfig) -> Result<PurgeResult> {
+        let mut total_result = PurgeResult {
+            deleted_events: 0,
+            deleted_snapshots: 0,
+            freed_bytes: 0,
+        };
+
+        let only_with_snapshot = matches!(policy.cleanup_mode, CleanupMode::DeleteSnapshotOnly);
+
+        if policy.max_age_days > 0 {
+            let days = policy.max_age_days.min(365_000) as i64;
+            let cutoff = Utc::now() - Duration::days(days);
+            let expired = self
+                .db_store
+                .get_events_older_than(cutoff, only_with_snapshot)?;
+            let age_res = self
+                .apply_cleanup(&expired, policy.cleanup_mode)
+                .await?;
+            total_result.deleted_events += age_res.deleted_events;
+            total_result.deleted_snapshots += age_res.deleted_snapshots;
+            total_result.freed_bytes += age_res.freed_bytes;
+        }
+
+        if policy.max_storage_mb > 0 {
+            let max_bytes = policy.max_storage_mb.saturating_mul(1024 * 1024);
+            let (_, mut current_bytes, _) = self.db_store.get_event_storage_stats()?;
+
+            while current_bytes > max_bytes {
+                let batch = self.db_store.get_oldest_snapshot_events(100)?;
+                if batch.is_empty() {
+                    break;
+                }
+
+                let mut to_clean = Vec::new();
+                let mut projected_bytes = current_bytes;
+                for target in batch {
+                    if projected_bytes <= max_bytes {
+                        break;
+                    }
+                    projected_bytes = projected_bytes.saturating_sub(target.snapshot_size_bytes);
+                    to_clean.push(target);
+                }
+
+                if to_clean.is_empty() {
+                    break;
+                }
+
+                let step_res = self
+                    .apply_cleanup(&to_clean, policy.cleanup_mode)
+                    .await?;
+                if step_res.deleted_events == 0 && step_res.deleted_snapshots == 0 {
+                    break;
+                }
+
+                total_result.deleted_events += step_res.deleted_events;
+                total_result.deleted_snapshots += step_res.deleted_snapshots;
+                total_result.freed_bytes += step_res.freed_bytes;
+
+                let (_, updated_bytes, _) = self.db_store.get_event_storage_stats()?;
+                current_bytes = updated_bytes;
+            }
+        }
+
+        Ok(total_result)
+    }
+
+    pub async fn purge_events(
+        &self,
+        policy: &EventRetentionConfig,
+        purge_all: bool,
+    ) -> Result<PurgeResult> {
+        if !purge_all {
+            return self.enforce_retention(policy).await;
+        }
+        let only_with_snapshot = matches!(policy.cleanup_mode, CleanupMode::DeleteSnapshotOnly);
+        let targets = self.db_store.get_all_events_for_purge(only_with_snapshot)?;
+        self.apply_cleanup(&targets, policy.cleanup_mode).await
+    }
+
+    async fn apply_cleanup(
+        &self,
+        targets: &[EventCleanupTarget],
+        mode: CleanupMode,
+    ) -> Result<PurgeResult> {
+        let mut result = PurgeResult {
+            deleted_events: 0,
+            deleted_snapshots: 0,
+            freed_bytes: 0,
+        };
+
+        for target in targets {
+            let mut snapshot_removed = false;
+            if let Some(rel_path) = &target.snapshot_path {
+                match self.remove_snapshot_file(rel_path).await {
+                    Ok(removed) => snapshot_removed = removed,
+                    Err(err) => {
+                        warn!(
+                            "Skipping cleanup for event {} due to snapshot deletion error: {}",
+                            target.id, err
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            match mode {
+                CleanupMode::DeleteAll => {
+                    if self.db_store.delete_event_by_id(target.id)? {
+                        result.deleted_events += 1;
+                        if snapshot_removed {
+                            result.deleted_snapshots += 1;
+                            result.freed_bytes += target.snapshot_size_bytes;
+                        }
+                    }
+                }
+                CleanupMode::DeleteSnapshotOnly => {
+                    if self.db_store.clear_event_snapshot(target.id)? && snapshot_removed {
+                        result.deleted_snapshots += 1;
+                        result.freed_bytes += target.snapshot_size_bytes;
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn remove_snapshot_file(&self, rel_path: &str) -> Result<bool> {
+        let full_path = self.resolve_safe_snapshot_path(rel_path)?;
+        match tokio::fs::remove_file(&full_path).await {
+            Ok(()) => {
+                if let Some(parent) = full_path.parent()
+                    && parent != self.snapshots_dir
+                {
+                    let _ = tokio::fs::remove_dir(parent).await;
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| {
+                format!("failed to delete snapshot file {}", full_path.display())
             }),
         }
     }
@@ -267,6 +426,214 @@ mod tests {
             .expect("snapshot bytes should be readable");
         assert_eq!(loaded_snapshot, jpeg_bytes);
         assert!(service.get_event_snapshot(999999).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_event_service_enforce_retention_delete_all_by_age_and_storage() {
+        use app_core::domain::config::{CleanupMode, EventRetentionConfig};
+        use chrono::Duration;
+
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_event_retention_delete_all_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let service = EventService::new(store, &temp_dir);
+        let now = Utc::now();
+        let chunk = vec![0xAAu8; 600 * 1024]; // 600 KB each
+
+        let old_ev = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Motion,
+                now - Duration::days(40),
+                chunk.clone(),
+            ))
+            .await
+            .unwrap();
+        let mid_ev = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Motion,
+                now - Duration::days(10),
+                chunk.clone(),
+            ))
+            .await
+            .unwrap();
+        let new_ev = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Motion,
+                now - Duration::days(1),
+                chunk.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let old_file = temp_dir.join(old_ev.snapshot_path.as_ref().unwrap());
+        let mid_file = temp_dir.join(mid_ev.snapshot_path.as_ref().unwrap());
+        let new_file = temp_dir.join(new_ev.snapshot_path.as_ref().unwrap());
+        assert!(old_file.exists() && mid_file.exists() && new_file.exists());
+
+        // 1. Age limit removes only 40-day-old event + file
+        let age_policy = EventRetentionConfig {
+            max_storage_mb: 0,
+            max_age_days: 30,
+            cleanup_mode: CleanupMode::DeleteAll,
+        };
+        let age_res = service.enforce_retention(&age_policy).await.unwrap();
+        assert_eq!(age_res.deleted_events, 1);
+        assert_eq!(age_res.deleted_snapshots, 1);
+        assert_eq!(age_res.freed_bytes, chunk.len() as u64);
+        assert!(!old_file.exists());
+        assert_eq!(service.list_events(1, 10).await.unwrap().total, 2);
+
+        // 2. Storage limit (1 MB) with two 600 KB events (1.2 MB) evicts oldest remaining (mid_ev)
+        let size_policy = EventRetentionConfig {
+            max_storage_mb: 1,
+            max_age_days: 0,
+            cleanup_mode: CleanupMode::DeleteAll,
+        };
+        let size_res = service.enforce_retention(&size_policy).await.unwrap();
+        assert_eq!(size_res.deleted_events, 1);
+        assert_eq!(size_res.deleted_snapshots, 1);
+        assert!(!mid_file.exists());
+        assert!(new_file.exists());
+
+        let page = service.list_events(1, 10).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.events[0].id, new_ev.id);
+
+        let stats = service.get_stats(size_policy).await.unwrap();
+        assert_eq!(stats.total_events, 1);
+        assert_eq!(stats.snapshots_count, 1);
+        assert_eq!(stats.total_snapshot_bytes, chunk.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_event_service_enforce_retention_delete_snapshot_only_preserves_rows() {
+        use app_core::domain::config::{CleanupMode, EventRetentionConfig};
+        use chrono::Duration;
+
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_event_retention_snap_only_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let service = EventService::new(store, &temp_dir);
+        let now = Utc::now();
+        let chunk = vec![0xBBu8; 600 * 1024]; // 600 KB each
+
+        let old_ev = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Motion,
+                now - Duration::days(40),
+                chunk.clone(),
+            ))
+            .await
+            .unwrap();
+        let mid_ev = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Tamper,
+                now - Duration::days(5),
+                chunk.clone(),
+            ))
+            .await
+            .unwrap();
+        let new_ev = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::ManualDetection,
+                now - Duration::days(1),
+                chunk.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let old_file = temp_dir.join(old_ev.snapshot_path.as_ref().unwrap());
+        let mid_file = temp_dir.join(mid_ev.snapshot_path.as_ref().unwrap());
+        let new_file = temp_dir.join(new_ev.snapshot_path.as_ref().unwrap());
+
+        // Age limit under DeleteSnapshotOnly deletes old JPEG but keeps all 3 DB rows
+        let age_policy = EventRetentionConfig {
+            max_storage_mb: 0,
+            max_age_days: 30,
+            cleanup_mode: CleanupMode::DeleteSnapshotOnly,
+        };
+        let age_res = service.enforce_retention(&age_policy).await.unwrap();
+        assert_eq!(age_res.deleted_events, 0);
+        assert_eq!(age_res.deleted_snapshots, 1);
+        assert_eq!(age_res.freed_bytes, chunk.len() as u64);
+        assert!(!old_file.exists());
+        assert!(mid_file.exists());
+        assert!(new_file.exists());
+        assert!(service.get_event_snapshot(old_ev.id).await.unwrap().is_none());
+
+        // Storage limit (1 MB) trims mid_ev snapshot while keeping all 3 rows and objects
+        let size_policy = EventRetentionConfig {
+            max_storage_mb: 1,
+            max_age_days: 0,
+            cleanup_mode: CleanupMode::DeleteSnapshotOnly,
+        };
+        let size_res = service.enforce_retention(&size_policy).await.unwrap();
+        assert_eq!(size_res.deleted_events, 0);
+        assert_eq!(size_res.deleted_snapshots, 1);
+        assert!(!mid_file.exists());
+        assert!(new_file.exists());
+
+        let page = service.list_events(1, 10).await.unwrap();
+        assert_eq!(page.total, 3);
+        let newest = &page.events[0];
+        let middle = &page.events[1];
+        let oldest = &page.events[2];
+        assert!(newest.snapshot_path.is_some());
+        assert_eq!(newest.snapshot_size_bytes, chunk.len() as u64);
+        assert!(middle.snapshot_path.is_none());
+        assert_eq!(middle.snapshot_size_bytes, 0);
+        assert_eq!(middle.objects.len(), 1);
+        assert!(oldest.snapshot_path.is_none());
+        assert_eq!(oldest.snapshot_size_bytes, 0);
+
+        let stats = service.get_stats(size_policy.clone()).await.unwrap();
+        assert_eq!(stats.total_events, 3);
+        assert_eq!(stats.snapshots_count, 1);
+        assert_eq!(stats.total_snapshot_bytes, chunk.len() as u64);
+
+        // Manual purge_events(..., true) with DeleteSnapshotOnly clears last snapshot
+        let purge_snap_res = service.purge_events(&size_policy, true).await.unwrap();
+        assert_eq!(purge_snap_res.deleted_events, 0);
+        assert_eq!(purge_snap_res.deleted_snapshots, 1);
+        assert!(!new_file.exists());
+        assert_eq!(service.list_events(1, 10).await.unwrap().total, 3);
+
+        // Manual purge_events(..., true) with DeleteAll deletes all remaining rows
+        let delete_all_policy = EventRetentionConfig {
+            max_storage_mb: 1024,
+            max_age_days: 30,
+            cleanup_mode: CleanupMode::DeleteAll,
+        };
+        let purge_all_res = service.purge_events(&delete_all_policy, true).await.unwrap();
+        assert_eq!(purge_all_res.deleted_events, 3);
+        assert_eq!(purge_all_res.deleted_snapshots, 0);
+        assert_eq!(service.list_events(1, 10).await.unwrap().total, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

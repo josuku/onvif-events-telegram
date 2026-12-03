@@ -119,6 +119,28 @@
         </div>
       </div>
 
+      <div id="events-storage-monitor" class="storage-monitor-bar" aria-live="polite">
+        <div class="storage-monitor-info">
+          <div class="storage-monitor-headline">
+            <span class="storage-monitor-title">Snapshot Storage</span>
+            <span id="events-storage-usage-text" class="storage-monitor-usage">—</span>
+          </div>
+          <div class="storage-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="events-storage-progressbar">
+            <div id="events-storage-progress-fill" class="storage-progress-fill"></div>
+          </div>
+          <div class="storage-monitor-meta">
+            <span id="events-storage-counts">0 events • 0 snapshots</span>
+            <span id="events-retention-summary">Policy: —</span>
+          </div>
+        </div>
+        <div class="storage-monitor-actions">
+          <button type="button" id="purge-events-btn" class="btn btn-secondary btn-sm">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+            <span>Purge Now</span>
+          </button>
+        </div>
+      </div>
+
       <div id="events-grid" class="events-grid">
         <!-- Rendered via JS -->
       </div>
@@ -381,6 +403,34 @@
                 <input type="checkbox" id="cfg-auto-renewal" role="switch">
                 <span class="switch-slider"></span>
               </label>
+            </div>
+          </div>
+        </article>
+
+        <article class="settings-card">
+          <div class="card-header">
+            <h3>Event History &amp; Retention</h3>
+          </div>
+          <div class="card-body">
+            <div class="form-group">
+              <label for="cfg-events-max-storage-mb">Max Snapshot Storage (MB)</label>
+              <input type="number" id="cfg-events-max-storage-mb" class="form-input" min="0" max="1048576">
+              <p class="field-hint">Maximum disk space for event snapshots in MB (0 = unlimited).</p>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-events-max-age-days">Max Event Age (days)</label>
+              <input type="number" id="cfg-events-max-age-days" class="form-input" min="0" max="3650">
+              <p class="field-hint">Automatically purge events older than this many days (0 = unlimited).</p>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-events-cleanup-mode">Cleanup Mode</label>
+              <select id="cfg-events-cleanup-mode" class="form-select">
+                <option value="delete_all">Delete event &amp; snapshot</option>
+                <option value="delete_snapshot_only">Delete snapshot only (keep event record)</option>
+              </select>
+              <p class="field-hint">Choose whether expired events remove the full record or only the JPEG snapshot file.</p>
             </div>
           </div>
         </article>

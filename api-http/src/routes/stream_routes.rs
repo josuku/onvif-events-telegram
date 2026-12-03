@@ -563,6 +563,7 @@ mod tests {
                     types: vec![],
                 },
                 manual_detection: Default::default(),
+                events: Default::default(),
             },
             store,
         ));
@@ -816,6 +817,7 @@ mod tests {
                     types: vec![],
                 },
                 manual_detection: Default::default(),
+                events: Default::default(),
             },
             store,
         ));
@@ -1314,6 +1316,7 @@ mod tests {
                 types: vec![ObjectClass::Person],
             },
             manual_detection: Default::default(),
+            events: Default::default(),
         };
 
         let state = build_yolo_test_state(
@@ -1403,6 +1406,7 @@ mod tests {
                 types: vec![ObjectClass::Person],
             },
             manual_detection: Default::default(),
+            events: Default::default(),
         };
 
         let streaming_config = StreamingConfig {
@@ -1458,6 +1462,7 @@ mod tests {
                 types: vec![ObjectClass::Person],
             },
             manual_detection: Default::default(),
+            events: Default::default(),
         };
 
         let state = build_yolo_test_state(
@@ -1571,6 +1576,7 @@ mod tests {
                     types: vec![],
                 },
                 manual_detection: Default::default(),
+                events: Default::default(),
             },
             store,
         ));
