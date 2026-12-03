@@ -79,5 +79,9 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 | **Notification Throttle** | `between_seconds` | Per-`(camera_id, chat_id)` cooldown enforced by `TelegramNotifier` to prevent alert floods during sustained motion. |
 | **Daily Report** | `manage_daily_report()` | Summary message sent to subscribed Telegram chats whenever local calendar date rolls over. |
 | **Memory Repository** | `MemoryRepository` | `tokio::sync::Mutex`-guarded in-memory cache of cameras, clients, subscriptions, and active `BotConfig`. |
-| **DB Store** | `DbStore` | Synchronous SQLite persistence wrapper (`./repo_store.db`, `std::sync::Mutex<Connection>`) backing `MemoryRepository`. |
+| **DB Store** | `DbStore` | Synchronous SQLite persistence wrapper (`./repo_store.db`, `std::sync::Mutex<Connection>`) backing `MemoryRepository` and event history. |
 | **Config Precedence** | `default_config` vs `settings` | `config.yaml` provides immutable `default_config`; SQLite `settings (id = 1)` overrides active `BotConfig` across restarts until `/resetconfig`. |
+| **Stored Event** | `StoredEvent` | Persisted `CameraEvent` record in SQLite (`id`, `camera_id`, `camera_name`, `event_type`, UTC `timestamp`, `snapshot_path`, `snapshot_size_bytes`, and detected `Object` list). |
+| **Event Persister** | `EventPersister` | Independent `EventBus` subscriber that writes incoming `CameraEvent` records to SQLite and JPEG snapshots to `events.snapshots_dir`. |
+| **Event Retention Policy** | `max_storage_mb` / `max_age_days` | FIFO cleanup rules enforced periodically to bound snapshot disk usage and database growth. |
+| **Cleanup Mode** | `CleanupMode` (`DeleteAll` \| `DeleteSnapshotOnly`) | Retention action on expired events: remove both DB row and JPEG file (`DeleteAll`, default) or delete only the JPEG file (`DeleteSnapshotOnly`). |
