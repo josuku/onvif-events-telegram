@@ -172,11 +172,18 @@ class ApiClient {
   }
 
   // --- Events APIs ---
-  async getEvents(page = 1, limit = 24) {
+  async getEvents(page = 1, limit = 24, filters = {}) {
     const params = new URLSearchParams({
       page: String(page),
       limit: String(limit),
     });
+    if (filters.from) params.set('from', filters.from);
+    if (filters.to) params.set('to', filters.to);
+    if (filters.camera_id !== undefined && filters.camera_id !== null && filters.camera_id !== '') {
+      params.set('camera_id', String(filters.camera_id));
+    }
+    if (filters.event_type) params.set('event_type', filters.event_type);
+    if (filters.object_class) params.set('object_class', filters.object_class);
     return await this.request(`/api/v1/events?${params.toString()}`);
   }
 

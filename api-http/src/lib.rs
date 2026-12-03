@@ -119,6 +119,7 @@ impl utoipa::Modify for SecurityAddon {
             UpdatePollingConfigRequest,
             GenericMessageResponse,
             BotConfig,
+            CameraEventType,
             DetectorConfig,
             ManualDetectionConfig,
             ObjectClass,

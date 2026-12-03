@@ -190,7 +190,10 @@ mod tests {
         drop(event_bus);
         handle.await.unwrap();
 
-        let page = event_service.list_events(1, 20).await.unwrap();
+        let page = event_service
+            .list_events(&app_core::domain::event::EventFilter::default(), 1, 20)
+            .await
+            .unwrap();
         assert!(
             page.events
                 .iter()

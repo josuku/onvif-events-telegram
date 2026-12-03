@@ -234,10 +234,15 @@ impl From<app_services::StreamStatusEvent> for WsServerEvent {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct EventsQuery {
     pub page: Option<u32>,
     pub limit: Option<u32>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub camera_id: Option<String>,
+    pub event_type: Option<String>,
+    pub object_class: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]

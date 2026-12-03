@@ -119,13 +119,64 @@
         </div>
       </div>
 
+      <search aria-label="Filter events">
+        <form id="events-filter-form" class="filter-bar events-filter-bar">
+          <div class="filter-item filter-item-datetime">
+            <label for="events-from-date">From (local)</label>
+            <div class="datetime-pair">
+              <input type="date" id="events-from-date" name="from_date" class="form-input">
+              <label for="events-from-time" class="visually-hidden">From time (optional)</label>
+              <input type="time" id="events-from-time" name="from_time" class="form-input" step="1" title="Optional start time (local)">
+            </div>
+          </div>
+
+          <div class="filter-item filter-item-datetime">
+            <label for="events-to-date">To (local)</label>
+            <div class="datetime-pair">
+              <input type="date" id="events-to-date" name="to_date" class="form-input">
+              <label for="events-to-time" class="visually-hidden">To time (optional)</label>
+              <input type="time" id="events-to-time" name="to_time" class="form-input" step="1" title="Optional end time (local)">
+            </div>
+          </div>
+
+          <div class="filter-item">
+            <label for="events-camera-select">Camera</label>
+            <select id="events-camera-select" name="camera_id" class="form-select">
+              <option value="">All cameras</option>
+            </select>
+          </div>
+
+          <div class="filter-item">
+            <label for="events-type-select">Event Type</label>
+            <select id="events-type-select" name="event_type" class="form-select">
+              <option value="">All types</option>
+              <option value="motion">Motion</option>
+              <option value="tamper">Tamper</option>
+              <option value="manual_detection">Manual Detection</option>
+            </select>
+          </div>
+
+          <div class="filter-item">
+            <label for="events-object-select">Object Class</label>
+            <select id="events-object-select" name="object_class" class="form-select">
+              <option value="">All objects</option>
+            </select>
+          </div>
+
+          <div class="filter-actions">
+            <button type="submit" id="events-apply-filters-btn" class="btn btn-primary">Apply</button>
+            <button type="button" id="events-clear-filters-btn" class="btn btn-secondary">Clear</button>
+          </div>
+        </form>
+      </search>
+
       <div id="events-grid" class="events-grid">
         <!-- Rendered via JS -->
       </div>
       <div id="events-empty" class="empty-state hidden">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
-        <h2>No events recorded yet</h2>
-        <p>Motion, tamper, and manual YOLO detection events will appear here automatically.</p>
+        <h2 id="events-empty-title">No events recorded yet</h2>
+        <p id="events-empty-subtitle">Motion, tamper, and manual YOLO detection events will appear here automatically.</p>
       </div>
 
       <nav id="events-pagination" class="pagination-bar hidden" aria-label="Events pagination">
