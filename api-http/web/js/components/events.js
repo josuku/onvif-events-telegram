@@ -11,32 +11,15 @@ const EVENT_TYPE_LABELS = {
   manual_detection: 'Manual Detection',
 };
 
-const OBJECT_CLASSES = [
-  'person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat',
-  'traffic-light', 'fire-hydrant', 'stop-sign', 'parking-meter', 'bench',
-  'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe',
-  'backpack', 'umbrella', 'handbag', 'tie', 'suitcase',
-  'frisbee', 'skis', 'snowboard', 'sports-ball', 'kite', 'baseball-bat', 'baseball-glove',
-  'skateboard', 'surfboard', 'tennis-racket',
-  'bottle', 'wine-glass', 'cup', 'fork', 'knife', 'spoon', 'bowl',
-  'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot-dog', 'pizza', 'donut', 'cake',
-  'chair', 'couch', 'potted-plant', 'bed', 'dining-table', 'toilet', 'tv', 'laptop', 'mouse',
-  'remote', 'keyboard', 'cell-phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator',
-  'book', 'clock', 'vase', 'scissors', 'teddy-bear', 'hair-drier', 'toothbrush',
+const FALLBACK_OBJECT_CLASSES = [
+  'person', 'bicycle', 'car', 'motorcycle', 'bus', 'train', 'truck',
+  'bird', 'cat', 'dog',
 ];
 
 const dateFormatter = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'medium',
 });
-
-function formatSnapshotSize(bytes) {
-  const num = Number(bytes) || 0;
-  if (num <= 0) return '—';
-  if (num < 1024) return `${num} B`;
-  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
-  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
-}
 
 export class EventsComponent {
   constructor(app) {
@@ -51,6 +34,7 @@ export class EventsComponent {
     this.loading = false;
     this.activeFilters = {};
     this.camerasLoaded = false;
+    this.objectClassesLoaded = false;
     this.deleting = false;
 
     this.gridEl = document.getElementById('events-grid');
@@ -199,17 +183,37 @@ export class EventsComponent {
     }
   }
 
-  populateObjectClassSelect() {
+  populateObjectClassSelect(classes = FALLBACK_OBJECT_CLASSES) {
     if (!this.objectSelect) return;
     const currentValue = this.objectSelect.value;
     const options = [this.createOption('', 'All objects')];
-    for (const cls of OBJECT_CLASSES) {
+    for (const cls of classes) {
       options.push(this.createOption(cls, cls.replace(/-/g, ' ')));
     }
     this.objectSelect.replaceChildren(...options);
-    if (currentValue && OBJECT_CLASSES.includes(currentValue)) {
+    if (currentValue && classes.includes(currentValue)) {
       this.objectSelect.value = currentValue;
     }
+  }
+
+  async refreshObjectClassOptions() {
+    if (!this.objectSelect) return;
+    let classes = FALLBACK_OBJECT_CLASSES;
+    try {
+      const types = await api.getDetectorTypes();
+      if (Array.isArray(types) && types.length > 0) {
+        const normalized = types
+          .map((t) => (typeof t === 'string' ? t : t?.type || ''))
+          .filter(Boolean);
+        if (normalized.length > 0) {
+          classes = normalized;
+        }
+      }
+      this.objectClassesLoaded = true;
+    } catch (err) {
+      console.warn('Failed to load detector object classes, using fallback list:', err);
+    }
+    this.populateObjectClassSelect(classes);
   }
 
   createOption(value, label) {
@@ -286,7 +290,8 @@ export class EventsComponent {
 
     const localDate = new Date(year, month - 1, day, hours, minutes, seconds, ms);
     if (Number.isNaN(localDate.getTime())) return null;
-    return localDate.toISOString();
+    const iso = localDate.toISOString();
+    return isEndBoundary ? iso.replace(/\.999Z$/, '.999999Z') : iso;
   }
 
   readFiltersFromForm() {
@@ -322,6 +327,9 @@ export class EventsComponent {
 
     try {
       const cameraTask = !this.camerasLoaded ? this.refreshCameraOptions() : Promise.resolve();
+      const classesTask = !this.objectClassesLoaded
+        ? this.refreshObjectClassOptions()
+        : Promise.resolve();
       const [data, stats] = await Promise.all([
         api.getEvents(page, this.limit, this.activeFilters),
         api.getEventStats().catch((err) => {
@@ -329,6 +337,7 @@ export class EventsComponent {
           return null;
         }),
         cameraTask,
+        classesTask,
       ]);
       this.currentPage = data.page || 1;
       this.totalPages = data.total_pages || 0;
@@ -367,8 +376,9 @@ export class EventsComponent {
     }
   }
 
-  formatBytes(bytes) {
+  formatBytes(bytes, zeroLabel = null) {
     const val = Number(bytes) || 0;
+    if (val <= 0 && zeroLabel !== null) return zeroLabel;
     if (val < 1024) return `${val} B`;
     if (val < 1024 * 1024) return `${(val / 1024).toFixed(1)} KB`;
     if (val < 1024 * 1024 * 1024) return `${(val / (1024 * 1024)).toFixed(2)} MB`;
@@ -559,7 +569,7 @@ export class EventsComponent {
       this.detailTimestamp.textContent = formattedTime;
     }
     if (this.detailSize) {
-      this.detailSize.textContent = formatSnapshotSize(ev.snapshot_size_bytes);
+      this.detailSize.textContent = this.formatBytes(ev.snapshot_size_bytes, '—');
     }
 
     if (this.detailImg && this.detailImgPlaceholder) {

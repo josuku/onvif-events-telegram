@@ -125,16 +125,7 @@ impl EventService {
         };
 
         if let Some(rel_path) = deleted.snapshot_path {
-            let full_path = self.resolve_safe_snapshot_path(&rel_path)?;
-            match tokio::fs::remove_file(&full_path).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(anyhow::Error::new(err)
-                        .context(format!("failed to remove snapshot file {}", full_path.display()))
-                        .into());
-                }
-            }
+            self.remove_snapshot_file(&rel_path).await?;
         }
 
         Ok(())
@@ -201,15 +192,15 @@ impl EventService {
                 let step_res = self
                     .apply_cleanup(&to_clean, policy.cleanup_mode)
                     .await?;
-                if step_res.deleted_events == 0 && step_res.deleted_snapshots == 0 {
-                    break;
-                }
 
                 total_result.deleted_events += step_res.deleted_events;
                 total_result.deleted_snapshots += step_res.deleted_snapshots;
                 total_result.freed_bytes += step_res.freed_bytes;
 
                 let (_, updated_bytes, _) = self.db_store.get_event_storage_stats()?;
+                if updated_bytes >= current_bytes {
+                    break;
+                }
                 current_bytes = updated_bytes;
             }
         }
@@ -318,6 +309,7 @@ mod tests {
                 CameraConnectionData, CameraData, CameraEvent, CameraEventType, CameraStatus,
                 DeviceInfo, OnvifCameraEvent, SnapshotMethod,
             },
+            event::EventFilter,
             object::{BoundingBox, Object, ObjectClass},
         },
         traits::onvif_camera_client::OnvifCameraClient,
@@ -789,6 +781,88 @@ mod tests {
         assert_eq!(purge_all_res.deleted_events, 3);
         assert_eq!(purge_all_res.deleted_snapshots, 0);
         assert_eq!(service.list_events(&EventFilter::default(), 1, 10).await.unwrap().total, 0);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_event_service_enforce_retention_continues_past_missing_snapshot_batch() {
+        use app_core::domain::config::{CleanupMode, EventRetentionConfig};
+        use chrono::Duration;
+
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_event_retention_missing_batch_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let service = EventService::new(store, &temp_dir);
+        let base_ts = Utc::now() - Duration::days(10);
+        let missing_chunk = vec![0xCCu8; 15 * 1024]; // 15 KB each
+
+        // 105 old events (>1 batch of 100) whose snapshot files are missing on disk
+        for idx in 0..105 {
+            let ev = service
+                .persist_camera_event(&make_camera_event(
+                    1,
+                    "Front",
+                    CameraEventType::Motion,
+                    base_ts + Duration::seconds(idx),
+                    missing_chunk.clone(),
+                ))
+                .await
+                .unwrap();
+            let path = temp_dir.join(ev.snapshot_path.as_ref().unwrap());
+            std::fs::remove_file(path).unwrap();
+        }
+
+        // Two newer events (600 KB each) whose snapshots exist on disk
+        let existing_chunk = vec![0xDDu8; 600 * 1024];
+        let older_existing = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Motion,
+                Utc::now() - Duration::days(2),
+                existing_chunk.clone(),
+            ))
+            .await
+            .unwrap();
+        let newer_existing = service
+            .persist_camera_event(&make_camera_event(
+                1,
+                "Front",
+                CameraEventType::Motion,
+                Utc::now() - Duration::days(1),
+                existing_chunk.clone(),
+            ))
+            .await
+            .unwrap();
+
+        let older_existing_file = temp_dir.join(older_existing.snapshot_path.as_ref().unwrap());
+        let newer_existing_file = temp_dir.join(newer_existing.snapshot_path.as_ref().unwrap());
+        assert!(older_existing_file.exists() && newer_existing_file.exists());
+
+        let policy = EventRetentionConfig {
+            max_storage_mb: 1,
+            max_age_days: 0,
+            cleanup_mode: CleanupMode::DeleteSnapshotOnly,
+        };
+        let res = service.enforce_retention(&policy).await.unwrap();
+
+        // Batch 1 (100 missing files) cleared DB bytes; loop must continue to prune older_existing
+        assert_eq!(res.deleted_events, 0);
+        assert_eq!(res.deleted_snapshots, 1);
+        assert_eq!(res.freed_bytes, existing_chunk.len() as u64);
+        assert!(!older_existing_file.exists());
+        assert!(newer_existing_file.exists());
+
+        let stats = service.get_stats(policy).await.unwrap();
+        assert_eq!(stats.total_events, 107);
+        assert_eq!(stats.snapshots_count, 1);
+        assert_eq!(stats.total_snapshot_bytes, existing_chunk.len() as u64);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -1193,4 +1193,66 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[tokio::test]
+    async fn test_events_to_filter_with_ms_precision_includes_submillisecond_events() {
+        use chrono::{Duration, TimeZone, Utc};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_http_events_subms_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = build_event_test_state(false, &temp_dir).await;
+        let cam = make_test_camera(1, "Front");
+
+        let subms_ts = Utc.with_ymd_and_hms(2026, 12, 2, 23, 59, 59).unwrap()
+            + Duration::microseconds(999_500);
+        let next_day_ts = Utc.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).unwrap();
+
+        let subms_ev = state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Motion,
+                timestamp: subms_ts,
+                camera: cam.clone(),
+                snapshot: vec![],
+                objects: vec![],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+        state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Motion,
+                timestamp: next_day_ts,
+                camera: cam,
+                snapshot: vec![],
+                objects: vec![],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+
+        let app = create_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?from=2026-12-02T23:59:59.999Z&to=2026-12-02T23:59:59.999Z")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: EventListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.events[0].id, subms_ev.id);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

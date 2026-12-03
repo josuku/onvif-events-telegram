@@ -7,7 +7,7 @@ Expose camera management, live snapshots, on-demand YOLO detection, recording qu
 ## Actors & Interfaces
 
 - **Crate**: `api-http` (`src/lib.rs`, `src/auth_middleware.rs`, `src/dto.rs`, `src/state.rs`, `src/routes/*.rs`)
-- **Backing Services**: `app-services` (`AuthService`, `CameraService`, `MediaService`, `ConfigService`)
+- **Backing Services**: `app-services` (`AuthService`, `CameraService`, `MediaService`, `ConfigService`, `StreamManager`, `EventService`)
 - **OpenAPI / Swagger UI**: `/swagger-ui`, `/api-docs/openapi.json` (`utoipa` + `utoipa-swagger-ui`)
 
 ## Behavior & Business Rules
@@ -23,7 +23,7 @@ Expose camera management, live snapshots, on-demand YOLO detection, recording qu
   3. Query string parameter `?token=<jwt>`
 - **Login Cookie**: `POST /api/v1/auth/login` returns `LoginResponse` JSON (`token`, `token_type: "Bearer"`, `expires_in` seconds) and sets `Set-Cookie: token=<jwt>; HttpOnly; Path=/; SameSite=Lax; Max-Age=<expires_in>`. `POST /api/v1/auth/logout` clears `token` with `Max-Age=0`.
 
-### 2. Endpoint Catalog (23 Endpoints under `/api/v1/*`)
+### 2. Endpoint Catalog (31 Endpoints under `/api/v1/*`)
 
 #### Auth (`tag = "Auth"`)
 
@@ -57,6 +57,23 @@ Expose camera management, live snapshots, on-demand YOLO detection, recording qu
 | `GET` | `/api/v1/cameras/{id}/recordings` | Query `date: Option<String>`, `clip_seconds: Option<u64>` | `200` `Vec<Recording>` or `404` |
 | `GET` | `/api/v1/cameras/{id}/recordings/download` | Query `date: Option<String>`, `clip_seconds: Option<u64>` | `200` `video/mp4` (`Content-Disposition: attachment`) or `404` / `500` |
 
+#### Events (`tag = "Events"`)
+
+| Method | Path | Params / Body | Response |
+|--------|------|---------------|----------|
+| `GET` | `/api/v1/events` | Query `page`, `limit` (`1..=100`, default `24`), `from`, `to`, `camera_id`, `event_type`, `object_class` | `200` `EventListResponse` or `400` |
+| `GET` | `/api/v1/events/{id}/snapshot` | Path `id: i64` | `200` `image/jpeg` bytes or `404` |
+| `DELETE` | `/api/v1/events/{id}` | Path `id: i64` | `200` `GenericMessageResponse` or `404` |
+| `GET` | `/api/v1/events/stats` | — | `200` `EventStats` (`total_events`, `total_snapshot_bytes`, `snapshots_count`, `retention`) |
+| `POST` | `/api/v1/events/purge` | Optional `PurgeEventsRequest` (`all?: bool`, default `false` for FIFO retention) | `200` `PurgeResult` or `400` |
+
+#### Streaming (`tag = "Streaming"`)
+
+| Method | Path | Params / Query | Response |
+|--------|------|----------------|----------|
+| `GET` | `/api/v1/stream/ws` | WebSocket upgrade | Multiplexed binary JPEG frames + JSON `status`/`detections` events |
+| `GET` | `/api/v1/cameras/{id}/stream` | Query `quality: grid \| hd` | `200` `multipart/x-mixed-replace` MJPEG stream or `400` / `404` |
+
 #### Configuration (`tag = "Config"`)
 
 | Method | Path | Request Body | Response |
@@ -67,14 +84,12 @@ Expose camera management, live snapshots, on-demand YOLO detection, recording qu
 | `PATCH` | `/api/v1/config/detector` | `UpdateDetectorConfigRequest` (`enable?`, `min_confidence?`, `types?`) | `200` / `400` `GenericMessageResponse` |
 | `PATCH` | `/api/v1/config/manual-detection` | `UpdateManualDetectionConfigRequest` (`enable`, `interval_seconds?`, `types?`) | `200` / `400` `GenericMessageResponse` |
 | `PATCH` | `/api/v1/config/polling` | `UpdatePollingConfigRequest` (`polling_seconds?`, `between_seconds?`, `send_errors?`, `auto_renewal?`, `recording_clip?`) | `200` / `400` `GenericMessageResponse` |
+| `PATCH` | `/api/v1/config/events` | `UpdateEventsRetentionConfigRequest` (`max_storage_mb?`, `max_age_days?`, `cleanup_mode?`) | `200` / `400` `GenericMessageResponse` |
 
-> [!NOTE]
-> **Planned Streaming Endpoints**: [Spec 08 — Live RTSP Web Streaming](./08-live-streaming.md) defines `GET /api/v1/stream/ws` (multiplexed binary WebSocket) and `GET /api/v1/cameras/{id}/stream?quality=grid|hd` (single-camera MJPEG), both protected by `auth_middleware` (pending implementation).
+### 3. Date Parsing in Media & Event Queries (`parse_flexible_datetime` / `parse_query_date`)
 
-### 3. Date Parsing in Media Queries (`parse_query_date`)
-
-- Accepts RFC3339 (preserving explicit offset converted to UTC), naive ISO/space datetimes (`%Y-%m-%dT%H:%M:%S`, `%Y-%m-%d %H:%M:%S`), and bare dates (`%Y-%m-%d` at `00:00:00`).
-- Naive strings are interpreted in **host local timezone (`chrono::Local`)** and converted to `Utc` so camera-returned local timestamps (Dahua/XMeye) download the expected time window. Defaults to `Utc::now()` when `date` is omitted or unparseable.
+- Accepts RFC3339 (preserving explicit offset converted to UTC), naive ISO/space datetimes (`%Y-%m-%dT%H:%M:%S`, `%Y-%m-%d %H:%M:%S`, `%Y-%m-%dT%H:%M`, `%Y-%m-%d %H:%M`), and bare dates (`%Y-%m-%d`).
+- Naive strings are interpreted in **host local timezone (`chrono::Local`)** and converted to `Utc`. For `GET /api/v1/events` `to` boundaries (`end_of_unit = true`), minute/date-only inputs expand to `:59.999999` and RFC3339 `.999Z` values expand to `.999999Z` so sub-millisecond SQLite timestamps are included. Media `parse_query_date` defaults to `Utc::now()` when `date` is omitted or unparseable.
 
 ### 4. Known Trade-offs / Open Debt
 
@@ -83,5 +98,5 @@ Expose camera management, live snapshots, on-demand YOLO detection, recording qu
 
 ## Verification
 
-- Run `cargo test -p app-services` (4 `auth_service` JWT tests) and `cargo test -p api-http` (4 `auth_middleware` token-extraction tests + 3 `parse_query_date` timezone tests).
+- Run `cargo test -p app-services` (24 unit tests covering `auth_service`, `camera_service`, `event_service`, `event_persister`, and `stream_manager`) and `cargo test -p api-http` (30 unit tests covering `auth_middleware`, `media_routes`, `event_routes`, `config_routes`, and `stream_routes`).
 - Access `http://<host>:<port>/swagger-ui` (pass `?token=<jwt>` in URL or log in through the Web SPA first so the `HttpOnly` cookie is attached).

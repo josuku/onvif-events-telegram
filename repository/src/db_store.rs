@@ -752,41 +752,53 @@ impl DbStore {
         ))
     }
 
+    const HAS_SNAPSHOT_SQL: &str = "(snapshot_path IS NOT NULL OR snapshot_size_bytes > 0)";
+
+    fn query_cleanup_targets(
+        &self,
+        where_clause: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> anyhow::Result<Vec<EventCleanupTarget>> {
+        let sql = format!(
+            "SELECT id, snapshot_path, snapshot_size_bytes
+             FROM events
+             {where_clause}
+             ORDER BY timestamp ASC, id ASC"
+        );
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(&sql)?;
+        let rows = stmt.query_map(params, map_cleanup_target)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn get_events_older_than(
         &self,
         cutoff: DateTime<Utc>,
         only_with_snapshot: bool,
     ) -> anyhow::Result<Vec<EventCleanupTarget>> {
         let cutoff_str = cutoff.to_rfc3339_opts(SecondsFormat::Micros, true);
-        let sql = if only_with_snapshot {
-            "SELECT id, snapshot_path, snapshot_size_bytes
-             FROM events
-             WHERE timestamp < ?1 AND (snapshot_path IS NOT NULL OR snapshot_size_bytes > 0)
-             ORDER BY timestamp ASC, id ASC"
+        let where_clause = if only_with_snapshot {
+            format!("WHERE timestamp < ?1 AND {}", Self::HAS_SNAPSHOT_SQL)
         } else {
-            "SELECT id, snapshot_path, snapshot_size_bytes
-             FROM events
-             WHERE timestamp < ?1
-             ORDER BY timestamp ASC, id ASC"
+            "WHERE timestamp < ?1".to_string()
         };
-        let connection = self.connection.lock().unwrap();
-        let mut stmt = connection.prepare(sql)?;
-        let rows = stmt.query_map(rusqlite::params![cutoff_str], map_cleanup_target)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.query_cleanup_targets(&where_clause, &[&cutoff_str])
     }
 
     pub fn get_oldest_snapshot_events(
         &self,
         limit: usize,
     ) -> anyhow::Result<Vec<EventCleanupTarget>> {
-        let connection = self.connection.lock().unwrap();
-        let mut stmt = connection.prepare(
+        let sql = format!(
             "SELECT id, snapshot_path, snapshot_size_bytes
              FROM events
-             WHERE snapshot_path IS NOT NULL OR snapshot_size_bytes > 0
+             WHERE {}
              ORDER BY timestamp ASC, id ASC
              LIMIT ?1",
-        )?;
+            Self::HAS_SNAPSHOT_SQL
+        );
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params![limit as i64], map_cleanup_target)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -795,20 +807,12 @@ impl DbStore {
         &self,
         only_with_snapshot: bool,
     ) -> anyhow::Result<Vec<EventCleanupTarget>> {
-        let sql = if only_with_snapshot {
-            "SELECT id, snapshot_path, snapshot_size_bytes
-             FROM events
-             WHERE snapshot_path IS NOT NULL OR snapshot_size_bytes > 0
-             ORDER BY timestamp ASC, id ASC"
+        let where_clause = if only_with_snapshot {
+            format!("WHERE {}", Self::HAS_SNAPSHOT_SQL)
         } else {
-            "SELECT id, snapshot_path, snapshot_size_bytes
-             FROM events
-             ORDER BY timestamp ASC, id ASC"
+            String::new()
         };
-        let connection = self.connection.lock().unwrap();
-        let mut stmt = connection.prepare(sql)?;
-        let rows = stmt.query_map([], map_cleanup_target)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.query_cleanup_targets(&where_clause, &[])
     }
 
     pub fn delete_event_by_id(&self, event_id: EventId) -> anyhow::Result<bool> {

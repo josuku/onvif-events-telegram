@@ -9,15 +9,15 @@
 - **Name**: `onvif-events-telegram`
 - **Rust Workspace**: 9 crates (edition 2024 in `app-core`, `app-services`, `api-camera`, `api-http`, `repository`, `ultralytics-detector`; edition 2021 in `onvif`, `telegram`, `onvif-events-telegram`)
 - **Windows Stack**: 8 MB configured in `.cargo/config.toml`
-- **Async Runtime**: `tokio` (`full`) — 6-branch `tokio::select!` in `main.rs`
+- **Async Runtime**: `tokio` (`full`) — 8-branch `tokio::select!` in `main.rs`
 - **Telegram**: `teloxide 0.13` (30 `BotCommand` variants, inline callbacks & pagination)
-- **REST & Web SPA**: `axum 0.8`, `utoipa 5`, `utoipa-swagger-ui 9`, `jsonwebtoken 9.3` (HS256), `rust-embed 8` (`api-http/web/`, 8 files, Vanilla JS ES Modules)
+- **REST & Web SPA**: `axum 0.8`, `utoipa 5`, `utoipa-swagger-ui 9`, `jsonwebtoken 9.3` (HS256), `rust-embed 8` (`api-http/web/`, 11 files, Vanilla JS ES Modules)
 - **ONVIF**: `onvif-rs` (aliased from `onvif` rev `1b1e6fd` in `onvif/Cargo.toml`)
 - **Object Detection**: YOLO11n via `ultralytics-inference 0.0.33` + `ort 2.0.0-rc.13` (`load-dynamic`) + ONNX Runtime 1.28.0 (`ultralytics-detector`)
 - **Persistence**: `MemoryRepository` (`tokio::sync::Mutex`) + SQLite via `rusqlite 0.32.1` (`bundled`, `std::sync::Mutex`) in `./repo_store.db`
 - **Media Tools**: `ffmpeg` & `ffprobe` in `PATH` (RTSP snapshots, `.dav`/`.h265x` → `.mp4`, >49 MB splitting)
 - **Logging**: `tracing` + `tracing-subscriber` (`RUST_LOG`, default `info`) + daily rolling files in `logs/` (max 30)
-- **Tests**: 27 unit tests across 6 files + doc-tests (`cargo test --workspace` passes)
+- **Tests**: 85 Rust unit tests across 7 crates + 27 JS unit tests (`api-http/tests-js/*.mjs`) + doc-tests (`cargo test --workspace` passes)
 - **Deploy**: Multi-stage `Dockerfile` (`cargo-chef`, `rust:1.89-slim-bookworm` → `debian:bookworm-slim`), `docker-compose.yaml` (`network_mode: host`)
 
 ---
@@ -57,11 +57,13 @@ onvif-events-telegram (binary)
 - **Services (`app-services`)**:
   - `CameraService`: camera CRUD, credentials, snapshot/multi-channel settings, `fix_snapshot_uri`, `get_camera_dto`.
   - `MediaService`: single `get_api_camera_client()` factory (cached in `MemoryRepository`), snapshots, YOLO detection, recording summary/list/download, `set_optical_zoom`, `reboot_camera`.
-  - `ConfigService`: get/reset/update `BotConfig` fields.
+  - `ConfigService`: get/reset/update `BotConfig` fields (including `events` retention policy).
   - `AuthService`: HS256 JWT login and verification.
-- **REST & SPA (`api-http`)**: 23 `/api/v1/*` endpoints + `/swagger-ui` + `/api-docs/openapi.json` + SPA (`Cameras`, `YOLO Detector`, `Recordings`, `Settings`).
-- **Type Aliases (`app-core/src/lib.rs`)**: `CameraId = i64`, `SubscriptionId = i64`, `ChatId = i64`, `MessageId = i32`.
-- **Main Loop (`tokio::select!`)**: `start_bot()`, `start_http_server()`, `start_polling()` (`detection_checker` + `daily_report`), `start_manual_detection_loop()`, `renew_subscriptions()` (every 25 min), `shutdown_signal()` (`close_subscriptions()`).
+  - `StreamManager`: shared RTSP FFmpeg fan-out (`grid`/`hd`) and throttled Live YOLO detections.
+  - `EventService` & `EventPersister`: `EventBus` listener persisting events to SQLite + disk JPEGs (`snapshots_dir`), paginated/filtered queries, manual delete/purge, and FIFO retention enforcement.
+- **REST & SPA (`api-http`)**: 31 `/api/v1/*` endpoints + `/swagger-ui` + `/api-docs/openapi.json` + SPA (`Cameras`, `Events`, `YOLO Detector`, `Recordings`, `Settings`).
+- **Type Aliases (`app-core/src/lib.rs`)**: `CameraId = i64`, `EventId = i64`, `SubscriptionId = i64`, `ChatId = i64`, `MessageId = i32`.
+- **Main Loop (`tokio::select!`)**: `start_bot()`, `start_http_server()`, `start_event_persister()`, `start_event_retention_worker()` (every 300 s), `start_polling()` (`detection_checker` + `daily_report`), `start_manual_detection_loop()`, `renew_subscriptions()` (every 25 min), `shutdown_signal()` (`close_subscriptions()`).
 
 ---
 
@@ -80,8 +82,10 @@ Full rationale lives in [`docs/adrs/`](./docs/adrs/README.md):
 | [ADR-007](./docs/adrs/ADR-007-vendor-protocol-workarounds.md) | Dahua `Dirs` fallback, `[begin, end)` boundaries, Hikvision `fake_utc` (`TVF-1103`), XMeye `clamp_end - 1s`, ONVIF clock fix, `/32` discovery guard |
 | [ADR-008](./docs/adrs/ADR-008-docker-host-network-and-cargo-chef.md) | `cargo-chef` multi-stage Docker build + `network_mode: host` for UDP multicast |
 | [ADR-009](./docs/adrs/ADR-009-live-rtsp-web-streaming.md) | *(Design Finalized — Pending Implementation)* Live RTSP Web streaming via multiplexed binary WebSocket (`/api/v1/stream/ws`), `grid`/`hd` FFmpeg fan-out & modal `Live YOLO` |
+| [ADR-010](./docs/adrs/ADR-010-event-history-persistence-and-retention.md) | Event history persistence (`EventPersister`, SQLite `events` + `event_objects`, disk JPEGs), REST/Web `Events` tab, and configurable FIFO retention |
 
 **Recent Milestones**:
+- **2026-12-03 (Event History & Retention)**: Implemented `ADR-010`: SQLite `events`/`event_objects` tables (`WAL` + cascade), `EventService` + `EventPersister` + periodic retention worker, `/api/v1/events*` & `PATCH /api/v1/config/events`, and the Web SPA `Events` tab with filtering, detail modal, SD recording link, storage monitor, and retention settings.
 - **2026-11-29 (Pre-Phase 2 Refactor & Fixes)**: Unified `ApiCameraClient` factory in `MediaService` with `MemoryRepository` caching; redacted secrets in `AppConfig` `Debug`; added `#[serde(default)]` to `manual_detection`; fixed `start_http_server` early exit, `manual_detection` throttle, `fix_snapshot_uri` persistence, `/api/v1/auth/me` when auth disabled, `snapshot_base64` on `/detect`, `Local → Utc` & duration on Web downloads, 300 s video timeout on `/downloadrecording`, `onvif-rs` alias fixing doc-tests (`E0464`), and removed unused `telegram -> onvif` dependency.
 - **2026-11-29 (Phase 2 Documentation & Skills)**: Added `docs/CONSTITUTION.md`, `docs/ARCHITECTURE.md`, `docs/GLOSSARY.md`, specs `01`–`08`, `ADR-001`–`ADR-009`, operations guide, and 4 workspace skills in `.agents/skills/`.
 

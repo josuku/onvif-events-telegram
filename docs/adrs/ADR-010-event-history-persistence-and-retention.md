@@ -1,6 +1,6 @@
 # ADR-010: Event History Persistence, Snapshot Storage, and Retention
 
-- **Status**: Accepted (Pending Impl)
+- **Status**: Accepted
 - **Date**: 2026-12-03
 
 ## Context

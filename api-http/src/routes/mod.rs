@@ -21,7 +21,12 @@ pub(crate) fn parse_flexible_datetime(
 ) -> Result<DateTime<Utc>, String> {
     let s = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&Utc));
+        let utc = dt.with_timezone(&Utc);
+        // JS Date.toISOString() truncates .999999Z to .999Z; expand end-of-unit .999s to cover sub-ms events.
+        if end_of_unit && utc.timestamp_subsec_nanos() == 999_000_000 {
+            return Ok(utc.with_nanosecond(999_999_999).unwrap_or(utc));
+        }
+        return Ok(utc);
     }
     for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {

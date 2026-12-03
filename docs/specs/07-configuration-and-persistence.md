@@ -6,7 +6,7 @@ Define the `config.yaml` configuration schema, precedence rules between static Y
 
 ## Actors & Interfaces
 
-- **Domain Models**: `AppConfig`, `TelegramConfig`, `HttpConfig`, `AuthConfig`, `BotConfig`, `DetectorConfig`, `ManualDetectionConfig` (`app-core/src/domain/config.rs`)
+- **Domain Models**: `AppConfig`, `TelegramConfig`, `HttpConfig`, `AuthConfig`, `StreamingConfig`, `EventsConfig`, `BotConfig`, `DetectorConfig`, `ManualDetectionConfig`, `EventRetentionConfig`, `CleanupMode` (`app-core/src/domain/config.rs`)
 - **Config Service**: `ConfigService` (`app-services/src/config_service.rs`)
 - **Storage**: `MemoryRepository` (`repository/src/memory_repository.rs`), `DbStore` (`repository/src/db_store.rs`)
 - **Example Template**: [`config.yaml.example`](../../config.yaml.example)
@@ -25,6 +25,9 @@ Deserialized with `serde_yaml` from the CLI argument path (`onvif-events-telegra
   - `host: String` (default `"0.0.0.0"`)
   - `port: u16` (default `8080`)
   - `auth: AuthConfig` (`#[serde(default)]`): `enabled` (`true`), `username` (`"admin"`), `password` (`"admin"`, redacted in `Debug`), `jwt_secret` (redacted in `Debug`), `token_expiration_hours` (`24`)
+  - `streaming: StreamingConfig` (`#[serde(default)]`): `grid` / `hd` stream profiles and `live_yolo_interval_ms` (`1500`)
+- **`events` (`EventsConfig`, `#[serde(default)]`)**:
+  - `snapshots_dir: String` (default `"./data/snapshots"`)
 - **`default_config` (mapped to `AppConfig.bot_config` via `#[serde(rename = "default_config")]`)**:
   - `polling_seconds: u64`
   - `between_seconds: u64`
@@ -33,6 +36,7 @@ Deserialized with `serde_yaml` from the CLI argument path (`onvif-events-telegra
   - `recording_clip: u64`
   - `detector`: `enable: bool`, `min_confidence: f32`, `types: Vec<ObjectClass>`
   - `manual_detection` (`#[serde(default)]`): `enable: bool` (`false`), `interval_seconds: u64` (`30`), `types: Vec<ObjectClass>` (`[]`)
+  - `events` (`EventRetentionConfig`, `#[serde(default)]`): `max_storage_mb: u64` (`1024`, `0` = unlimited), `max_age_days: u64` (`30`, `0` = unlimited), `cleanup_mode: CleanupMode` (`delete_all` | `delete_snapshot_only`)
 
 > [!IMPORTANT]
 > `default_config.detector.types` in `config.yaml` also seeds `MemoryRepository::get_detector_types()`, which powers both `/getconfig` available types and `GET /api/v1/config/detector-types` in the Web Dashboard. Ensure `config.yaml` lists the COCO classes you want selectable in the UI (see `config.yaml.example`).
@@ -55,8 +59,10 @@ flowchart LR
 
 ### 3. SQLite Persistence & Migrations
 
-- `DbStore::new()` opens `./repo_store.db` in the current working directory.
-- `create_tables()` creates `cameras`, `camera_subscriptions`, `daily_report_subscriptions`, and `settings` if absent, then runs idempotent `ALTER TABLE ADD COLUMN` statements (ignoring errors when columns already exist) for `snapshot_method`, `rtsp_uri`, `multi_channel_detection`, and `manual_detection_*`.
+- `DbStore::new()` opens `./repo_store.db` in the current working directory with `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;`.
+- `create_tables()` creates `cameras`, `camera_subscriptions`, `daily_report_subscriptions`, `settings`, `events`, and `event_objects` if absent:
+  - Runs idempotent `ALTER TABLE ADD COLUMN` statements (ignoring errors when columns already exist) for `snapshot_method`, `rtsp_uri`, `multi_channel_detection` on `cameras`, and `manual_detection_*`, `events_max_storage_mb`, `events_max_age_days`, `events_cleanup_mode` on `settings`.
+  - `event_objects` references `events(id) ON DELETE CASCADE`, with indexes on `events(timestamp DESC)`, `events(camera_id, timestamp DESC)`, `events(event_type, timestamp DESC)`, `event_objects(object_class, event_id)`, and `event_objects(event_id)`.
 
 ### 4. Logging (`main.rs::init_logging`)
 
@@ -68,5 +74,5 @@ flowchart LR
 
 ## Verification
 
-- Run `cargo test -p app-core` (verifies `test_app_config_debug_redacts_secrets` and `test_bot_config_deserializes_without_manual_detection`).
+- Run `cargo test -p app-core` (11 unit tests covering secret redaction, config backwards compatibility, and event domain models), `cargo test -p repository` (5 SQLite `DbStore` event/migration/WAL tests), and `cargo test -p onvif-events-telegram` (verifies `config.yaml.example` parses into `AppConfig`).
 - Confirm `config.yaml`, `repo_store.db`, `data/`, and `logs/` remain untracked in `.gitignore`.
