@@ -189,6 +189,12 @@ class ApiClient {
     return `/api/v1/events/${id}/snapshot?${params.toString()}`;
   }
 
+  async deleteEvent(id) {
+    return await this.request(`/api/v1/events/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
   // --- Configuration APIs ---
   async getConfig() {
     return await this.request('/api/v1/config');

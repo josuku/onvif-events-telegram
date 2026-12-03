@@ -12,7 +12,7 @@ pub use camera_service::CameraService;
 pub use config_service::ConfigService;
 pub use dtos::*;
 pub use event_persister::EventPersister;
-pub use event_service::EventService;
+pub use event_service::{EventService, EventServiceError};
 pub use media_service::{DetectionOutcome, MediaService};
 pub use stream_manager::{
     FfmpegFrameSourceFactory, FrameSource, FrameSourceFactory, StreamKey, StreamManager,

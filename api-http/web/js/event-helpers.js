@@ -1,0 +1,95 @@
+export function parseRecordingTimestamp(raw) {
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : raw;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const normalized =
+    trimmed.includes(' ') && !trimmed.includes('T')
+      ? trimmed.replace(' ', 'T')
+      : trimmed;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+export function toLocalDateKey(dateInput) {
+  const d = parseRecordingTimestamp(dateInput);
+  if (!d) return '';
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+export function toLocalTimeString(dateInput) {
+  const d = parseRecordingTimestamp(dateInput);
+  if (!d) return '';
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function computeSummaryLookbackDays(eventTimestamp, nowMs = Date.now()) {
+  const parsed = parseRecordingTimestamp(eventTimestamp);
+  if (!parsed) return 7;
+  const diffDays = Math.ceil(Math.max(0, nowMs - parsed.getTime()) / 86_400_000) + 1;
+  return Math.max(7, Math.min(365, diffDays));
+}
+
+export function isEventWithinRecordingSummary(eventTimestamp, summary) {
+  if (
+    !summary ||
+    !summary.total_files ||
+    summary.total_files <= 0 ||
+    !summary.first_begin ||
+    !summary.last_end
+  ) {
+    return {
+      available: false,
+      reason: 'No SD recordings available on camera',
+    };
+  }
+
+  const eventDate = parseRecordingTimestamp(eventTimestamp);
+  const firstBegin = parseRecordingTimestamp(summary.first_begin);
+  const lastEnd = parseRecordingTimestamp(summary.last_end);
+
+  if (!eventDate || !firstBegin || !lastEnd) {
+    return {
+      available: false,
+      reason: 'Unable to verify SD recording dates',
+    };
+  }
+
+  const eventKey = toLocalDateKey(eventDate);
+  const firstKey = toLocalDateKey(firstBegin);
+  const lastKey = toLocalDateKey(lastEnd);
+
+  if (eventKey >= firstKey && eventKey <= lastKey) {
+    return { available: true, reason: '' };
+  }
+
+  return {
+    available: false,
+    reason: 'Event date is outside available SD recording dates',
+  };
+}
+
+export function buildRecordingQueryTimestamp(dateVal, timeVal = '') {
+  const datePart = typeof dateVal === 'string' ? dateVal.trim() : '';
+  if (!datePart) return '';
+  const timePart = typeof timeVal === 'string' ? timeVal.trim() : '';
+  if (!timePart) return datePart;
+  const normalizedTime = timePart.length === 5 ? `${timePart}:00` : timePart;
+  return `${datePart}T${normalizedTime}`;
+}
+
+export function formatBoundingBox(obj) {
+  if (!obj || typeof obj !== 'object') return '—';
+  const coords = [obj.x1, obj.y1, obj.x2, obj.y2];
+  if (coords.some((v) => typeof v !== 'number' || Number.isNaN(v))) {
+    return '—';
+  }
+  return `[${coords.map((v) => Math.round(v)).join(', ')}]`;
+}

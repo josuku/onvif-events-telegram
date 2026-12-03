@@ -2,6 +2,7 @@ use crate::{
     dto::{EventListResponse, EventResponse, EventsQuery, GenericMessageResponse},
     state::AppState,
 };
+use app_services::EventServiceError;
 use axum::{
     Json,
     body::Body,
@@ -95,6 +96,48 @@ pub async fn get_event_snapshot(
         )),
         Err(err) => {
             error!("Error reading snapshot for event {}: {}", id, err);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: err.to_string(),
+                }),
+            ))
+        }
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/events/{id}",
+    tag = "Events",
+    params(
+        ("id" = i64, Path, description = "Event ID")
+    ),
+    responses(
+        (status = 200, description = "Persisted event and snapshot deleted", body = GenericMessageResponse),
+        (status = 404, description = "Event not found", body = GenericMessageResponse),
+        (status = 500, description = "Error deleting event", body = GenericMessageResponse)
+    )
+)]
+pub async fn delete_event(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<GenericMessageResponse>, (StatusCode, Json<GenericMessageResponse>)> {
+    match state.event_service.delete_event(id).await {
+        Ok(()) => Ok(Json(GenericMessageResponse {
+            success: true,
+            message: format!("Event {id} deleted successfully"),
+        })),
+        Err(EventServiceError::NotFound(_)) => Err((
+            StatusCode::NOT_FOUND,
+            Json(GenericMessageResponse {
+                success: false,
+                message: format!("Event {id} not found"),
+            }),
+        )),
+        Err(err) => {
+            error!("Error deleting event {}: {}", id, err);
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(GenericMessageResponse {
@@ -383,6 +426,156 @@ mod tests {
         let index_html = std::str::from_utf8(&index.data).unwrap();
         assert!(index_html.contains("data-tab=\"events\""));
         assert!(index_html.contains("id=\"tab-events\""));
-        assert!(crate::WebAssets::get("js/components/events.js").is_some());
+        assert!(index_html.contains("id=\"event-detail-dialog\""));
+        assert!(index_html.contains("closedby=\"any\""));
+        assert!(index_html.contains("id=\"event-detail-objects\""));
+        assert!(index_html.contains("id=\"event-detail-delete-btn\""));
+        assert!(index_html.contains("id=\"event-detail-go-recording-btn\""));
+        assert!(index_html.contains("id=\"recording-time-input\""));
+
+        assert!(crate::WebAssets::get("js/event-helpers.js").is_some());
+        let api_asset = crate::WebAssets::get("js/api.js").unwrap();
+        let api_js = std::str::from_utf8(&api_asset.data).unwrap();
+        assert!(api_js.contains("deleteEvent"));
+        let events_asset = crate::WebAssets::get("js/components/events.js").unwrap();
+        let events_js = std::str::from_utf8(&events_asset.data).unwrap();
+        assert!(events_js.contains("event-detail-dialog"));
+        assert!(events_js.contains("deleteEvent"));
+        assert!(events_js.contains("getRecordingsSummary"));
+    }
+
+    #[tokio::test]
+    async fn test_delete_event_endpoint_requires_jwt_removes_event_and_returns_404_when_missing() {
+        use axum::http::Method;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_http_delete_event_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = build_event_test_state(true, &temp_dir).await;
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x55, 0xFF, 0xD9];
+
+        let camera = CameraData {
+            id: 6,
+            name: "Yard [CH1]".to_string(),
+            address: "192.168.1.56".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        };
+
+        let stored = state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Tamper,
+                timestamp: chrono::Utc::now(),
+                camera,
+                snapshot: jpeg_bytes,
+                objects: vec![],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+        let snap_path = temp_dir.join(stored.snapshot_path.as_ref().unwrap());
+        assert!(snap_path.exists());
+
+        let token = state
+            .auth_service
+            .login(&LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+
+        let app = create_router(state);
+
+        // Unauthenticated DELETE is rejected
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/events/{}", stored.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated DELETE removes DB row and snapshot file
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/events/{}", stored.id))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(!snap_path.exists());
+
+        // Subsequent GET /events returns 0 items and snapshot returns 404
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?page=1&limit=10")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
+        let list: EventListResponse = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list.total, 0);
+
+        // Deleting again returns 404
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/events/{}", stored.id))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // OpenAPI spec documents DELETE /api/v1/events/{id}
+        let openapi = ApiDoc::openapi();
+        let path_item = openapi
+            .paths
+            .paths
+            .get("/api/v1/events/{id}")
+            .expect("/api/v1/events/{id} should be documented in OpenAPI");
+        assert!(path_item.delete.is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

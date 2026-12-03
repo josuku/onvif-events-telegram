@@ -1,4 +1,9 @@
 import { api } from '../api.js';
+import {
+  computeSummaryLookbackDays,
+  formatBoundingBox,
+  isEventWithinRecordingSummary,
+} from '../event-helpers.js';
 
 const EVENT_TYPE_LABELS = {
   motion: 'Motion',
@@ -11,6 +16,14 @@ const dateFormatter = new Intl.DateTimeFormat(undefined, {
   timeStyle: 'medium',
 });
 
+function formatSnapshotSize(bytes) {
+  const num = Number(bytes) || 0;
+  if (num <= 0) return '—';
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export class EventsComponent {
   constructor(app) {
     this.app = app;
@@ -18,7 +31,11 @@ export class EventsComponent {
     this.limit = 24;
     this.totalPages = 0;
     this.total = 0;
+    this.currentEvents = [];
+    this.activeEvent = null;
+    this.modalRequestSeq = 0;
     this.loading = false;
+    this.deleting = false;
 
     this.gridEl = document.getElementById('events-grid');
     this.emptyEl = document.getElementById('events-empty');
@@ -27,6 +44,22 @@ export class EventsComponent {
     this.prevBtn = document.getElementById('events-prev-btn');
     this.nextBtn = document.getElementById('events-next-btn');
     this.refreshBtn = document.getElementById('refresh-events-btn');
+
+    this.detailDialog = document.getElementById('event-detail-dialog');
+    this.detailTitle = document.getElementById('event-detail-title');
+    this.detailSubtitle = document.getElementById('event-detail-subtitle');
+    this.detailImg = document.getElementById('event-detail-img');
+    this.detailImgPlaceholder = document.getElementById('event-detail-img-placeholder');
+    this.detailCamera = document.getElementById('event-detail-camera');
+    this.detailType = document.getElementById('event-detail-type');
+    this.detailTimestamp = document.getElementById('event-detail-timestamp');
+    this.detailSize = document.getElementById('event-detail-size');
+    this.detailObjects = document.getElementById('event-detail-objects');
+    this.detailRecordingStatus = document.getElementById('event-detail-recording-status');
+    this.detailDeleteBtn = document.getElementById('event-detail-delete-btn');
+    this.detailGoRecordingBtn = document.getElementById('event-detail-go-recording-btn');
+    this.detailCloseBtn = document.getElementById('event-detail-close-btn');
+    this.detailFooterCloseBtn = document.getElementById('event-detail-footer-close-btn');
 
     this.initEvents();
   }
@@ -47,6 +80,53 @@ export class EventsComponent {
         this.load(this.currentPage + 1);
       }
     });
+
+    this.detailCloseBtn?.addEventListener('click', () => {
+      this.detailDialog?.close();
+    });
+
+    this.detailFooterCloseBtn?.addEventListener('click', () => {
+      this.detailDialog?.close();
+    });
+
+    this.detailDeleteBtn?.addEventListener('click', () => {
+      this.confirmDeleteActiveEvent();
+    });
+
+    this.detailGoRecordingBtn?.addEventListener('click', () => {
+      this.goToRecordingForActiveEvent();
+    });
+
+    this.detailDialog?.addEventListener('close', () => {
+      this.modalRequestSeq += 1;
+      this.activeEvent = null;
+      this.detailDialog.returnValue = '';
+      if (this.detailImg) {
+        this.detailImg.removeAttribute('src');
+        this.detailImg.classList.add('hidden');
+      }
+      this.detailImgPlaceholder?.classList.add('hidden');
+    });
+
+    if (
+      this.detailDialog &&
+      typeof HTMLDialogElement !== 'undefined' &&
+      !('closedBy' in HTMLDialogElement.prototype)
+    ) {
+      const outside = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      this.detailDialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = outside(e, this.detailDialog);
+      });
+      this.detailDialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e, this.detailDialog)) {
+          this.detailDialog.close();
+        }
+      });
+    }
   }
 
   async load(page = this.currentPage) {
@@ -59,7 +139,8 @@ export class EventsComponent {
       this.currentPage = data.page || 1;
       this.totalPages = data.total_pages || 0;
       this.total = data.total || 0;
-      this.render(data.events || []);
+      this.currentEvents = data.events || [];
+      this.render(this.currentEvents);
     } catch (err) {
       console.error('Failed to load events:', err);
       this.app.showToast(`Error loading events: ${err.message}`, 'error');
@@ -153,9 +234,199 @@ export class EventsComponent {
       }
     }
 
-    body.append(header, timeEl, objectsEl);
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'event-card-open-btn';
+    openBtn.setAttribute(
+      'aria-label',
+      `Inspect ${ev.camera_name} ${this.formatEventType(ev.event_type)} event at ${this.formatLocalTimestamp(ev.timestamp)}`
+    );
+    openBtn.textContent = 'View details';
+    openBtn.addEventListener('click', () => {
+      this.openEventModal(ev);
+    });
+
+    body.append(header, timeEl, objectsEl, openBtn);
     card.append(thumbBox, body);
     return card;
+  }
+
+  openEventModal(ev) {
+    if (!this.detailDialog) return;
+
+    const seq = ++this.modalRequestSeq;
+    this.activeEvent = ev;
+
+    const formattedTime = this.formatLocalTimestamp(ev.timestamp);
+    const eventTypeLabel = this.formatEventType(ev.event_type);
+    const safeTypeClass = String(ev.event_type || 'motion').replace(/[^a-z0-9_-]/gi, '');
+
+    if (this.detailTitle) {
+      this.detailTitle.textContent = ev.camera_name || 'Event Details';
+    }
+    if (this.detailSubtitle) {
+      this.detailSubtitle.textContent = `${eventTypeLabel} • ${formattedTime}`;
+    }
+    if (this.detailCamera) {
+      this.detailCamera.textContent = ev.camera_name || `Camera #${ev.camera_id}`;
+    }
+    if (this.detailType) {
+      this.detailType.className = `event-type-badge type-${safeTypeClass}`;
+      this.detailType.textContent = eventTypeLabel;
+    }
+    if (this.detailTimestamp) {
+      this.detailTimestamp.dateTime = ev.timestamp;
+      this.detailTimestamp.textContent = formattedTime;
+    }
+    if (this.detailSize) {
+      this.detailSize.textContent = formatSnapshotSize(ev.snapshot_size_bytes);
+    }
+
+    if (this.detailImg && this.detailImgPlaceholder) {
+      if (ev.has_snapshot) {
+        this.detailImgPlaceholder.classList.add('hidden');
+        this.detailImg.classList.remove('hidden');
+        this.detailImg.alt = `${ev.camera_name} ${eventTypeLabel} snapshot`;
+        this.detailImg.onerror = () => {
+          if (this.modalRequestSeq !== seq) return;
+          this.detailImg.classList.add('hidden');
+          this.detailImgPlaceholder.textContent = 'Snapshot unavailable';
+          this.detailImgPlaceholder.classList.remove('hidden');
+        };
+        this.detailImg.src = api.getEventSnapshotUrl(ev.id);
+      } else {
+        this.detailImg.removeAttribute('src');
+        this.detailImg.classList.add('hidden');
+        this.detailImgPlaceholder.textContent = 'No snapshot stored';
+        this.detailImgPlaceholder.classList.remove('hidden');
+      }
+    }
+
+    this.renderModalObjects(Array.isArray(ev.objects) ? ev.objects : []);
+
+    if (this.detailDeleteBtn) {
+      this.detailDeleteBtn.disabled = false;
+    }
+    if (this.detailGoRecordingBtn) {
+      this.detailGoRecordingBtn.disabled = true;
+      this.detailGoRecordingBtn.classList.add('hidden');
+    }
+    if (this.detailRecordingStatus) {
+      this.detailRecordingStatus.textContent = 'Checking SD recordings...';
+    }
+
+    this.detailDialog.showModal();
+    this.checkRecordingAvailability(ev, seq);
+  }
+
+  renderModalObjects(objects) {
+    if (!this.detailObjects) return;
+
+    if (objects.length === 0) {
+      const emptyItem = document.createElement('li');
+      emptyItem.className = 'event-detail-object-empty text-muted';
+      emptyItem.textContent = 'No objects detected for this event.';
+      this.detailObjects.replaceChildren(emptyItem);
+      return;
+    }
+
+    const items = objects.map((obj) => {
+      const li = document.createElement('li');
+      li.className = 'event-detail-object-item';
+
+      const classSpan = document.createElement('span');
+      classSpan.className = 'object-badge';
+      const pct = Math.round((Number(obj.confidence) || 0) * 100);
+      classSpan.textContent = `${obj.class} (${pct}%)`;
+
+      const bboxSpan = document.createElement('code');
+      bboxSpan.className = 'event-detail-object-bbox';
+      bboxSpan.textContent = `bbox ${formatBoundingBox(obj)}`;
+
+      li.append(classSpan, bboxSpan);
+      return li;
+    });
+
+    this.detailObjects.replaceChildren(...items);
+  }
+
+  async checkRecordingAvailability(ev, seq) {
+    try {
+      const lookbackDays = computeSummaryLookbackDays(ev.timestamp);
+      const summary = await api.getRecordingsSummary(ev.camera_id, lookbackDays);
+      if (this.modalRequestSeq !== seq || !this.detailDialog?.open) return;
+
+      const check = isEventWithinRecordingSummary(ev.timestamp, summary);
+      if (check.available) {
+        if (this.detailGoRecordingBtn) {
+          this.detailGoRecordingBtn.disabled = false;
+          this.detailGoRecordingBtn.classList.remove('hidden');
+        }
+        if (this.detailRecordingStatus) {
+          this.detailRecordingStatus.textContent = 'SD recordings available for this event date.';
+        }
+      } else {
+        if (this.detailGoRecordingBtn) {
+          this.detailGoRecordingBtn.disabled = true;
+          this.detailGoRecordingBtn.classList.add('hidden');
+        }
+        if (this.detailRecordingStatus) {
+          this.detailRecordingStatus.textContent = check.reason;
+        }
+      }
+    } catch (_) {
+      if (this.modalRequestSeq !== seq || !this.detailDialog?.open) return;
+      if (this.detailGoRecordingBtn) {
+        this.detailGoRecordingBtn.disabled = true;
+        this.detailGoRecordingBtn.classList.add('hidden');
+      }
+      if (this.detailRecordingStatus) {
+        this.detailRecordingStatus.textContent = 'SD recordings unavailable for this camera.';
+      }
+    }
+  }
+
+  confirmDeleteActiveEvent() {
+    const ev = this.activeEvent;
+    if (!ev || this.deleting) return;
+
+    this.app.confirmAction(
+      'Delete Event',
+      `Delete this ${this.formatEventType(ev.event_type)} event from "${ev.camera_name}" and its snapshot?`,
+      async () => {
+        if (this.deleting) return;
+        this.deleting = true;
+        if (this.detailDeleteBtn) this.detailDeleteBtn.disabled = true;
+
+        try {
+          await api.deleteEvent(ev.id);
+          if (this.detailDialog?.open) {
+            this.detailDialog.close();
+          }
+          this.app.showToast('Event deleted successfully', 'success');
+          const nextPage =
+            this.currentEvents.length <= 1 && this.currentPage > 1
+              ? this.currentPage - 1
+              : this.currentPage;
+          await this.load(nextPage);
+        } catch (err) {
+          console.error('Failed to delete event:', err);
+          this.app.showToast(`Error deleting event: ${err.message}`, 'error');
+        } finally {
+          this.deleting = false;
+          if (this.detailDeleteBtn) this.detailDeleteBtn.disabled = false;
+        }
+      }
+    );
+  }
+
+  goToRecordingForActiveEvent() {
+    const ev = this.activeEvent;
+    if (!ev) return;
+    if (this.detailDialog?.open) {
+      this.detailDialog.close();
+    }
+    this.app.openRecordingsForEvent(ev);
   }
 
   render(events) {

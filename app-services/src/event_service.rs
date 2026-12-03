@@ -15,6 +15,16 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use thiserror::Error;
+
+/// Typed errors returned by [`EventService`].
+#[derive(Debug, Error)]
+pub enum EventServiceError {
+    #[error("Event {0} not found")]
+    NotFound(EventId),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
 
 /// Application service managing persisted camera events and on-disk JPEG snapshots.
 pub struct EventService {
@@ -99,6 +109,27 @@ impl EventService {
                 format!("failed to read snapshot file {}", full_path.display())
             }),
         }
+    }
+
+    pub async fn delete_event(&self, event_id: EventId) -> std::result::Result<(), EventServiceError> {
+        let Some(deleted) = self.db_store.delete_event(event_id)? else {
+            return Err(EventServiceError::NotFound(event_id));
+        };
+
+        if let Some(rel_path) = deleted.snapshot_path {
+            let full_path = self.resolve_safe_snapshot_path(&rel_path)?;
+            match tokio::fs::remove_file(&full_path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(anyhow::Error::new(err)
+                        .context(format!("failed to remove snapshot file {}", full_path.display()))
+                        .into());
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn resolve_safe_snapshot_path(&self, rel_path: &str) -> Result<PathBuf> {
@@ -267,6 +298,48 @@ mod tests {
             .expect("snapshot bytes should be readable");
         assert_eq!(loaded_snapshot, jpeg_bytes);
         assert!(service.get_event_snapshot(999999).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_event_service_delete_event_removes_db_and_file_and_handles_missing() {
+        use crate::event_service::EventServiceError;
+
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_event_delete_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let service = EventService::new(store, &temp_dir);
+        let ts = Utc.with_ymd_and_hms(2026, 12, 3, 19, 0, 0).unwrap();
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x22, 0x33, 0xFF, 0xD9];
+
+        let event1 = make_camera_event(1, "Porch", CameraEventType::Motion, ts, jpeg_bytes.clone());
+        let stored1 = service.persist_camera_event(&event1).await.unwrap();
+        let snap1_path = temp_dir.join(stored1.snapshot_path.as_ref().unwrap());
+        assert!(snap1_path.exists());
+
+        // Delete removes both DB row and snapshot file
+        service.delete_event(stored1.id).await.unwrap();
+        assert!(!snap1_path.exists());
+        assert_eq!(service.list_events(1, 10).await.unwrap().total, 0);
+
+        // Deleting nonexistent event returns NotFound
+        let err = service.delete_event(stored1.id).await.unwrap_err();
+        assert!(matches!(err, EventServiceError::NotFound(id) if id == stored1.id));
+
+        // Deleting an event whose snapshot file is already missing on disk succeeds
+        let event2 = make_camera_event(2, "Gate", CameraEventType::Tamper, ts, jpeg_bytes);
+        let stored2 = service.persist_camera_event(&event2).await.unwrap();
+        let snap2_path = temp_dir.join(stored2.snapshot_path.as_ref().unwrap());
+        std::fs::remove_file(&snap2_path).unwrap();
+        service.delete_event(stored2.id).await.unwrap();
+        assert_eq!(service.list_events(1, 10).await.unwrap().total, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
