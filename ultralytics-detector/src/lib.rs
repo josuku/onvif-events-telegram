@@ -13,7 +13,7 @@ impl UltralyticsDetector {
     pub fn new(model_path: &str) -> anyhow::Result<Self> {
         info!("UltralyticsDetector - Loading model...");
         let model = ultralytics_inference::YOLOModel::load(model_path)?;
-
+        ultralytics_inference::logging::set_verbose(false);
         Ok(Self { model })
     }
 }

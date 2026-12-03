@@ -10,7 +10,7 @@ use teloxide::{
     types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ReplyParameters},
     Bot,
 };
-use tracing::warn;
+use tracing::debug;
 
 #[derive(Clone)]
 pub struct TelegramNotifier {
@@ -93,7 +93,7 @@ impl Notifier for TelegramNotifier {
                         .await;
                 }
             } else {
-                warn!(
+                debug!(
                     "skipping notification of camera {} to chatId {}",
                     camera_id, chat_id
                 );

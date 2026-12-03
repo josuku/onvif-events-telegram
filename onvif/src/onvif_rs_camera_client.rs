@@ -651,7 +651,7 @@ fn parse_event_type(msg: &PullMessagesResponse) -> Option<CameraEventType> {
         // }
 
         if topic == "tns1:RuleEngine/TamperDetector/Tamper"
-            && has_item(notification, "IsTamper", "true")
+            // && has_item(notification, "IsTamper", "true") // not always is fired (tested with Dahua)
         {
             return Some(CameraEventType::Tamper);
         }

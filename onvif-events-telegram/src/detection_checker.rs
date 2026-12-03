@@ -14,7 +14,7 @@ use onvif::onvif_rs_camera_client::create_onvif_camera_client_with_rtsp_hint;
 use repository::memory_repository::MemoryRepository;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 const MAX_EVENT_SUBSCRIPTION_RECOVERY_ATTEMPTS: u32 = 3;
 const EVENT_SUBSCRIPTION_RECOVERY_BACKOFF_CYCLES: u32 = 30;
@@ -215,13 +215,23 @@ async fn check_camera(
         .update_last_polling_from_camera(camera.id, now)
         .await;
 
-    info!(
-        "{} - new detection in camera:{} type:{} objects:{}",
-        onvif_event.timestamp,
-        camera.name,
-        onvif_event.r#type,
-        objects.iter().map(|o| format!("{o}")).join(", ")
-    );
+    if should_notify {
+        info!(
+            "{} - new detection in camera:{} type:{} objects:{}",
+            onvif_event.timestamp,
+            camera.name,
+            onvif_event.r#type,
+            objects.iter().map(|o| format!("{o}")).join(", ")
+        );
+    } else {
+        debug!(
+            "{} - new detection in camera:{} type:{} objects:{}",
+            onvif_event.timestamp,
+            camera.name,
+            onvif_event.r#type,
+            objects.iter().map(|o| format!("{o}")).join(", ")
+        );
+    }
 }
 
 async fn check_extra_channels_for_detections(
