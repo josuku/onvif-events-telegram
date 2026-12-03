@@ -3,7 +3,7 @@ use app_core::{
     CameraId, ChatId, EventId, SubscriptionId,
     domain::{
         camera::{CameraConnectionData, CameraEventType},
-        config::{BotConfig, DetectorConfig, ManualDetectionConfig},
+        config::{BotConfig, DetectorConfig, EventRetentionConfig, ManualDetectionConfig},
         event::{EventPage, NewStoredEvent, StoredEvent},
         object::{BoundingBox, Object, ObjectClass, object_classes_to_string, string_to_object_classes},
     },
@@ -32,6 +32,13 @@ pub struct DbCamera {
 pub struct DbCameraSubscription {
     pub camera_id: CameraId,
     pub chat_id: ChatId,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventCleanupTarget {
+    pub id: EventId,
+    pub snapshot_path: Option<String>,
+    pub snapshot_size_bytes: u64,
 }
 
 pub struct DbStore {
@@ -138,6 +145,9 @@ impl DbStore {
                 manual_detection_enable BOOLEAN NOT NULL DEFAULT 0,
                 manual_detection_interval INTEGER NOT NULL DEFAULT 30,
                 manual_detection_types TEXT NOT NULL DEFAULT '',
+                events_max_storage_mb INTEGER NOT NULL DEFAULT 1024,
+                events_max_age_days INTEGER NOT NULL DEFAULT 30,
+                events_cleanup_mode TEXT NOT NULL DEFAULT 'delete_all',
                 updated_by_chat_id INTEGER NOT NULL
             );
         ";
@@ -153,6 +163,18 @@ impl DbStore {
         );
         let _ = connection.execute(
             "ALTER TABLE settings ADD COLUMN manual_detection_types TEXT NOT NULL DEFAULT ''",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN events_max_storage_mb INTEGER NOT NULL DEFAULT 1024",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN events_max_age_days INTEGER NOT NULL DEFAULT 30",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN events_cleanup_mode TEXT NOT NULL DEFAULT 'delete_all'",
             (),
         );
 
@@ -452,8 +474,8 @@ impl DbStore {
         connection
             .execute(
                 "INSERT OR REPLACE INTO settings 
-                        (id, polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, updated_by_chat_id)
-                      VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+                        (id, polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, events_max_storage_mb, events_max_age_days, events_cleanup_mode, updated_by_chat_id)
+                      VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);",
                 (
                     bot_config.polling_seconds as i64,
                     bot_config.between_seconds as i64,
@@ -466,6 +488,9 @@ impl DbStore {
                     bot_config.manual_detection.enable,
                     bot_config.manual_detection.interval_seconds as i64,
                     object_classes_to_string(&bot_config.manual_detection.types),
+                    bot_config.events.max_storage_mb as i64,
+                    bot_config.events.max_age_days as i64,
+                    bot_config.events.cleanup_mode.as_str(),
                     chat_id,
                 ),
             )
@@ -475,7 +500,7 @@ impl DbStore {
     pub fn get_config(&self) -> anyhow::Result<Option<BotConfig>> {
         let connection = self.connection.lock().unwrap();
         let mut stmt = connection.prepare(
-            "SELECT polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types FROM settings WHERE id = 1",
+            "SELECT polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, events_max_storage_mb, events_max_age_days, events_cleanup_mode FROM settings WHERE id = 1",
         )?;
         let mut rows = stmt.query_map([], |row| {
             let polling_seconds: i64 = row.get(0)?;
@@ -489,6 +514,16 @@ impl DbStore {
             let manual_detection_enable: bool = row.get(8).unwrap_or(false);
             let manual_detection_interval: i64 = row.get(9).unwrap_or(30);
             let manual_detection_types: String = row.get(10).unwrap_or_default();
+            let default_retention = EventRetentionConfig::default();
+            let events_max_storage_mb: i64 = row
+                .get(11)
+                .unwrap_or(default_retention.max_storage_mb as i64);
+            let events_max_age_days: i64 = row
+                .get(12)
+                .unwrap_or(default_retention.max_age_days as i64);
+            let events_cleanup_mode: String = row
+                .get(13)
+                .unwrap_or_else(|_| default_retention.cleanup_mode.as_str().to_string());
             Ok(BotConfig {
                 polling_seconds: polling_seconds as u64,
                 between_seconds: between_seconds as u64,
@@ -504,6 +539,11 @@ impl DbStore {
                     enable: manual_detection_enable,
                     interval_seconds: manual_detection_interval as u64,
                     types: string_to_object_classes(&manual_detection_types),
+                },
+                events: EventRetentionConfig {
+                    max_storage_mb: events_max_storage_mb.max(0) as u64,
+                    max_age_days: events_max_age_days.max(0) as u64,
+                    cleanup_mode: events_cleanup_mode.parse().unwrap_or_default(),
                 },
             })
         })?;
@@ -642,6 +682,101 @@ impl DbStore {
         Ok(events.pop())
     }
 
+    pub fn get_event_storage_stats(&self) -> anyhow::Result<(u64, u64, u64)> {
+        let connection = self.connection.lock().unwrap();
+        let (total_events, total_bytes, snapshots_count): (i64, i64, i64) = connection.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(snapshot_size_bytes), 0),
+                COALESCE(SUM(CASE WHEN snapshot_path IS NOT NULL THEN 1 ELSE 0 END), 0)
+             FROM events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok((
+            total_events.max(0) as u64,
+            total_bytes.max(0) as u64,
+            snapshots_count.max(0) as u64,
+        ))
+    }
+
+    pub fn get_events_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+        only_with_snapshot: bool,
+    ) -> anyhow::Result<Vec<EventCleanupTarget>> {
+        let cutoff_str = cutoff.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let sql = if only_with_snapshot {
+            "SELECT id, snapshot_path, snapshot_size_bytes
+             FROM events
+             WHERE timestamp < ?1 AND (snapshot_path IS NOT NULL OR snapshot_size_bytes > 0)
+             ORDER BY timestamp ASC, id ASC"
+        } else {
+            "SELECT id, snapshot_path, snapshot_size_bytes
+             FROM events
+             WHERE timestamp < ?1
+             ORDER BY timestamp ASC, id ASC"
+        };
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params![cutoff_str], map_cleanup_target)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_oldest_snapshot_events(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<EventCleanupTarget>> {
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(
+            "SELECT id, snapshot_path, snapshot_size_bytes
+             FROM events
+             WHERE snapshot_path IS NOT NULL OR snapshot_size_bytes > 0
+             ORDER BY timestamp ASC, id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![limit as i64], map_cleanup_target)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_all_events_for_purge(
+        &self,
+        only_with_snapshot: bool,
+    ) -> anyhow::Result<Vec<EventCleanupTarget>> {
+        let sql = if only_with_snapshot {
+            "SELECT id, snapshot_path, snapshot_size_bytes
+             FROM events
+             WHERE snapshot_path IS NOT NULL OR snapshot_size_bytes > 0
+             ORDER BY timestamp ASC, id ASC"
+        } else {
+            "SELECT id, snapshot_path, snapshot_size_bytes
+             FROM events
+             ORDER BY timestamp ASC, id ASC"
+        };
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(sql)?;
+        let rows = stmt.query_map([], map_cleanup_target)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_event_by_id(&self, event_id: EventId) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        let affected = connection.execute(
+            "DELETE FROM events WHERE id = ?1",
+            rusqlite::params![event_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn clear_event_snapshot(&self, event_id: EventId) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        let affected = connection.execute(
+            "UPDATE events SET snapshot_path = NULL, snapshot_size_bytes = 0 WHERE id = ?1",
+            rusqlite::params![event_id],
+        )?;
+        Ok(affected > 0)
+    }
+
     fn attach_event_objects(
         connection: &Connection,
         events: &mut [StoredEvent],
@@ -695,6 +830,17 @@ impl DbStore {
 
         Ok(())
     }
+}
+
+fn map_cleanup_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventCleanupTarget> {
+    let id: EventId = row.get(0)?;
+    let snapshot_path: Option<String> = row.get(1)?;
+    let snapshot_size_bytes: i64 = row.get(2)?;
+    Ok(EventCleanupTarget {
+        id,
+        snapshot_path,
+        snapshot_size_bytes: snapshot_size_bytes.max(0) as u64,
+    })
 }
 
 fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
@@ -921,5 +1067,69 @@ mod tests {
 
         assert!(store.delete_event(inserted.id).unwrap().is_none());
         assert!(store.delete_event(999_999).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_db_store_migrates_legacy_settings_table_and_persists_event_retention() {
+        use app_core::domain::config::{CleanupMode, EventRetentionConfig};
+
+        let conn = Connection::open_in_memory().unwrap();
+        DbStore::configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                polling_seconds INTEGER NOT NULL,
+                between_seconds INTEGER NOT NULL,
+                send_errors BOOLEAN NOT NULL,
+                auto_renewal BOOLEAN NOT NULL,
+                recording_clip INTEGER NOT NULL,
+                detector_enable BOOLEAN NOT NULL,
+                detector_min_confidence DECIMAL NOT NULL,
+                detector_types TEXT NOT NULL,
+                manual_detection_enable BOOLEAN NOT NULL DEFAULT 0,
+                manual_detection_interval INTEGER NOT NULL DEFAULT 30,
+                manual_detection_types TEXT NOT NULL DEFAULT '',
+                updated_by_chat_id INTEGER NOT NULL
+            );
+            INSERT INTO settings (
+                id, polling_seconds, between_seconds, send_errors, auto_renewal,
+                recording_clip, detector_enable, detector_min_confidence, detector_types,
+                manual_detection_enable, manual_detection_interval, manual_detection_types,
+                updated_by_chat_id
+            ) VALUES (1, 2, 300, 1, 0, 15, 1, 0.5, 'person', 0, 30, '', 0);",
+        )
+        .unwrap();
+
+        let store = DbStore {
+            connection: Mutex::new(conn),
+        };
+        store.create_tables();
+
+        let loaded = store
+            .get_config()
+            .unwrap()
+            .expect("settings row should exist");
+        assert_eq!(loaded.events.max_storage_mb, 1024);
+        assert_eq!(loaded.events.max_age_days, 30);
+        assert_eq!(loaded.events.cleanup_mode, CleanupMode::DeleteAll);
+
+        let mut updated = loaded.clone();
+        updated.events = EventRetentionConfig {
+            max_storage_mb: 512,
+            max_age_days: 7,
+            cleanup_mode: CleanupMode::DeleteSnapshotOnly,
+        };
+        store.update_config(0, &updated);
+
+        let reloaded = store
+            .get_config()
+            .unwrap()
+            .expect("updated settings row should exist");
+        assert_eq!(reloaded.events.max_storage_mb, 512);
+        assert_eq!(reloaded.events.max_age_days, 7);
+        assert_eq!(
+            reloaded.events.cleanup_mode,
+            CleanupMode::DeleteSnapshotOnly
+        );
     }
 }

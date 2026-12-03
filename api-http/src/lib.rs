@@ -7,7 +7,7 @@ use crate::{
     },
     state::AppState,
 };
-use app_core::domain::{camera::*, config::*, object::*};
+use app_core::domain::{camera::*, config::*, event::*, object::*};
 use axum::{Router, response::IntoResponse};
 use tower_http::cors::{Any, CorsLayer};
 use utoipa::OpenApi;
@@ -88,6 +88,8 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::media_routes::download_recording,
         crate::routes::stream_routes::get_camera_stream,
         crate::routes::event_routes::get_events,
+        crate::routes::event_routes::get_events_stats,
+        crate::routes::event_routes::purge_events,
         crate::routes::event_routes::get_event_snapshot,
         crate::routes::event_routes::delete_event,
         crate::routes::config_routes::get_config,
@@ -96,6 +98,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::config_routes::update_detector_config,
         crate::routes::config_routes::update_manual_detection_config,
         crate::routes::config_routes::update_polling_config,
+        crate::routes::config_routes::update_events_config,
     ),
     components(
         schemas(
@@ -113,15 +116,21 @@ impl utoipa::Modify for SecurityAddon {
             DetectionResponse,
             EventResponse,
             EventListResponse,
+            EventStats,
+            PurgeResult,
+            PurgeEventsRequest,
             Recording,
             RecordingSummary,
             UpdateDetectorConfigRequest,
             UpdateManualDetectionConfigRequest,
             UpdatePollingConfigRequest,
+            UpdateEventsRetentionConfigRequest,
             GenericMessageResponse,
             BotConfig,
             DetectorConfig,
             ManualDetectionConfig,
+            EventRetentionConfig,
+            CleanupMode,
             ObjectClass,
         )
     ),
@@ -215,6 +224,8 @@ pub fn create_router(state: AppState) -> Router {
         )
         // Event history routes
         .route("/api/v1/events", axum::routing::get(get_events))
+        .route("/api/v1/events/stats", axum::routing::get(get_events_stats))
+        .route("/api/v1/events/purge", axum::routing::post(purge_events))
         .route(
             "/api/v1/events/{id}",
             axum::routing::delete(delete_event),
@@ -241,6 +252,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/v1/config/polling",
             axum::routing::patch(update_polling_config),
+        )
+        .route(
+            "/api/v1/config/events",
+            axum::routing::patch(update_events_config),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

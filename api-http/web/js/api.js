@@ -180,6 +180,17 @@ class ApiClient {
     return await this.request(`/api/v1/events?${params.toString()}`);
   }
 
+  async getEventStats() {
+    return await this.request('/api/v1/events/stats');
+  }
+
+  async purgeEvents(all = false) {
+    return await this.request('/api/v1/events/purge', {
+      method: 'POST',
+      body: { all },
+    });
+  }
+
   getEventSnapshotUrl(id) {
     const token = this.getToken();
     if (!token) {
@@ -226,6 +237,13 @@ class ApiClient {
 
   async updatePollingConfig(config) {
     return await this.request('/api/v1/config/polling', {
+      method: 'PATCH',
+      body: config,
+    });
+  }
+
+  async updateEventsRetentionConfig(config) {
+    return await this.request('/api/v1/config/events', {
       method: 'PATCH',
       body: config,
     });

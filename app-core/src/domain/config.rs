@@ -169,6 +169,73 @@ pub struct BotConfig {
     pub detector: DetectorConfig,
     #[serde(default)]
     pub manual_detection: ManualDetectionConfig,
+    #[serde(default)]
+    pub events: EventRetentionConfig,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum CleanupMode {
+    #[default]
+    DeleteAll,
+    DeleteSnapshotOnly,
+}
+
+impl CleanupMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::DeleteAll => "delete_all",
+            Self::DeleteSnapshotOnly => "delete_snapshot_only",
+        }
+    }
+}
+
+impl std::fmt::Display for CleanupMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CleanupMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "delete_all" => Ok(Self::DeleteAll),
+            "delete_snapshot_only" => Ok(Self::DeleteSnapshotOnly),
+            other => anyhow::bail!("invalid cleanup mode: '{other}'"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EventRetentionConfig {
+    #[serde(default = "default_max_storage_mb")]
+    pub max_storage_mb: u64,
+    #[serde(default = "default_max_age_days")]
+    pub max_age_days: u64,
+    #[serde(default)]
+    pub cleanup_mode: CleanupMode,
+}
+
+fn default_max_storage_mb() -> u64 {
+    1024
+}
+
+fn default_max_age_days() -> u64 {
+    30
+}
+
+impl Default for EventRetentionConfig {
+    fn default() -> Self {
+        Self {
+            max_storage_mb: default_max_storage_mb(),
+            max_age_days: default_max_age_days(),
+            cleanup_mode: CleanupMode::default(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -234,6 +301,7 @@ mod tests {
                     types: vec![],
                 },
                 manual_detection: ManualDetectionConfig::default(),
+                events: EventRetentionConfig::default(),
             },
         };
 
@@ -357,5 +425,50 @@ mod tests {
         let cfg: AppConfig =
             serde_json::from_str(json).expect("AppConfig should deserialize explicit events");
         assert_eq!(cfg.events.snapshots_dir, "/var/lib/oet/snapshots");
+    }
+
+    #[test]
+    fn test_bot_config_deserializes_without_events_retention_uses_defaults() {
+        let json = r#"{
+            "polling_seconds": 2,
+            "between_seconds": 300,
+            "send_errors": true,
+            "auto_renewal": false,
+            "recording_clip": 15,
+            "detector": {
+                "enable": true,
+                "min_confidence": 0.6,
+                "types": ["person"]
+            }
+        }"#;
+
+        let bot_config: BotConfig = serde_json::from_str(json)
+            .expect("BotConfig should deserialize without events retention");
+        assert_eq!(bot_config.events.max_storage_mb, 1024);
+        assert_eq!(bot_config.events.max_age_days, 30);
+        assert_eq!(bot_config.events.cleanup_mode, CleanupMode::DeleteAll);
+    }
+
+    #[test]
+    fn test_event_retention_config_deserializes_cleanup_modes_and_partial_overrides() {
+        let json = r#"{
+            "max_storage_mb": 512,
+            "cleanup_mode": "delete_snapshot_only"
+        }"#;
+
+        let retention: EventRetentionConfig = serde_json::from_str(json)
+            .expect("EventRetentionConfig should deserialize partial overrides");
+        assert_eq!(retention.max_storage_mb, 512);
+        assert_eq!(retention.max_age_days, 30);
+        assert_eq!(retention.cleanup_mode, CleanupMode::DeleteSnapshotOnly);
+        assert_eq!(retention.cleanup_mode.as_str(), "delete_snapshot_only");
+        assert_eq!(
+            "delete_all".parse::<CleanupMode>().unwrap(),
+            CleanupMode::DeleteAll
+        );
+        assert_eq!(
+            "delete_snapshot_only".parse::<CleanupMode>().unwrap(),
+            CleanupMode::DeleteSnapshotOnly
+        );
     }
 }

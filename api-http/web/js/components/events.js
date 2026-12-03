@@ -44,6 +44,12 @@ export class EventsComponent {
     this.prevBtn = document.getElementById('events-prev-btn');
     this.nextBtn = document.getElementById('events-next-btn');
     this.refreshBtn = document.getElementById('refresh-events-btn');
+    this.purgeBtn = document.getElementById('purge-events-btn');
+    this.storageUsageEl = document.getElementById('events-storage-usage-text');
+    this.storageCountsEl = document.getElementById('events-storage-counts');
+    this.retentionSummaryEl = document.getElementById('events-retention-summary');
+    this.storageProgressBarEl = document.getElementById('events-storage-progressbar');
+    this.storageProgressFillEl = document.getElementById('events-storage-progress-fill');
 
     this.detailDialog = document.getElementById('event-detail-dialog');
     this.detailTitle = document.getElementById('event-detail-title');
@@ -67,6 +73,16 @@ export class EventsComponent {
   initEvents() {
     this.refreshBtn?.addEventListener('click', () => {
       this.load(this.currentPage);
+    });
+
+    this.purgeBtn?.addEventListener('click', () => {
+      this.app.confirmAction(
+        'Run Retention Cleanup',
+        'Apply the active retention policy (max storage / max age) now to purge oldest expired events or snapshots?',
+        async () => {
+          await this.runManualPurge();
+        }
+      );
     });
 
     this.prevBtn?.addEventListener('click', () => {
@@ -133,13 +149,23 @@ export class EventsComponent {
     if (this.loading) return;
     this.loading = true;
     if (this.refreshBtn) this.refreshBtn.disabled = true;
+    if (this.purgeBtn) this.purgeBtn.disabled = true;
 
     try {
-      const data = await api.getEvents(page, this.limit);
+      const [data, stats] = await Promise.all([
+        api.getEvents(page, this.limit),
+        api.getEventStats().catch((err) => {
+          console.warn('Failed to load event stats:', err);
+          return null;
+        }),
+      ]);
       this.currentPage = data.page || 1;
       this.totalPages = data.total_pages || 0;
       this.total = data.total || 0;
       this.currentEvents = data.events || [];
+      if (stats) {
+        this.renderStats(stats);
+      }
       this.render(this.currentEvents);
     } catch (err) {
       console.error('Failed to load events:', err);
@@ -147,6 +173,69 @@ export class EventsComponent {
     } finally {
       this.loading = false;
       if (this.refreshBtn) this.refreshBtn.disabled = false;
+      if (this.purgeBtn) this.purgeBtn.disabled = false;
+    }
+  }
+
+  async runManualPurge() {
+    if (this.purgeBtn) this.purgeBtn.disabled = true;
+    try {
+      const res = await api.purgeEvents(false);
+      const freed = this.formatBytes(res.freed_bytes || 0);
+      this.app.showToast(
+        `Cleanup complete: ${res.deleted_events} events, ${res.deleted_snapshots} snapshots removed (${freed} freed).`,
+        'success'
+      );
+      await this.load(1);
+    } catch (err) {
+      console.error('Failed to purge events:', err);
+      this.app.showToast(`Purge failed: ${err.message}`, 'error');
+    } finally {
+      if (this.purgeBtn) this.purgeBtn.disabled = false;
+    }
+  }
+
+  formatBytes(bytes) {
+    const val = Number(bytes) || 0;
+    if (val < 1024) return `${val} B`;
+    if (val < 1024 * 1024) return `${(val / 1024).toFixed(1)} KB`;
+    if (val < 1024 * 1024 * 1024) return `${(val / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(val / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  renderStats(stats) {
+    const usedBytes = Number(stats.total_snapshot_bytes) || 0;
+    const totalEvents = Number(stats.total_events) || 0;
+    const snapshotsCount = Number(stats.snapshots_count) || 0;
+    const retention = stats.retention || {};
+    const maxStorageMb = Number(retention.max_storage_mb) || 0;
+    const maxAgeDays = Number(retention.max_age_days) || 0;
+    const cleanupMode = retention.cleanup_mode === 'delete_snapshot_only'
+      ? 'Delete snapshot only'
+      : 'Delete event & snapshot';
+
+    const usedText = this.formatBytes(usedBytes);
+    const limitText = maxStorageMb > 0 ? `${maxStorageMb} MB` : 'Unlimited';
+
+    if (this.storageUsageEl) {
+      this.storageUsageEl.textContent = `${usedText} / ${limitText}`;
+    }
+    if (this.storageCountsEl) {
+      this.storageCountsEl.textContent = `${totalEvents} events • ${snapshotsCount} snapshots`;
+    }
+    if (this.retentionSummaryEl) {
+      const ageText = maxAgeDays > 0 ? `${maxAgeDays}d max age` : 'No age limit';
+      this.retentionSummaryEl.textContent = `${ageText} • ${cleanupMode}`;
+    }
+
+    if (this.storageProgressFillEl && this.storageProgressBarEl) {
+      const pct = maxStorageMb > 0
+        ? Math.min(100, Math.round((usedBytes / (maxStorageMb * 1024 * 1024)) * 100))
+        : 0;
+      this.storageProgressFillEl.style.width = `${pct}%`;
+      this.storageProgressFillEl.classList.toggle('is-warning', pct >= 80 && pct < 95);
+      this.storageProgressFillEl.classList.toggle('is-danger', pct >= 95);
+      this.storageProgressBarEl.setAttribute('aria-valuenow', String(pct));
     }
   }
 
@@ -165,9 +254,28 @@ export class EventsComponent {
   createPlaceholderNode(label) {
     const placeholder = document.createElement('div');
     placeholder.className = 'event-thumb-placeholder';
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(svgNS, 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('fill', 'none');
+    icon.setAttribute('stroke', 'currentColor');
+    icon.setAttribute('stroke-width', '1.75');
+    icon.setAttribute('aria-hidden', 'true');
+    const rect = document.createElementNS(svgNS, 'rect');
+    rect.setAttribute('x', '3');
+    rect.setAttribute('y', '5');
+    rect.setAttribute('width', '18');
+    rect.setAttribute('height', '14');
+    rect.setAttribute('rx', '2');
+    const line = document.createElementNS(svgNS, 'line');
+    line.setAttribute('x1', '3');
+    line.setAttribute('y1', '19');
+    line.setAttribute('x2', '21');
+    line.setAttribute('y2', '5');
+    icon.append(rect, line);
     const span = document.createElement('span');
     span.textContent = label;
-    placeholder.appendChild(span);
+    placeholder.append(icon, span);
     return placeholder;
   }
 
@@ -191,7 +299,7 @@ export class EventsComponent {
       });
       thumbBox.appendChild(img);
     } else {
-      thumbBox.appendChild(this.createPlaceholderNode('No snapshot'));
+      thumbBox.appendChild(this.createPlaceholderNode('Snapshot purged or unavailable'));
     }
 
     const body = document.createElement('div');

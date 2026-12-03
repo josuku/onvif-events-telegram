@@ -1,11 +1,14 @@
 use crate::{
-    dto::{EventListResponse, EventResponse, EventsQuery, GenericMessageResponse},
+    dto::{
+        EventListResponse, EventResponse, EventsQuery, GenericMessageResponse, PurgeEventsRequest,
+    },
     state::AppState,
 };
+use app_core::domain::event::{EventStats, PurgeResult};
 use app_services::EventServiceError;
 use axum::{
     Json,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -149,6 +152,79 @@ pub async fn delete_event(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/events/stats",
+    tag = "Events",
+    responses(
+        (status = 200, description = "Event history storage statistics and active retention policy", body = EventStats),
+        (status = 500, description = "Database query error", body = GenericMessageResponse)
+    )
+)]
+pub async fn get_events_stats(
+    State(state): State<AppState>,
+) -> Result<Json<EventStats>, (StatusCode, Json<GenericMessageResponse>)> {
+    let retention = state.config_service.get_config().await.events;
+    match state.event_service.get_stats(retention).await {
+        Ok(stats) => Ok(Json(stats)),
+        Err(err) => {
+            error!("Error reading event storage stats: {}", err);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: err.to_string(),
+                }),
+            ))
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/events/purge",
+    tag = "Events",
+    request_body(content = Option<PurgeEventsRequest>, description = "Optional purge options (default runs FIFO retention)"),
+    responses(
+        (status = 200, description = "Purge completed using active cleanup mode", body = PurgeResult),
+        (status = 400, description = "Invalid purge request payload", body = GenericMessageResponse),
+        (status = 500, description = "Purge failed", body = GenericMessageResponse)
+    )
+)]
+pub async fn purge_events(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<PurgeResult>, (StatusCode, Json<GenericMessageResponse>)> {
+    let req: PurgeEventsRequest = if body.is_empty() {
+        PurgeEventsRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: format!("Invalid purge request: {err}"),
+                }),
+            )
+        })?
+    };
+
+    let policy = state.config_service.get_config().await.events;
+    match state.event_service.purge_events(&policy, req.all).await {
+        Ok(result) => Ok(Json(result)),
+        Err(err) => {
+            error!("Error purging events: {}", err);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: err.to_string(),
+                }),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{ApiDoc, create_router, dto::EventListResponse, state::AppState};
@@ -251,6 +327,7 @@ mod tests {
                     types: vec![],
                 },
                 manual_detection: Default::default(),
+                events: Default::default(),
             },
             store,
         ));
@@ -432,16 +509,30 @@ mod tests {
         assert!(index_html.contains("id=\"event-detail-delete-btn\""));
         assert!(index_html.contains("id=\"event-detail-go-recording-btn\""));
         assert!(index_html.contains("id=\"recording-time-input\""));
+        assert!(index_html.contains("id=\"events-storage-monitor\""));
+        assert!(index_html.contains("id=\"purge-events-btn\""));
+        assert!(index_html.contains("id=\"cfg-events-max-storage-mb\""));
+        assert!(index_html.contains("id=\"cfg-events-max-age-days\""));
+        assert!(index_html.contains("id=\"cfg-events-cleanup-mode\""));
 
         assert!(crate::WebAssets::get("js/event-helpers.js").is_some());
         let api_asset = crate::WebAssets::get("js/api.js").unwrap();
         let api_js = std::str::from_utf8(&api_asset.data).unwrap();
         assert!(api_js.contains("deleteEvent"));
+
         let events_asset = crate::WebAssets::get("js/components/events.js").unwrap();
         let events_js = std::str::from_utf8(&events_asset.data).unwrap();
         assert!(events_js.contains("event-detail-dialog"));
         assert!(events_js.contains("deleteEvent"));
         assert!(events_js.contains("getRecordingsSummary"));
+        assert!(events_js.contains("getEventStats"));
+        assert!(events_js.contains("purgeEvents"));
+        assert!(events_js.contains("Snapshot purged or unavailable"));
+
+        let settings_js = crate::WebAssets::get("js/components/settings.js")
+            .expect("settings.js should be embedded");
+        let settings_js_str = std::str::from_utf8(&settings_js.data).unwrap();
+        assert!(settings_js_str.contains("updateEventsRetentionConfig"));
     }
 
     #[tokio::test]
@@ -575,6 +666,166 @@ mod tests {
             .get("/api/v1/events/{id}")
             .expect("/api/v1/events/{id} should be documented in OpenAPI");
         assert!(path_item.delete.is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_events_stats_and_purge_endpoints_and_openapi() {
+        use app_core::domain::{
+            config::CleanupMode,
+            event::{EventStats, PurgeResult},
+        };
+        use chrono::Duration;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_http_events_stats_purge_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = build_event_test_state(true, &temp_dir).await;
+
+        state
+            .config_service
+            .set_events_retention(Some(1024), Some(30), Some(CleanupMode::DeleteSnapshotOnly))
+            .await
+            .unwrap();
+
+        let camera = CameraData {
+            id: 5,
+            name: "Driveway [CH1]".to_string(),
+            address: "192.168.1.55".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        };
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x42, 0xFF, 0xD9];
+        state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Motion,
+                timestamp: chrono::Utc::now() - Duration::days(45),
+                camera: camera.clone(),
+                snapshot: jpeg_bytes.clone(),
+                objects: vec![],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+        state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Tamper,
+                timestamp: chrono::Utc::now(),
+                camera,
+                snapshot: jpeg_bytes.clone(),
+                objects: vec![],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+
+        let token = state
+            .auth_service
+            .login(&LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+
+        let app = create_router(state);
+
+        // Unauthenticated stats rejected with 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Stats endpoint returns counts, bytes, and active retention policy
+        let stats_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events/stats")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let stats: EventStats =
+            serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(stats.total_events, 2);
+        assert_eq!(stats.snapshots_count, 2);
+        assert_eq!(stats.total_snapshot_bytes, (jpeg_bytes.len() * 2) as u64);
+        assert_eq!(stats.retention.cleanup_mode, CleanupMode::DeleteSnapshotOnly);
+
+        // Manual purge with empty body enforces FIFO retention (DeleteSnapshotOnly clears 45d snapshot)
+        let purge_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/events/purge")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(purge_resp.status(), StatusCode::OK);
+        let purge: PurgeResult =
+            serde_json::from_slice(&purge_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(purge.deleted_events, 0);
+        assert_eq!(purge.deleted_snapshots, 1);
+
+        // Listing events reflects has_snapshot = false for the purged event while keeping the row
+        let list_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?page=1&limit=10")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list: EventListResponse =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list.total, 2);
+        assert!(list.events[0].has_snapshot);
+        assert!(!list.events[1].has_snapshot);
+
+        let openapi = ApiDoc::openapi();
+        assert!(openapi.paths.paths.contains_key("/api/v1/events/stats"));
+        assert!(openapi.paths.paths.contains_key("/api/v1/events/purge"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

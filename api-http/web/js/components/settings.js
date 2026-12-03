@@ -9,6 +9,9 @@ export class SettingsComponent {
     this.recordingClipInput = document.getElementById('cfg-recording-clip');
     this.sendErrorsSwitch = document.getElementById('cfg-send-errors');
     this.autoRenewalSwitch = document.getElementById('cfg-auto-renewal');
+    this.maxStorageMbInput = document.getElementById('cfg-events-max-storage-mb');
+    this.maxAgeDaysInput = document.getElementById('cfg-events-max-age-days');
+    this.cleanupModeSelect = document.getElementById('cfg-events-cleanup-mode');
 
     this.initEvents();
   }
@@ -46,6 +49,17 @@ export class SettingsComponent {
       this.recordingClipInput.value = config.recording_clip ?? 30;
       this.sendErrorsSwitch.checked = Boolean(config.send_errors);
       this.autoRenewalSwitch.checked = Boolean(config.auto_renewal);
+
+      const eventsCfg = config.events || {};
+      if (this.maxStorageMbInput) {
+        this.maxStorageMbInput.value = eventsCfg.max_storage_mb ?? 1024;
+      }
+      if (this.maxAgeDaysInput) {
+        this.maxAgeDaysInput.value = eventsCfg.max_age_days ?? 30;
+      }
+      if (this.cleanupModeSelect) {
+        this.cleanupModeSelect.value = eventsCfg.cleanup_mode || 'delete_all';
+      }
     } catch (err) {
       console.error('Failed to load general settings:', err);
       this.app.showToast(`Error loading settings: ${err.message}`, 'error');
@@ -64,7 +78,23 @@ export class SettingsComponent {
         auto_renewal: this.autoRenewalSwitch.checked,
       };
 
-      await api.updatePollingConfig(pollingConfig);
+      const maxStorageMb = parseInt(this.maxStorageMbInput?.value ?? '1024', 10);
+      const maxAgeDays = parseInt(this.maxAgeDaysInput?.value ?? '30', 10);
+      if (Number.isNaN(maxStorageMb) || maxStorageMb < 0 || Number.isNaN(maxAgeDays) || maxAgeDays < 0) {
+        this.app.showToast('Storage limit and max age must be non-negative integers.', 'error');
+        return;
+      }
+
+      const eventsRetentionConfig = {
+        max_storage_mb: maxStorageMb,
+        max_age_days: maxAgeDays,
+        cleanup_mode: this.cleanupModeSelect?.value || 'delete_all',
+      };
+
+      await Promise.all([
+        api.updatePollingConfig(pollingConfig),
+        api.updateEventsRetentionConfig(eventsRetentionConfig),
+      ]);
       this.app.showToast('General settings saved successfully!', 'success');
     } catch (err) {
       console.error('Failed to save settings:', err);

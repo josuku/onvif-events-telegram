@@ -1,7 +1,7 @@
 use crate::{
     dto::{
-        GenericMessageResponse, UpdateDetectorConfigRequest, UpdateManualDetectionConfigRequest,
-        UpdatePollingConfigRequest,
+        GenericMessageResponse, UpdateDetectorConfigRequest, UpdateEventsRetentionConfigRequest,
+        UpdateManualDetectionConfigRequest, UpdatePollingConfigRequest,
     },
     state::AppState,
 };
@@ -238,4 +238,161 @@ pub async fn update_manual_detection_config(
         success: true,
         message: "Manual detection configuration updated successfully".to_string(),
     }))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/v1/config/events",
+    tag = "Config",
+    request_body = UpdateEventsRetentionConfigRequest,
+    responses(
+        (status = 200, description = "Events retention config updated", body = GenericMessageResponse),
+        (status = 400, description = "Update failed", body = GenericMessageResponse)
+    )
+)]
+pub async fn update_events_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateEventsRetentionConfigRequest>,
+) -> Result<Json<GenericMessageResponse>, (StatusCode, Json<GenericMessageResponse>)> {
+    state
+        .config_service
+        .set_events_retention(req.max_storage_mb, req.max_age_days, req.cleanup_mode)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: e.to_string(),
+                }),
+            )
+        })?;
+
+    Ok(Json(GenericMessageResponse {
+        success: true,
+        message: "Events retention configuration updated successfully".to_string(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ApiDoc, create_router, state::AppState};
+    use app_core::{
+        domain::{
+            config::{AuthConfig, BotConfig, CleanupMode, DetectorConfig, StreamingConfig},
+            object::{Object, ObjectClass},
+        },
+        traits::object_detector::ObjectDetector,
+    };
+    use app_services::{
+        AuthService, CameraService, ConfigService, EventService, LoginRequest, MediaService,
+        StreamManager,
+    };
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use http_body_util::BodyExt;
+    use repository::{db_store::DbStore, memory_repository::MemoryRepository};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+    use utoipa::OpenApi;
+
+    struct DummyDetector;
+    impl ObjectDetector for DummyDetector {
+        fn detect(&mut self, _: &[u8], _: f32, _: &[ObjectClass]) -> anyhow::Result<Vec<Object>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn test_patch_events_retention_config_persists_and_registers_openapi() {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join("oet_http_config_events_test");
+        let event_service = Arc::new(EventService::new(store.clone(), temp_dir));
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+            },
+            store,
+        ));
+        let stream_manager = Arc::new(StreamManager::new(
+            repo.clone(),
+            StreamingConfig::default(),
+        ));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(DummyDetector));
+        let auth_service = Arc::new(AuthService::new(AuthConfig {
+            enabled: true,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            jwt_secret: "test-jwt-secret".to_string(),
+            token_expiration_hours: 1,
+        }));
+        let state = AppState {
+            auth_service: auth_service.clone(),
+            camera_service: Arc::new(CameraService::new(repo.clone())),
+            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            config_service: Arc::new(ConfigService::new(repo)),
+            stream_manager,
+            event_service,
+        };
+        let token = auth_service
+            .login(&LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+        let app = create_router(state);
+
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config/events")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"max_storage_mb":256,"max_age_days":14,"cleanup_mode":"delete_snapshot_only"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/config")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let cfg: BotConfig =
+            serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cfg.events.max_storage_mb, 256);
+        assert_eq!(cfg.events.max_age_days, 14);
+        assert_eq!(cfg.events.cleanup_mode, CleanupMode::DeleteSnapshotOnly);
+
+        let openapi = ApiDoc::openapi();
+        assert!(openapi.paths.paths.contains_key("/api/v1/config/events"));
+    }
 }
