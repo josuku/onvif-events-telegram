@@ -1,6 +1,10 @@
 use crate::{
     CameraId, EventId,
-    domain::{camera::CameraEventType, config::EventRetentionConfig, object::Object},
+    domain::{
+        camera::CameraEventType,
+        config::EventRetentionConfig,
+        object::{Object, ObjectClass},
+    },
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -60,14 +64,50 @@ pub struct PurgeResult {
     pub freed_bytes: u64,
 }
 
+/// Optional query filters for persisted camera event history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EventFilter {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub camera_id: Option<CameraId>,
+    pub event_type: Option<CameraEventType>,
+    pub object_class: Option<ObjectClass>,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::domain::{
         camera::CameraEventType,
-        event::StoredEvent,
+        event::{EventFilter, StoredEvent},
         object::{BoundingBox, Object, ObjectClass},
     };
     use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn test_event_filter_defaults_to_none_and_round_trips() {
+        let empty = EventFilter::default();
+        assert_eq!(empty.from, None);
+        assert_eq!(empty.to, None);
+        assert_eq!(empty.camera_id, None);
+        assert_eq!(empty.event_type, None);
+        assert_eq!(empty.object_class, None);
+
+        let from = Utc.with_ymd_and_hms(2026, 12, 3, 8, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 3, 18, 0, 0).unwrap();
+        let populated = EventFilter {
+            from: Some(from),
+            to: Some(to),
+            camera_id: Some(7),
+            event_type: Some(CameraEventType::ManualDetection),
+            object_class: Some(ObjectClass::Person),
+        };
+
+        let json = serde_json::to_string(&populated).expect("EventFilter should serialize");
+        let parsed: EventFilter =
+            serde_json::from_str(&json).expect("EventFilter should deserialize");
+        assert_eq!(parsed, populated);
+    }
 
     #[test]
     fn test_stored_event_round_trips_with_objects_and_event_type() {

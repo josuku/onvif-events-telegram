@@ -1993,6 +1993,41 @@ body.fullscreen-scroll-locked {
   flex-shrink: 0;
 }
 
+.events-filter-bar {
+  margin-bottom: 1.25rem;
+}
+
+.filter-item-datetime {
+  min-width: 240px;
+}
+
+.datetime-pair {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.datetime-pair input[type="date"] {
+  flex: 1.35;
+  min-width: 0;
+}
+
+.datetime-pair input[type="time"] {
+  flex: 1;
+  min-width: 0;
+}
+
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
 .events-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
@@ -2191,6 +2226,10 @@ body.fullscreen-scroll-locked {
 
   .storage-monitor-actions .btn {
     width: 100%;
+  }
+
+  .datetime-pair {
+    flex-direction: column;
   }
 
   .events-grid {

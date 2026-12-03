@@ -14,36 +14,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use super::parse_flexible_datetime;
+use chrono::{DateTime, Utc};
 use tracing::error;
 
-fn local_naive_to_utc(naive: NaiveDateTime) -> DateTime<Utc> {
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|| naive.and_utc())
-}
-
 fn parse_query_date(raw: Option<&str>) -> DateTime<Utc> {
-    if let Some(s) = raw {
-        let s = s.trim();
-        if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-            return dt.with_timezone(&Utc);
-        }
-        if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-            return local_naive_to_utc(dt);
-        }
-        if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-            return local_naive_to_utc(dt);
-        }
-        if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
-            && let Some(naive) = d.and_hms_opt(0, 0, 0)
-        {
-            return local_naive_to_utc(naive);
-        }
-    }
-    Utc::now()
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| parse_flexible_datetime(s, false).ok())
+        .unwrap_or_else(Utc::now)
 }
 
 #[utoipa::path(
@@ -280,7 +259,9 @@ pub async fn download_recording(
 
 #[cfg(test)]
 mod tests {
+    use super::super::local_naive_to_utc;
     use super::*;
+    use chrono::{NaiveDate, NaiveDateTime};
 
     #[test]
     fn test_parse_query_date_rfc3339_preserves_utc() {

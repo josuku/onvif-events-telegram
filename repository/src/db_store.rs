@@ -4,7 +4,7 @@ use app_core::{
     domain::{
         camera::{CameraConnectionData, CameraEventType},
         config::{BotConfig, DetectorConfig, EventRetentionConfig, ManualDetectionConfig},
-        event::{EventPage, NewStoredEvent, StoredEvent},
+        event::{EventFilter, EventPage, NewStoredEvent, StoredEvent},
         object::{BoundingBox, Object, ObjectClass, object_classes_to_string, string_to_object_classes},
     },
 };
@@ -612,22 +612,74 @@ impl DbStore {
         })
     }
 
-    pub fn get_events_paginated(&self, page: u32, limit: u32) -> anyhow::Result<EventPage> {
+    pub fn get_events_paginated(
+        &self,
+        filter: &EventFilter,
+        page: u32,
+        limit: u32,
+    ) -> anyhow::Result<EventPage> {
         let page = page.max(1);
         let limit = limit.clamp(1, 100);
         let offset = (page - 1) as i64 * limit as i64;
 
-        let connection = self.connection.lock().unwrap();
-        let total: i64 = connection.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+        let mut clauses: Vec<&'static str> = Vec::new();
+        let mut params: Vec<rusqlite::types::Value> = Vec::new();
 
-        let mut stmt = connection.prepare(
-            "SELECT id, camera_id, camera_name, event_type, timestamp, snapshot_path, snapshot_size_bytes
-             FROM events
-             ORDER BY timestamp DESC, id DESC
-             LIMIT ?1 OFFSET ?2",
+        if let Some(from) = filter.from {
+            clauses.push("e.timestamp >= ?");
+            params.push(rusqlite::types::Value::Text(
+                from.to_rfc3339_opts(SecondsFormat::Micros, true),
+            ));
+        }
+        if let Some(to) = filter.to {
+            clauses.push("e.timestamp <= ?");
+            params.push(rusqlite::types::Value::Text(
+                to.to_rfc3339_opts(SecondsFormat::Micros, true),
+            ));
+        }
+        if let Some(camera_id) = filter.camera_id {
+            clauses.push("e.camera_id = ?");
+            params.push(rusqlite::types::Value::Integer(camera_id));
+        }
+        if let Some(event_type) = filter.event_type {
+            clauses.push("e.event_type = ?");
+            params.push(rusqlite::types::Value::Text(
+                event_type.as_str().to_string(),
+            ));
+        }
+        if let Some(object_class) = filter.object_class {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM event_objects eo WHERE eo.event_id = e.id AND eo.object_class = ?)",
+            );
+            params.push(rusqlite::types::Value::Text(object_class.to_string()));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let connection = self.connection.lock().unwrap();
+        let count_sql = format!("SELECT COUNT(*) FROM events e {where_sql}");
+        let total: i64 = connection.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(params.iter().cloned()),
+            |row| row.get(0),
         )?;
 
-        let rows = stmt.query_map(rusqlite::params![limit as i64, offset], map_event_row)?;
+        let data_sql = format!(
+            "SELECT e.id, e.camera_id, e.camera_name, e.event_type, e.timestamp, e.snapshot_path, e.snapshot_size_bytes
+             FROM events e
+             {where_sql}
+             ORDER BY e.timestamp DESC, e.id DESC
+             LIMIT ? OFFSET ?"
+        );
+        params.push(rusqlite::types::Value::Integer(limit as i64));
+        params.push(rusqlite::types::Value::Integer(offset));
+
+        let mut stmt = connection.prepare(&data_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), map_event_row)?;
         let mut events = Vec::new();
         for row in rows {
             events.push(row?);
@@ -935,7 +987,9 @@ mod tests {
             })
             .unwrap();
 
-        let page1 = store.get_events_paginated(1, 2).unwrap();
+        let page1 = store
+            .get_events_paginated(&app_core::domain::event::EventFilter::default(), 1, 2)
+            .unwrap();
         assert_eq!(page1.total, 3);
         assert_eq!(page1.page, 1);
         assert_eq!(page1.limit, 2);
@@ -947,7 +1001,9 @@ mod tests {
         assert_eq!(page1.events[1].objects.len(), 1);
         assert_eq!(page1.events[1].objects[0].class, ObjectClass::Person);
 
-        let page2 = store.get_events_paginated(2, 2).unwrap();
+        let page2 = store
+            .get_events_paginated(&app_core::domain::event::EventFilter::default(), 2, 2)
+            .unwrap();
         assert_eq!(page2.events.len(), 1);
         assert_eq!(page2.events[0].id, e1.id);
 
@@ -1016,6 +1072,175 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    fn make_obj(class: ObjectClass) -> Object {
+        Object {
+            class,
+            confidence: 0.9,
+            bbox: BoundingBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+            },
+        }
+    }
+
+    #[test]
+    fn test_db_store_filters_events_individually_and_combined_without_duplicates() {
+        use app_core::domain::event::EventFilter;
+
+        let store = DbStore::new_in_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 2, 15, 0, 0).unwrap();
+        let t4 = Utc.with_ymd_and_hms(2026, 12, 3, 18, 0, 0).unwrap();
+
+        let e1 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 1,
+                camera_name: "Front".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: t1,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![make_obj(ObjectClass::Car)],
+            })
+            .unwrap();
+
+        let e2 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 2,
+                camera_name: "Driveway".to_string(),
+                event_type: CameraEventType::ManualDetection,
+                timestamp: t2,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![
+                    make_obj(ObjectClass::Person),
+                    make_obj(ObjectClass::Person),
+                    make_obj(ObjectClass::Car),
+                ],
+            })
+            .unwrap();
+
+        let e3 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 2,
+                camera_name: "Driveway".to_string(),
+                event_type: CameraEventType::Tamper,
+                timestamp: t3,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![],
+            })
+            .unwrap();
+
+        let e4 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 2,
+                camera_name: "Driveway".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: t4,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![make_obj(ObjectClass::Person), make_obj(ObjectClass::Dog)],
+            })
+            .unwrap();
+
+        // Date range filter (inclusive)
+        let range_page = store
+            .get_events_paginated(
+                &EventFilter {
+                    from: Some(t2),
+                    to: Some(t3),
+                    ..Default::default()
+                },
+                1,
+                10,
+            )
+            .unwrap();
+        assert_eq!(range_page.total, 2);
+        assert_eq!(
+            range_page.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![e3.id, e2.id]
+        );
+
+        // Camera filter
+        let cam_page = store
+            .get_events_paginated(
+                &EventFilter {
+                    camera_id: Some(1),
+                    ..Default::default()
+                },
+                1,
+                10,
+            )
+            .unwrap();
+        assert_eq!(cam_page.total, 1);
+        assert_eq!(cam_page.events[0].id, e1.id);
+
+        // Event type filter
+        let type_page = store
+            .get_events_paginated(
+                &EventFilter {
+                    event_type: Some(CameraEventType::Tamper),
+                    ..Default::default()
+                },
+                1,
+                10,
+            )
+            .unwrap();
+        assert_eq!(type_page.total, 1);
+        assert_eq!(type_page.events[0].id, e3.id);
+
+        // ObjectClass filter must NOT duplicate e2 (which has 2 Person + 1 Car) and must keep all objects
+        let obj_page = store
+            .get_events_paginated(
+                &EventFilter {
+                    object_class: Some(ObjectClass::Person),
+                    ..Default::default()
+                },
+                1,
+                1,
+            )
+            .unwrap();
+        assert_eq!(obj_page.total, 2);
+        assert_eq!(obj_page.events.len(), 1);
+        assert_eq!(obj_page.events[0].id, e4.id);
+
+        let obj_page2 = store
+            .get_events_paginated(
+                &EventFilter {
+                    object_class: Some(ObjectClass::Person),
+                    ..Default::default()
+                },
+                2,
+                1,
+            )
+            .unwrap();
+        assert_eq!(obj_page2.total, 2);
+        assert_eq!(obj_page2.events.len(), 1);
+        assert_eq!(obj_page2.events[0].id, e2.id);
+        assert_eq!(obj_page2.events[0].objects.len(), 3);
+
+        // Combined filter
+        let combined_page = store
+            .get_events_paginated(
+                &EventFilter {
+                    from: Some(t2),
+                    to: Some(t4),
+                    camera_id: Some(2),
+                    event_type: Some(CameraEventType::Motion),
+                    object_class: Some(ObjectClass::Dog),
+                },
+                1,
+                10,
+            )
+            .unwrap();
+        assert_eq!(combined_page.total, 1);
+        assert_eq!(combined_page.events[0].id, e4.id);
     }
 
     #[test]

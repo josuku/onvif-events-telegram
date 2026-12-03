@@ -127,6 +127,7 @@ impl utoipa::Modify for SecurityAddon {
             UpdateEventsRetentionConfigRequest,
             GenericMessageResponse,
             BotConfig,
+            CameraEventType,
             DetectorConfig,
             ManualDetectionConfig,
             EventRetentionConfig,

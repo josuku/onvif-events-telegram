@@ -11,6 +11,20 @@ const EVENT_TYPE_LABELS = {
   manual_detection: 'Manual Detection',
 };
 
+const OBJECT_CLASSES = [
+  'person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat',
+  'traffic-light', 'fire-hydrant', 'stop-sign', 'parking-meter', 'bench',
+  'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe',
+  'backpack', 'umbrella', 'handbag', 'tie', 'suitcase',
+  'frisbee', 'skis', 'snowboard', 'sports-ball', 'kite', 'baseball-bat', 'baseball-glove',
+  'skateboard', 'surfboard', 'tennis-racket',
+  'bottle', 'wine-glass', 'cup', 'fork', 'knife', 'spoon', 'bowl',
+  'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot-dog', 'pizza', 'donut', 'cake',
+  'chair', 'couch', 'potted-plant', 'bed', 'dining-table', 'toilet', 'tv', 'laptop', 'mouse',
+  'remote', 'keyboard', 'cell-phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator',
+  'book', 'clock', 'vase', 'scissors', 'teddy-bear', 'hair-drier', 'toothbrush',
+];
+
 const dateFormatter = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'medium',
@@ -35,10 +49,14 @@ export class EventsComponent {
     this.activeEvent = null;
     this.modalRequestSeq = 0;
     this.loading = false;
+    this.activeFilters = {};
+    this.camerasLoaded = false;
     this.deleting = false;
 
     this.gridEl = document.getElementById('events-grid');
     this.emptyEl = document.getElementById('events-empty');
+    this.emptyTitleEl = document.getElementById('events-empty-title');
+    this.emptySubtitleEl = document.getElementById('events-empty-subtitle');
     this.paginationEl = document.getElementById('events-pagination');
     this.pageInfoEl = document.getElementById('events-page-info');
     this.prevBtn = document.getElementById('events-prev-btn');
@@ -50,6 +68,17 @@ export class EventsComponent {
     this.retentionSummaryEl = document.getElementById('events-retention-summary');
     this.storageProgressBarEl = document.getElementById('events-storage-progressbar');
     this.storageProgressFillEl = document.getElementById('events-storage-progress-fill');
+
+    this.filterForm = document.getElementById('events-filter-form');
+    this.fromDateInput = document.getElementById('events-from-date');
+    this.fromTimeInput = document.getElementById('events-from-time');
+    this.toDateInput = document.getElementById('events-to-date');
+    this.toTimeInput = document.getElementById('events-to-time');
+    this.cameraSelect = document.getElementById('events-camera-select');
+    this.typeSelect = document.getElementById('events-type-select');
+    this.objectSelect = document.getElementById('events-object-select');
+    this.applyBtn = document.getElementById('events-apply-filters-btn');
+    this.clearBtn = document.getElementById('events-clear-filters-btn');
 
     this.detailDialog = document.getElementById('event-detail-dialog');
     this.detailTitle = document.getElementById('event-detail-title');
@@ -67,6 +96,7 @@ export class EventsComponent {
     this.detailCloseBtn = document.getElementById('event-detail-close-btn');
     this.detailFooterCloseBtn = document.getElementById('event-detail-footer-close-btn');
 
+    this.populateObjectClassSelect();
     this.initEvents();
   }
 
@@ -95,6 +125,30 @@ export class EventsComponent {
       if (this.currentPage < this.totalPages && !this.loading) {
         this.load(this.currentPage + 1);
       }
+    });
+
+    for (const [dateEl, timeEl] of [
+      [this.fromDateInput, this.fromTimeInput],
+      [this.toDateInput, this.toTimeInput],
+    ]) {
+      dateEl?.addEventListener('input', () => dateEl.setCustomValidity(''));
+      timeEl?.addEventListener('input', () => dateEl?.setCustomValidity(''));
+    }
+
+    this.filterForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!this.validateFilterDates()) return;
+      this.activeFilters = this.readFiltersFromForm();
+      this.currentPage = 1;
+      this.load(1);
+    });
+
+    this.clearBtn?.addEventListener('click', () => {
+      this.filterForm?.reset();
+      this.clearValidation();
+      this.activeFilters = {};
+      this.currentPage = 1;
+      this.load(1);
     });
 
     this.detailCloseBtn?.addEventListener('click', () => {
@@ -145,19 +199,136 @@ export class EventsComponent {
     }
   }
 
+  populateObjectClassSelect() {
+    if (!this.objectSelect) return;
+    const currentValue = this.objectSelect.value;
+    const options = [this.createOption('', 'All objects')];
+    for (const cls of OBJECT_CLASSES) {
+      options.push(this.createOption(cls, cls.replace(/-/g, ' ')));
+    }
+    this.objectSelect.replaceChildren(...options);
+    if (currentValue && OBJECT_CLASSES.includes(currentValue)) {
+      this.objectSelect.value = currentValue;
+    }
+  }
+
+  createOption(value, label) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = label;
+    return opt;
+  }
+
+  async refreshCameraOptions() {
+    if (!this.cameraSelect) return;
+    try {
+      const cameras = await api.getCameras();
+      const currentValue = this.cameraSelect.value;
+      const options = [this.createOption('', 'All cameras')];
+      for (const cam of cameras) {
+        options.push(this.createOption(String(cam.id), cam.name));
+      }
+      this.cameraSelect.replaceChildren(...options);
+      if (currentValue && cameras.some((cam) => String(cam.id) === currentValue)) {
+        this.cameraSelect.value = currentValue;
+      }
+      this.camerasLoaded = true;
+    } catch (err) {
+      console.error('Failed to load cameras for event filter:', err);
+    }
+  }
+
+  clearValidation() {
+    this.fromDateInput?.setCustomValidity('');
+    this.toDateInput?.setCustomValidity('');
+  }
+
+  validateFilterDates() {
+    this.clearValidation();
+    for (const [dateEl, timeEl] of [
+      [this.fromDateInput, this.fromTimeInput],
+      [this.toDateInput, this.toTimeInput],
+    ]) {
+      if (timeEl?.value && !dateEl?.value) {
+        dateEl?.setCustomValidity('Select a date when specifying a time.');
+        dateEl?.reportValidity();
+        dateEl?.focus();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  localDateTimeToUtcIso(dateStr, timeStr, isEndBoundary) {
+    if (!dateStr) return null;
+    const dateParts = dateStr.split('-').map(Number);
+    if (dateParts.length !== 3 || dateParts.some(Number.isNaN)) return null;
+    const [year, month, day] = dateParts;
+
+    let hours = isEndBoundary ? 23 : 0;
+    let minutes = isEndBoundary ? 59 : 0;
+    let seconds = isEndBoundary ? 59 : 0;
+    let ms = isEndBoundary ? 999 : 0;
+
+    if (timeStr) {
+      const timeParts = timeStr.split(':').map(Number);
+      if (timeParts.length >= 2 && !timeParts.some(Number.isNaN)) {
+        hours = timeParts[0];
+        minutes = timeParts[1];
+        if (timeParts.length >= 3) {
+          seconds = timeParts[2];
+        } else {
+          seconds = isEndBoundary ? 59 : 0;
+        }
+        ms = isEndBoundary ? 999 : 0;
+      }
+    }
+
+    const localDate = new Date(year, month - 1, day, hours, minutes, seconds, ms);
+    if (Number.isNaN(localDate.getTime())) return null;
+    return localDate.toISOString();
+  }
+
+  readFiltersFromForm() {
+    const filters = {};
+    const fromIso = this.localDateTimeToUtcIso(
+      this.fromDateInput?.value || '',
+      this.fromTimeInput?.value || '',
+      false
+    );
+    const toIso = this.localDateTimeToUtcIso(
+      this.toDateInput?.value || '',
+      this.toTimeInput?.value || '',
+      true
+    );
+    if (fromIso) filters.from = fromIso;
+    if (toIso) filters.to = toIso;
+    if (this.cameraSelect?.value) filters.camera_id = this.cameraSelect.value;
+    if (this.typeSelect?.value) filters.event_type = this.typeSelect.value;
+    if (this.objectSelect?.value) filters.object_class = this.objectSelect.value;
+    return filters;
+  }
+
+  hasActiveFilters() {
+    return Object.keys(this.activeFilters).length > 0;
+  }
+
   async load(page = this.currentPage) {
     if (this.loading) return;
     this.loading = true;
     if (this.refreshBtn) this.refreshBtn.disabled = true;
     if (this.purgeBtn) this.purgeBtn.disabled = true;
+    if (this.applyBtn) this.applyBtn.disabled = true;
 
     try {
+      const cameraTask = !this.camerasLoaded ? this.refreshCameraOptions() : Promise.resolve();
       const [data, stats] = await Promise.all([
-        api.getEvents(page, this.limit),
+        api.getEvents(page, this.limit, this.activeFilters),
         api.getEventStats().catch((err) => {
           console.warn('Failed to load event stats:', err);
           return null;
         }),
+        cameraTask,
       ]);
       this.currentPage = data.page || 1;
       this.totalPages = data.total_pages || 0;
@@ -174,6 +345,7 @@ export class EventsComponent {
       this.loading = false;
       if (this.refreshBtn) this.refreshBtn.disabled = false;
       if (this.purgeBtn) this.purgeBtn.disabled = false;
+      if (this.applyBtn) this.applyBtn.disabled = false;
     }
   }
 
@@ -542,6 +714,16 @@ export class EventsComponent {
 
     if (events.length === 0) {
       this.gridEl.replaceChildren();
+      if (this.emptyTitleEl && this.emptySubtitleEl) {
+        if (this.hasActiveFilters()) {
+          this.emptyTitleEl.textContent = 'No matching events';
+          this.emptySubtitleEl.textContent = 'Try adjusting or clearing the active filters.';
+        } else {
+          this.emptyTitleEl.textContent = 'No events recorded yet';
+          this.emptySubtitleEl.textContent =
+            'Motion, tamper, and manual YOLO detection events will appear here automatically.';
+        }
+      }
       this.emptyEl?.classList.remove('hidden');
       this.paginationEl?.classList.add('hidden');
       return;

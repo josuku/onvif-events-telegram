@@ -1,10 +1,15 @@
+use super::parse_flexible_datetime;
 use crate::{
     dto::{
         EventListResponse, EventResponse, EventsQuery, GenericMessageResponse, PurgeEventsRequest,
     },
     state::AppState,
 };
-use app_core::domain::event::{EventStats, PurgeResult};
+use app_core::domain::{
+    camera::CameraEventType,
+    event::{EventFilter, EventStats, PurgeResult},
+    object::ObjectClass,
+};
 use app_services::EventServiceError;
 use axum::{
     Json,
@@ -15,16 +20,60 @@ use axum::{
 };
 use tracing::error;
 
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn build_event_filter(query: &EventsQuery) -> Result<EventFilter, String> {
+    let from = match non_empty_trimmed(query.from.as_deref()) {
+        Some(raw) => Some(parse_flexible_datetime(raw, false)?),
+        None => None,
+    };
+    let to = match non_empty_trimmed(query.to.as_deref()) {
+        Some(raw) => Some(parse_flexible_datetime(raw, true)?),
+        None => None,
+    };
+    let camera_id = match non_empty_trimmed(query.camera_id.as_deref()) {
+        Some(raw) => Some(
+            raw.parse::<i64>()
+                .map_err(|_| format!("invalid camera_id '{raw}'"))?,
+        ),
+        None => None,
+    };
+    let event_type = match non_empty_trimmed(query.event_type.as_deref()) {
+        Some(raw) => Some(raw.parse::<CameraEventType>()?),
+        None => None,
+    };
+    let object_class = match non_empty_trimmed(query.object_class.as_deref()) {
+        Some(raw) => Some(raw.parse::<ObjectClass>()?),
+        None => None,
+    };
+
+    Ok(EventFilter {
+        from,
+        to,
+        camera_id,
+        event_type,
+        object_class,
+    })
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/events",
     tag = "Events",
     params(
         ("page" = Option<u32>, Query, description = "1-based page number (default 1)"),
-        ("limit" = Option<u32>, Query, description = "Page size, clamped 1..=100 (default 24)")
+        ("limit" = Option<u32>, Query, description = "Page size, clamped 1..=100 (default 24)"),
+        ("from" = Option<String>, Query, description = "Inclusive start timestamp (RFC3339/UTC or local date/datetime)"),
+        ("to" = Option<String>, Query, description = "Inclusive end timestamp (RFC3339/UTC or local date/datetime)"),
+        ("camera_id" = Option<i64>, Query, description = "Filter by camera ID"),
+        ("event_type" = Option<CameraEventType>, Query, description = "Filter by event type (motion, tamper, manual_detection)"),
+        ("object_class" = Option<ObjectClass>, Query, description = "Filter by detected COCO object class (kebab-case, e.g. person, car)")
     ),
     responses(
         (status = 200, description = "Paginated persisted camera events sorted newest-first", body = EventListResponse),
+        (status = 400, description = "Invalid filter parameter", body = GenericMessageResponse),
         (status = 500, description = "Database query error", body = GenericMessageResponse)
     )
 )]
@@ -34,8 +83,17 @@ pub async fn get_events(
 ) -> Result<Json<EventListResponse>, (StatusCode, Json<GenericMessageResponse>)> {
     let page = query.page.unwrap_or(1).max(1);
     let limit = query.limit.unwrap_or(24).clamp(1, 100);
+    let filter = build_event_filter(&query).map_err(|message| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(GenericMessageResponse {
+                success: false,
+                message,
+            }),
+        )
+    })?;
 
-    match state.event_service.list_events(page, limit).await {
+    match state.event_service.list_events(&filter, page, limit).await {
         Ok(result) => {
             let total_pages = if result.total == 0 {
                 0
@@ -497,12 +555,318 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    fn make_test_camera(id: i64, name: &str) -> CameraData {
+        CameraData {
+            id,
+            name: name.to_string(),
+            address: format!("192.168.1.{id}"),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Rtsp,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn test_events_endpoint_filters_by_date_camera_type_and_object_class() {
+        use chrono::{TimeZone, Utc};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_http_events_filter_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = build_event_test_state(false, &temp_dir).await;
+
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+
+        let e1 = state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Motion,
+                timestamp: t1,
+                camera: make_test_camera(1, "Front"),
+                snapshot: vec![],
+                objects: vec![Object {
+                    class: ObjectClass::Car,
+                    confidence: 0.9,
+                    bbox: BoundingBox {
+                        x1: 0.0,
+                        y1: 0.0,
+                        x2: 10.0,
+                        y2: 10.0,
+                    },
+                }],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+
+        let e2 = state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::ManualDetection,
+                timestamp: t2,
+                camera: make_test_camera(2, "Garage"),
+                snapshot: vec![],
+                objects: vec![
+                    Object {
+                        class: ObjectClass::Person,
+                        confidence: 0.91,
+                        bbox: BoundingBox {
+                            x1: 0.0,
+                            y1: 0.0,
+                            x2: 10.0,
+                            y2: 10.0,
+                        },
+                    },
+                    Object {
+                        class: ObjectClass::Person,
+                        confidence: 0.85,
+                        bbox: BoundingBox {
+                            x1: 20.0,
+                            y1: 0.0,
+                            x2: 30.0,
+                            y2: 10.0,
+                        },
+                    },
+                    Object {
+                        class: ObjectClass::Car,
+                        confidence: 0.88,
+                        bbox: BoundingBox {
+                            x1: 40.0,
+                            y1: 0.0,
+                            x2: 60.0,
+                            y2: 20.0,
+                        },
+                    },
+                ],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+
+        let e3 = state
+            .event_service
+            .persist_camera_event(&CameraEvent {
+                r#type: CameraEventType::Tamper,
+                timestamp: t3,
+                camera: make_test_camera(2, "Garage"),
+                snapshot: vec![],
+                objects: vec![],
+                bypass_notification_throttle: false,
+            })
+            .await
+            .unwrap();
+
+        let app = create_router(state);
+
+        // Date range filter (UTC RFC3339)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?from=2026-12-02T00:00:00Z&to=2026-12-02T23:59:59Z")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: EventListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.events[0].id, e2.id);
+
+        // Camera filter
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?camera_id=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: EventListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.events[0].id, e1.id);
+
+        // Event type filter
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?event_type=tamper")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: EventListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.events[0].id, e3.id);
+
+        // Object class filter (no duplicate rows for e2 with two Person + one Car)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?object_class=person")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: EventListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.events.len(), 1);
+        assert_eq!(list.events[0].id, e2.id);
+        assert_eq!(list.events[0].objects.len(), 3);
+
+        // Combined filters + empty strings treated as unfiltered
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?from=2026-12-01T00:00:00Z&to=2026-12-04T00:00:00Z&camera_id=2&event_type=manual_detection&object_class=car")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: EventListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.events[0].id, e2.id);
+
+        let resp_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/events?from=&to=&camera_id=&event_type=&object_class=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status(), StatusCode::OK);
+        let list_all: EventListResponse =
+            serde_json::from_slice(&resp_empty.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list_all.total, 3);
+
+        // Invalid filter params return 400 Bad Request
+        for bad_uri in [
+            "/api/v1/events?from=not-a-date",
+            "/api/v1/events?to=not-a-date",
+            "/api/v1/events?camera_id=not-an-id",
+            "/api/v1/events?event_type=unknown_type",
+            "/api/v1/events?object_class=not_a_coco_class",
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_uri}"
+            );
+        }
+
+        // OpenAPI spec exposes filter parameters and CameraEventType schema
+        let openapi = ApiDoc::openapi();
+        let events_get = openapi
+            .paths
+            .paths
+            .get("/api/v1/events")
+            .and_then(|p| p.get.as_ref())
+            .expect("GET /api/v1/events should exist in OpenAPI");
+        let param_names: Vec<&str> = events_get
+            .parameters
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        for expected in ["from", "to", "camera_id", "event_type", "object_class"] {
+            assert!(
+                param_names.contains(&expected),
+                "missing query param {expected} in OpenAPI spec"
+            );
+        }
+        let schemas = &openapi.components.as_ref().unwrap().schemas;
+        assert!(schemas.contains_key("CameraEventType"));
+        assert!(schemas.contains_key("ObjectClass"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[test]
     fn test_embedded_web_assets_include_events_tab_and_script() {
         let index = crate::WebAssets::get("index.html").expect("index.html should be embedded");
         let index_html = std::str::from_utf8(&index.data).unwrap();
         assert!(index_html.contains("data-tab=\"events\""));
         assert!(index_html.contains("id=\"tab-events\""));
+        for expected_id in [
+            "id=\"events-filter-form\"",
+            "id=\"events-from-date\"",
+            "id=\"events-from-time\"",
+            "id=\"events-to-date\"",
+            "id=\"events-to-time\"",
+            "id=\"events-camera-select\"",
+            "id=\"events-type-select\"",
+            "id=\"events-object-select\"",
+            "id=\"events-apply-filters-btn\"",
+            "id=\"events-clear-filters-btn\"",
+        ] {
+            assert!(
+                index_html.contains(expected_id),
+                "index.html missing {expected_id}"
+            );
+        }
+
+        let api_js = crate::WebAssets::get("js/api.js").expect("js/api.js should be embedded");
+        let api_src = std::str::from_utf8(&api_js.data).unwrap();
+        assert!(api_src.contains("filters.object_class"));
+        assert!(api_src.contains("filters.event_type"));
+        assert!(api_src.contains("deleteEvent"));
+
+        let events_js = crate::WebAssets::get("js/components/events.js")
+            .expect("js/components/events.js should be embedded");
+        let events_src = std::str::from_utf8(&events_js.data).unwrap();
+        assert!(events_src.contains("toISOString"));
+        assert!(events_src.contains("getCameras"));
+        assert!(events_src.contains("event-detail-dialog"));
+        assert!(events_src.contains("deleteEvent"));
+        assert!(events_src.contains("getRecordingsSummary"));
+
         assert!(index_html.contains("id=\"event-detail-dialog\""));
         assert!(index_html.contains("closedby=\"any\""));
         assert!(index_html.contains("id=\"event-detail-objects\""));

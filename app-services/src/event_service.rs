@@ -4,7 +4,7 @@ use app_core::{
     domain::{
         camera::CameraEvent,
         config::{CleanupMode, EventRetentionConfig},
-        event::{EventPage, EventStats, NewStoredEvent, PurgeResult, StoredEvent},
+        event::{EventFilter, EventPage, EventStats, NewStoredEvent, PurgeResult, StoredEvent},
     },
 };
 use chrono::{Duration, Utc};
@@ -92,8 +92,13 @@ impl EventService {
         }
     }
 
-    pub async fn list_events(&self, page: u32, limit: u32) -> Result<EventPage> {
-        self.db_store.get_events_paginated(page, limit)
+    pub async fn list_events(
+        &self,
+        filter: &EventFilter,
+        page: u32,
+        limit: u32,
+    ) -> Result<EventPage> {
+        self.db_store.get_events_paginated(filter, page, limit)
     }
 
     pub async fn get_event_snapshot(&self, event_id: EventId) -> Result<Option<Vec<u8>>> {
@@ -446,7 +451,10 @@ mod tests {
         assert_eq!(stored.snapshot_size_bytes, jpeg_bytes.len() as u64);
         assert!(stored.snapshot_path.is_some());
 
-        let page = service.list_events(1, 10).await.unwrap();
+        let page = service
+            .list_events(&app_core::domain::event::EventFilter::default(), 1, 10)
+            .await
+            .unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.events[0].id, stored.id);
 
@@ -462,8 +470,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_event_service_lists_events_with_filters() {
+        use app_core::domain::event::EventFilter;
+
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_event_service_filter_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let service = EventService::new(store, &temp_dir);
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 3, 15, 0, 0).unwrap();
+
+        let mut ev1 = make_camera_event(1, "Front", CameraEventType::Motion, t1, vec![]);
+        ev1.objects = vec![Object {
+            class: ObjectClass::Car,
+            confidence: 0.85,
+            bbox: BoundingBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+            },
+        }];
+
+        let ev2 = make_camera_event(2, "Garage", CameraEventType::Tamper, t2, vec![]);
+        let ev3 = make_camera_event(2, "Garage", CameraEventType::ManualDetection, t3, vec![]);
+
+        service.persist_camera_event(&ev1).await.unwrap();
+        service.persist_camera_event(&ev2).await.unwrap();
+        let stored3 = service.persist_camera_event(&ev3).await.unwrap();
+
+        let filtered = service
+            .list_events(
+                &EventFilter {
+                    from: Some(t2),
+                    to: Some(t3),
+                    camera_id: Some(2),
+                    event_type: Some(CameraEventType::ManualDetection),
+                    object_class: Some(ObjectClass::Person),
+                },
+                1,
+                10,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.events.len(), 1);
+        assert_eq!(filtered.events[0].id, stored3.id);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
     async fn test_event_service_delete_event_removes_db_and_file_and_handles_missing() {
         use crate::event_service::EventServiceError;
+        use app_core::domain::event::EventFilter;
 
         let store = Arc::new(DbStore::new_in_memory().unwrap());
         let temp_dir = std::env::temp_dir().join(format!(
@@ -486,7 +554,14 @@ mod tests {
         // Delete removes both DB row and snapshot file
         service.delete_event(stored1.id).await.unwrap();
         assert!(!snap1_path.exists());
-        assert_eq!(service.list_events(1, 10).await.unwrap().total, 0);
+        assert_eq!(
+            service
+                .list_events(&EventFilter::default(), 1, 10)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
 
         // Deleting nonexistent event returns NotFound
         let err = service.delete_event(stored1.id).await.unwrap_err();
@@ -498,7 +573,14 @@ mod tests {
         let snap2_path = temp_dir.join(stored2.snapshot_path.as_ref().unwrap());
         std::fs::remove_file(&snap2_path).unwrap();
         service.delete_event(stored2.id).await.unwrap();
-        assert_eq!(service.list_events(1, 10).await.unwrap().total, 0);
+        assert_eq!(
+            service
+                .list_events(&EventFilter::default(), 1, 10)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -567,7 +649,7 @@ mod tests {
         assert_eq!(age_res.deleted_snapshots, 1);
         assert_eq!(age_res.freed_bytes, chunk.len() as u64);
         assert!(!old_file.exists());
-        assert_eq!(service.list_events(1, 10).await.unwrap().total, 2);
+        assert_eq!(service.list_events(&EventFilter::default(), 1, 10).await.unwrap().total, 2);
 
         // 2. Storage limit (1 MB) with two 600 KB events (1.2 MB) evicts oldest remaining (mid_ev)
         let size_policy = EventRetentionConfig {
@@ -581,7 +663,7 @@ mod tests {
         assert!(!mid_file.exists());
         assert!(new_file.exists());
 
-        let page = service.list_events(1, 10).await.unwrap();
+        let page = service.list_events(&EventFilter::default(), 1, 10).await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.events[0].id, new_ev.id);
 
@@ -672,7 +754,7 @@ mod tests {
         assert!(!mid_file.exists());
         assert!(new_file.exists());
 
-        let page = service.list_events(1, 10).await.unwrap();
+        let page = service.list_events(&EventFilter::default(), 1, 10).await.unwrap();
         assert_eq!(page.total, 3);
         let newest = &page.events[0];
         let middle = &page.events[1];
@@ -695,7 +777,7 @@ mod tests {
         assert_eq!(purge_snap_res.deleted_events, 0);
         assert_eq!(purge_snap_res.deleted_snapshots, 1);
         assert!(!new_file.exists());
-        assert_eq!(service.list_events(1, 10).await.unwrap().total, 3);
+        assert_eq!(service.list_events(&EventFilter::default(), 1, 10).await.unwrap().total, 3);
 
         // Manual purge_events(..., true) with DeleteAll deletes all remaining rows
         let delete_all_policy = EventRetentionConfig {
@@ -706,7 +788,7 @@ mod tests {
         let purge_all_res = service.purge_events(&delete_all_policy, true).await.unwrap();
         assert_eq!(purge_all_res.deleted_events, 3);
         assert_eq!(purge_all_res.deleted_snapshots, 0);
-        assert_eq!(service.list_events(1, 10).await.unwrap().total, 0);
+        assert_eq!(service.list_events(&EventFilter::default(), 1, 10).await.unwrap().total, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

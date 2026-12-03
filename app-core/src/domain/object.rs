@@ -104,91 +104,100 @@ pub enum ObjectClass {
     Unknown,
 }
 
+impl std::str::FromStr for ObjectClass {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "person" => Ok(Self::Person),
+            "bicycle" => Ok(Self::Bicycle),
+            "car" => Ok(Self::Car),
+            "motorcycle" => Ok(Self::Motorcycle),
+            "airplane" => Ok(Self::Airplane),
+            "bus" => Ok(Self::Bus),
+            "train" => Ok(Self::Train),
+            "truck" => Ok(Self::Truck),
+            "boat" => Ok(Self::Boat),
+            "traffic-light" => Ok(Self::TrafficLight),
+            "fire-hydrant" => Ok(Self::FireHydrant),
+            "stop-sign" => Ok(Self::StopSign),
+            "parking-meter" => Ok(Self::ParkingMeter),
+            "bench" => Ok(Self::Bench),
+            "bird" => Ok(Self::Bird),
+            "cat" => Ok(Self::Cat),
+            "dog" => Ok(Self::Dog),
+            "horse" => Ok(Self::Horse),
+            "sheep" => Ok(Self::Sheep),
+            "cow" => Ok(Self::Cow),
+            "elephant" => Ok(Self::Elephant),
+            "bear" => Ok(Self::Bear),
+            "zebra" => Ok(Self::Zebra),
+            "giraffe" => Ok(Self::Giraffe),
+            "backpack" => Ok(Self::Backpack),
+            "umbrella" => Ok(Self::Umbrella),
+            "handbag" => Ok(Self::Handbag),
+            "tie" => Ok(Self::Tie),
+            "suitcase" => Ok(Self::Suitcase),
+            "frisbee" => Ok(Self::Frisbee),
+            "skis" => Ok(Self::Skis),
+            "snowboard" => Ok(Self::Snowboard),
+            "sports-ball" => Ok(Self::SportsBall),
+            "kite" => Ok(Self::Kite),
+            "baseball-bat" => Ok(Self::BaseballBat),
+            "baseball-glove" => Ok(Self::BaseballGlove),
+            "skateboard" => Ok(Self::Skateboard),
+            "surfboard" => Ok(Self::Surfboard),
+            "tennis-racket" => Ok(Self::TennisRacket),
+            "bottle" => Ok(Self::Bottle),
+            "wine-glass" => Ok(Self::WineGlass),
+            "cup" => Ok(Self::Cup),
+            "fork" => Ok(Self::Fork),
+            "knife" => Ok(Self::Knife),
+            "spoon" => Ok(Self::Spoon),
+            "bowl" => Ok(Self::Bowl),
+            "banana" => Ok(Self::Banana),
+            "apple" => Ok(Self::Apple),
+            "sandwich" => Ok(Self::Sandwich),
+            "orange" => Ok(Self::Orange),
+            "broccoli" => Ok(Self::Broccoli),
+            "carrot" => Ok(Self::Carrot),
+            "hot-dog" => Ok(Self::HotDog),
+            "pizza" => Ok(Self::Pizza),
+            "donut" => Ok(Self::Donut),
+            "cake" => Ok(Self::Cake),
+            "chair" => Ok(Self::Chair),
+            "couch" => Ok(Self::Couch),
+            "potted-plant" | "potted plant" => Ok(Self::PottedPlant),
+            "bed" => Ok(Self::Bed),
+            "dining-table" => Ok(Self::DiningTable),
+            "toilet" => Ok(Self::Toilet),
+            "tv" => Ok(Self::Tv),
+            "laptop" => Ok(Self::Laptop),
+            "mouse" => Ok(Self::Mouse),
+            "remote" => Ok(Self::Remote),
+            "keyboard" => Ok(Self::Keyboard),
+            "cell-phone" => Ok(Self::CellPhone),
+            "microwave" => Ok(Self::Microwave),
+            "oven" => Ok(Self::Oven),
+            "toaster" => Ok(Self::Toaster),
+            "sink" => Ok(Self::Sink),
+            "refrigerator" => Ok(Self::Refrigerator),
+            "book" => Ok(Self::Book),
+            "clock" => Ok(Self::Clock),
+            "vase" => Ok(Self::Vase),
+            "scissors" => Ok(Self::Scissors),
+            "teddy-bear" => Ok(Self::TeddyBear),
+            "hair-drier" => Ok(Self::HairDrier),
+            "toothbrush" => Ok(Self::Toothbrush),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(format!("unknown object class: {other}")),
+        }
+    }
+}
+
 impl From<&str> for ObjectClass {
     fn from(name: &str) -> Self {
-        match name {
-            "person" => Self::Person,
-            "bicycle" => Self::Bicycle,
-            "car" => Self::Car,
-            "motorcycle" => Self::Motorcycle,
-            "airplane" => Self::Airplane,
-            "bus" => Self::Bus,
-            "train" => Self::Train,
-            "truck" => Self::Truck,
-            "boat" => Self::Boat,
-            "traffic-light" => Self::TrafficLight,
-            "fire-hydrant" => Self::FireHydrant,
-            "stop-sign" => Self::StopSign,
-            "parking-meter" => Self::ParkingMeter,
-            "bench" => Self::Bench,
-            "bird" => Self::Bird,
-            "cat" => Self::Cat,
-            "dog" => Self::Dog,
-            "horse" => Self::Horse,
-            "sheep" => Self::Sheep,
-            "cow" => Self::Cow,
-            "elephant" => Self::Elephant,
-            "bear" => Self::Bear,
-            "zebra" => Self::Zebra,
-            "giraffe" => Self::Giraffe,
-            "backpack" => Self::Backpack,
-            "umbrella" => Self::Umbrella,
-            "handbag" => Self::Handbag,
-            "tie" => Self::Tie,
-            "suitcase" => Self::Suitcase,
-            "frisbee" => Self::Frisbee,
-            "skis" => Self::Skis,
-            "snowboard" => Self::Snowboard,
-            "sports-ball" => Self::SportsBall,
-            "kite" => Self::Kite,
-            "baseball-bat" => Self::BaseballBat,
-            "baseball-glove" => Self::BaseballGlove,
-            "skateboard" => Self::Skateboard,
-            "surfboard" => Self::Surfboard,
-            "tennis-racket" => Self::TennisRacket,
-            "bottle" => Self::Bottle,
-            "wine-glass" => Self::WineGlass,
-            "cup" => Self::Cup,
-            "fork" => Self::Fork,
-            "knife" => Self::Knife,
-            "spoon" => Self::Spoon,
-            "bowl" => Self::Bowl,
-            "banana" => Self::Banana,
-            "apple" => Self::Apple,
-            "sandwich" => Self::Sandwich,
-            "orange" => Self::Orange,
-            "broccoli" => Self::Broccoli,
-            "carrot" => Self::Carrot,
-            "hot-dog" => Self::HotDog,
-            "pizza" => Self::Pizza,
-            "donut" => Self::Donut,
-            "cake" => Self::Cake,
-            "chair" => Self::Chair,
-            "couch" => Self::Couch,
-            "potted plant" => Self::PottedPlant,
-            "bed" => Self::Bed,
-            "dining-table" => Self::DiningTable,
-            "toilet" => Self::Toilet,
-            "tv" => Self::Tv,
-            "laptop" => Self::Laptop,
-            "mouse" => Self::Mouse,
-            "remote" => Self::Remote,
-            "keyboard" => Self::Keyboard,
-            "cell-phone" => Self::CellPhone,
-            "microwave" => Self::Microwave,
-            "oven" => Self::Oven,
-            "toaster" => Self::Toaster,
-            "sink" => Self::Sink,
-            "refrigerator" => Self::Refrigerator,
-            "book" => Self::Book,
-            "clock" => Self::Clock,
-            "vase" => Self::Vase,
-            "scissors" => Self::Scissors,
-            "teddy-bear" => Self::TeddyBear,
-            "hair-drier" => Self::HairDrier,
-            "toothbrush" => Self::Toothbrush,
-            _ => Self::Unknown,
-        }
+        name.parse().unwrap_or(Self::Unknown)
     }
 }
 
@@ -229,4 +238,25 @@ pub fn string_to_object_classes(value: &str) -> Vec<ObjectClass> {
         .split(',')
         .map(|value| ObjectClass::from(value.trim()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ObjectClass;
+
+    #[test]
+    fn test_object_class_from_str_parses_kebab_case_and_rejects_invalid() {
+        assert_eq!("person".parse::<ObjectClass>(), Ok(ObjectClass::Person));
+        assert_eq!(
+            "potted-plant".parse::<ObjectClass>(),
+            Ok(ObjectClass::PottedPlant)
+        );
+        assert_eq!(
+            "POTTED PLANT".parse::<ObjectClass>(),
+            Ok(ObjectClass::PottedPlant)
+        );
+        assert_eq!("unknown".parse::<ObjectClass>(), Ok(ObjectClass::Unknown));
+        assert!("not-a-coco-class".parse::<ObjectClass>().is_err());
+        assert_eq!(ObjectClass::from("potted-plant"), ObjectClass::PottedPlant);
+    }
 }
