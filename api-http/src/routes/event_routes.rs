@@ -869,6 +869,8 @@ mod tests {
 
         assert!(index_html.contains("id=\"event-detail-dialog\""));
         assert!(index_html.contains("closedby=\"any\""));
+        assert!(index_html.contains("id=\"event-detail-canvas\""));
+        assert!(index_html.contains("id=\"event-detail-toggle-boxes-btn\""));
         assert!(index_html.contains("id=\"event-detail-objects\""));
         assert!(index_html.contains("id=\"event-detail-delete-btn\""));
         assert!(index_html.contains("id=\"event-detail-go-recording-btn\""));

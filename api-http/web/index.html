@@ -672,7 +672,10 @@
 
     <div class="dialog-content">
       <div class="event-detail-media">
-        <img id="event-detail-img" class="event-detail-img hidden" alt="Event snapshot">
+        <div class="canvas-image-wrapper">
+          <img id="event-detail-img" class="event-detail-img hidden" alt="Event snapshot">
+          <canvas id="event-detail-canvas" class="hidden" aria-hidden="true"></canvas>
+        </div>
         <div id="event-detail-img-placeholder" class="event-detail-img-placeholder hidden">No snapshot available</div>
       </div>
 
@@ -708,6 +711,10 @@
         <button type="button" id="event-detail-delete-btn" class="btn btn-danger">Delete</button>
       </div>
       <div class="dialog-footer-right">
+        <button type="button" id="event-detail-toggle-boxes-btn" class="btn btn-secondary hidden" aria-pressed="false" title="Toggle YOLO bounding boxes overlay">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="3"/></svg>
+          <span id="event-detail-toggle-boxes-label">Boxes: OFF</span>
+        </button>
         <button type="button" id="event-detail-go-recording-btn" class="btn btn-primary hidden" disabled>Go to Recording</button>
         <button type="button" id="event-detail-footer-close-btn" class="btn btn-secondary">Close</button>
       </div>

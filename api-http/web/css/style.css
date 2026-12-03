@@ -2249,6 +2249,7 @@ body.fullscreen-scroll-locked {
 }
 
 .event-detail-media {
+  position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
   background-color: #000000;
@@ -2260,14 +2261,24 @@ body.fullscreen-scroll-locked {
   margin-bottom: 1rem;
 }
 
-.event-detail-img {
+.event-detail-media .canvas-image-wrapper {
+  width: 100%;
+  height: 100%;
+}
+
+.event-detail-media .canvas-image-wrapper img,
+.event-detail-media .canvas-image-wrapper canvas {
   width: 100%;
   height: 100%;
   object-fit: contain;
-  display: block;
 }
 
 .event-detail-img-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-muted);
   font-size: 0.875rem;
   padding: 1rem;
@@ -2320,26 +2331,14 @@ body.fullscreen-scroll-locked {
   margin: 0;
   padding: 0;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  flex-wrap: wrap;
   gap: 0.5rem;
 }
 
 .event-detail-object-item {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  background-color: var(--bg-surface-elevated);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-}
-
-.event-detail-object-bbox {
-  font-size: 0.75rem;
-  color: var(--text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .event-detail-object-empty {

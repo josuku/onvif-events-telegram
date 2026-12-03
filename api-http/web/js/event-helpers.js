@@ -85,11 +85,26 @@ export function buildRecordingQueryTimestamp(dateVal, timeVal = '') {
   return `${datePart}T${normalizedTime}`;
 }
 
-export function formatBoundingBox(obj) {
-  if (!obj || typeof obj !== 'object') return '—';
-  const coords = [obj.x1, obj.y1, obj.x2, obj.y2];
-  if (coords.some((v) => typeof v !== 'number' || Number.isNaN(v))) {
-    return '—';
+export function extractObjectBbox(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  let coords = null;
+  if (Array.isArray(obj.bbox) && obj.bbox.length === 4) {
+    coords = obj.bbox;
+  } else if (obj.bbox && typeof obj.bbox === 'object') {
+    coords = [obj.bbox.x1, obj.bbox.y1, obj.bbox.x2, obj.bbox.y2];
+  } else {
+    coords = [obj.x1, obj.y1, obj.x2, obj.y2];
   }
+  if (coords.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+    return null;
+  }
+  const [x1, y1, x2, y2] = coords;
+  if (x2 <= x1 || y2 <= y1) return null;
+  return [x1, y1, x2, y2];
+}
+
+export function formatBoundingBox(obj) {
+  const coords = extractObjectBbox(obj);
+  if (!coords) return '—';
   return `[${coords.map((v) => Math.round(v)).join(', ')}]`;
 }

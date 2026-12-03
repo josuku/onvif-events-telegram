@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import {
   computeSummaryLookbackDays,
-  formatBoundingBox,
+  extractObjectBbox,
   isEventWithinRecordingSummary,
 } from '../event-helpers.js';
 
@@ -36,6 +36,7 @@ export class EventsComponent {
     this.camerasLoaded = false;
     this.objectClassesLoaded = false;
     this.deleting = false;
+    this.showDetailBoxes = false;
 
     this.gridEl = document.getElementById('events-grid');
     this.emptyEl = document.getElementById('events-empty');
@@ -68,6 +69,7 @@ export class EventsComponent {
     this.detailTitle = document.getElementById('event-detail-title');
     this.detailSubtitle = document.getElementById('event-detail-subtitle');
     this.detailImg = document.getElementById('event-detail-img');
+    this.detailCanvas = document.getElementById('event-detail-canvas');
     this.detailImgPlaceholder = document.getElementById('event-detail-img-placeholder');
     this.detailCamera = document.getElementById('event-detail-camera');
     this.detailType = document.getElementById('event-detail-type');
@@ -76,6 +78,8 @@ export class EventsComponent {
     this.detailObjects = document.getElementById('event-detail-objects');
     this.detailRecordingStatus = document.getElementById('event-detail-recording-status');
     this.detailDeleteBtn = document.getElementById('event-detail-delete-btn');
+    this.detailToggleBoxesBtn = document.getElementById('event-detail-toggle-boxes-btn');
+    this.detailToggleBoxesLabel = document.getElementById('event-detail-toggle-boxes-label');
     this.detailGoRecordingBtn = document.getElementById('event-detail-go-recording-btn');
     this.detailCloseBtn = document.getElementById('event-detail-close-btn');
     this.detailFooterCloseBtn = document.getElementById('event-detail-footer-close-btn');
@@ -147,6 +151,10 @@ export class EventsComponent {
       this.confirmDeleteActiveEvent();
     });
 
+    this.detailToggleBoxesBtn?.addEventListener('click', () => {
+      this.toggleDetailBoxes();
+    });
+
     this.detailGoRecordingBtn?.addEventListener('click', () => {
       this.goToRecordingForActiveEvent();
     });
@@ -154,8 +162,13 @@ export class EventsComponent {
     this.detailDialog?.addEventListener('close', () => {
       this.modalRequestSeq += 1;
       this.activeEvent = null;
+      this.showDetailBoxes = false;
+      this.syncDetailBoxesToggle();
+      this.clearDetailCanvas();
       this.detailDialog.returnValue = '';
       if (this.detailImg) {
+        this.detailImg.onload = null;
+        this.detailImg.onerror = null;
         this.detailImg.removeAttribute('src');
         this.detailImg.classList.add('hidden');
       }
@@ -572,19 +585,38 @@ export class EventsComponent {
       this.detailSize.textContent = this.formatBytes(ev.snapshot_size_bytes, '—');
     }
 
+    const objects = Array.isArray(ev.objects) ? ev.objects : [];
+    const hasDrawableBoxes =
+      Boolean(ev.has_snapshot) && objects.some((obj) => extractObjectBbox(obj) !== null);
+
+    this.showDetailBoxes = false;
+    this.clearDetailCanvas();
+    this.syncDetailBoxesToggle(hasDrawableBoxes);
+
     if (this.detailImg && this.detailImgPlaceholder) {
       if (ev.has_snapshot) {
         this.detailImgPlaceholder.classList.add('hidden');
         this.detailImg.classList.remove('hidden');
         this.detailImg.alt = `${ev.camera_name} ${eventTypeLabel} snapshot`;
+        this.detailImg.onload = () => {
+          if (this.modalRequestSeq !== seq) return;
+          if (this.showDetailBoxes) {
+            this.drawDetailBoxes();
+          }
+        };
         this.detailImg.onerror = () => {
           if (this.modalRequestSeq !== seq) return;
           this.detailImg.classList.add('hidden');
+          this.clearDetailCanvas();
+          this.showDetailBoxes = false;
+          this.syncDetailBoxesToggle(false);
           this.detailImgPlaceholder.textContent = 'Snapshot unavailable';
           this.detailImgPlaceholder.classList.remove('hidden');
         };
         this.detailImg.src = api.getEventSnapshotUrl(ev.id);
       } else {
+        this.detailImg.onload = null;
+        this.detailImg.onerror = null;
         this.detailImg.removeAttribute('src');
         this.detailImg.classList.add('hidden');
         this.detailImgPlaceholder.textContent = 'No snapshot stored';
@@ -592,7 +624,7 @@ export class EventsComponent {
       }
     }
 
-    this.renderModalObjects(Array.isArray(ev.objects) ? ev.objects : []);
+    this.renderModalObjects(objects);
 
     if (this.detailDeleteBtn) {
       this.detailDeleteBtn.disabled = false;
@@ -607,6 +639,86 @@ export class EventsComponent {
 
     this.detailDialog.showModal();
     this.checkRecordingAvailability(ev, seq);
+  }
+
+  syncDetailBoxesToggle(visible = false) {
+    if (!this.detailToggleBoxesBtn) return;
+    this.detailToggleBoxesBtn.classList.toggle('hidden', !visible);
+    this.detailToggleBoxesBtn.setAttribute('aria-pressed', this.showDetailBoxes ? 'true' : 'false');
+    this.detailToggleBoxesBtn.classList.toggle('btn-primary', this.showDetailBoxes);
+    this.detailToggleBoxesBtn.classList.toggle('btn-secondary', !this.showDetailBoxes);
+    if (this.detailToggleBoxesLabel) {
+      this.detailToggleBoxesLabel.textContent = this.showDetailBoxes ? 'Boxes: ON' : 'Boxes: OFF';
+    }
+  }
+
+  toggleDetailBoxes() {
+    const ev = this.activeEvent;
+    if (!ev || !ev.has_snapshot) return;
+    this.showDetailBoxes = !this.showDetailBoxes;
+    this.syncDetailBoxesToggle(true);
+    if (this.showDetailBoxes) {
+      this.drawDetailBoxes();
+    } else {
+      this.clearDetailCanvas();
+    }
+  }
+
+  drawDetailBoxes() {
+    const canvas = this.detailCanvas;
+    const img = this.detailImg;
+    const objects = Array.isArray(this.activeEvent?.objects) ? this.activeEvent.objects : [];
+    if (!canvas || !img || !this.showDetailBoxes) return;
+
+    const targetWidth = img.naturalWidth || 0;
+    const targetHeight = img.naturalHeight || 0;
+    if (targetWidth === 0 || targetHeight === 0) return;
+
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const obj of objects) {
+      const coords = extractObjectBbox(obj);
+      if (!coords) continue;
+      const [x1, y1, x2, y2] = coords;
+      const width = x2 - x1;
+      const height = y2 - y1;
+      const classLabel = obj.label ?? obj.class ?? 'object';
+
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = Math.max(3, Math.round(canvas.width / 400));
+      ctx.strokeRect(x1, y1, width, height);
+
+      const confidencePercent = Math.round((Number(obj.confidence) || 0) * 100);
+      const label = `${classLabel} ${confidencePercent}%`;
+      const fontSize = Math.max(14, Math.round(canvas.width / 50));
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      const textMetrics = ctx.measureText(label);
+      const padding = 6;
+      const bgWidth = textMetrics.width + padding * 2;
+      const bgHeight = fontSize + padding * 1.5;
+
+      ctx.fillStyle = 'rgba(22, 163, 74, 0.9)';
+      ctx.fillRect(x1, Math.max(0, y1 - bgHeight), bgWidth, bgHeight);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(label, x1 + padding, Math.max(fontSize, y1 - padding));
+    }
+
+    canvas.classList.remove('hidden');
+  }
+
+  clearDetailCanvas() {
+    const canvas = this.detailCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    canvas.classList.add('hidden');
   }
 
   renderModalObjects(objects) {
@@ -629,11 +741,7 @@ export class EventsComponent {
       const pct = Math.round((Number(obj.confidence) || 0) * 100);
       classSpan.textContent = `${obj.class} (${pct}%)`;
 
-      const bboxSpan = document.createElement('code');
-      bboxSpan.className = 'event-detail-object-bbox';
-      bboxSpan.textContent = `bbox ${formatBoundingBox(obj)}`;
-
-      li.append(classSpan, bboxSpan);
+      li.appendChild(classSpan);
       return li;
     });
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildRecordingQueryTimestamp,
   computeSummaryLookbackDays,
+  extractObjectBbox,
   formatBoundingBox,
   isEventWithinRecordingSummary,
   parseRecordingTimestamp,
@@ -90,4 +91,22 @@ test('formatBoundingBox formats object bbox coordinates cleanly', () => {
     '[10, 21, 200, 180]'
   );
   assert.equal(formatBoundingBox(null), '—');
+});
+
+test('extractObjectBbox normalizes flat, nested, and array bboxes and rejects invalid ones', () => {
+  assert.deepEqual(
+    extractObjectBbox({ class: 'person', confidence: 0.9, x1: 10, y1: 20, x2: 110, y2: 220 }),
+    [10, 20, 110, 220]
+  );
+  assert.deepEqual(
+    extractObjectBbox({ bbox: { x1: 5, y1: 15, x2: 55, y2: 95 } }),
+    [5, 15, 55, 95]
+  );
+  assert.deepEqual(
+    extractObjectBbox({ bbox: [1, 2, 30, 40] }),
+    [1, 2, 30, 40]
+  );
+  assert.equal(extractObjectBbox({ x1: 100, y1: 20, x2: 50, y2: 220 }), null);
+  assert.equal(extractObjectBbox({ x1: 10, y1: 20, x2: Number.NaN, y2: 50 }), null);
+  assert.equal(extractObjectBbox(null), null);
 });
