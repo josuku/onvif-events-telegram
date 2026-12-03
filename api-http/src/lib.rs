@@ -89,6 +89,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::stream_routes::get_camera_stream,
         crate::routes::event_routes::get_events,
         crate::routes::event_routes::get_event_snapshot,
+        crate::routes::event_routes::delete_event,
         crate::routes::config_routes::get_config,
         crate::routes::config_routes::reset_config,
         crate::routes::config_routes::get_available_detector_types,
@@ -215,6 +216,10 @@ pub fn create_router(state: AppState) -> Router {
         )
         // Event history routes
         .route("/api/v1/events", axum::routing::get(get_events))
+        .route(
+            "/api/v1/events/{id}",
+            axum::routing::delete(delete_event),
+        )
         .route(
             "/api/v1/events/{id}/snapshot",
             axum::routing::get(get_event_snapshot),

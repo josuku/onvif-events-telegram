@@ -296,6 +296,11 @@
         </div>
 
         <div class="filter-item">
+          <label for="recording-time-input">Time (optional)</label>
+          <input type="time" id="recording-time-input" class="form-input" step="1">
+        </div>
+
+        <div class="filter-item">
           <label for="recording-clip-input">Window (seconds)</label>
           <input type="number" id="recording-clip-input" class="form-input" min="5" max="3600" value="30">
         </div>
@@ -601,6 +606,62 @@
         <button type="submit" class="btn btn-primary btn-block">Log In</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Event Detail Modal -->
+  <dialog id="event-detail-dialog" class="app-dialog event-detail-dialog" closedby="any" aria-labelledby="event-detail-title">
+    <div class="dialog-header">
+      <div class="dialog-title-group">
+        <h2 id="event-detail-title">Event Details</h2>
+        <span id="event-detail-subtitle" class="dialog-subtitle"></span>
+      </div>
+      <button type="button" id="event-detail-close-btn" class="dialog-close-btn" aria-label="Close dialog" autofocus>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+
+    <div class="dialog-content">
+      <div class="event-detail-media">
+        <img id="event-detail-img" class="event-detail-img hidden" alt="Event snapshot">
+        <div id="event-detail-img-placeholder" class="event-detail-img-placeholder hidden">No snapshot available</div>
+      </div>
+
+      <dl class="event-detail-meta">
+        <div class="event-detail-meta-item">
+          <dt>Camera</dt>
+          <dd id="event-detail-camera">—</dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>Event Type</dt>
+          <dd><span id="event-detail-type" class="event-type-badge">Motion</span></dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>Local Time</dt>
+          <dd><time id="event-detail-timestamp">—</time></dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>Snapshot Size</dt>
+          <dd id="event-detail-size">—</dd>
+        </div>
+      </dl>
+
+      <section class="event-detail-objects-section" aria-labelledby="event-detail-objects-heading">
+        <h3 id="event-detail-objects-heading">Detected Objects</h3>
+        <ul id="event-detail-objects" class="event-detail-objects-list"></ul>
+      </section>
+
+      <p id="event-detail-recording-status" class="event-detail-recording-status text-muted" aria-live="polite"></p>
+    </div>
+
+    <div class="dialog-footer">
+      <div class="dialog-footer-left">
+        <button type="button" id="event-detail-delete-btn" class="btn btn-danger">Delete</button>
+      </div>
+      <div class="dialog-footer-right">
+        <button type="button" id="event-detail-go-recording-btn" class="btn btn-primary hidden" disabled>Go to Recording</button>
+        <button type="button" id="event-detail-footer-close-btn" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- Confirmation Dialog -->

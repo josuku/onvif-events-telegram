@@ -1,4 +1,9 @@
 import { api } from '../api.js';
+import {
+  buildRecordingQueryTimestamp,
+  toLocalDateKey,
+  toLocalTimeString,
+} from '../event-helpers.js';
 
 export class RecordingsComponent {
   constructor(app) {
@@ -7,6 +12,7 @@ export class RecordingsComponent {
 
     this.cameraSelect = document.getElementById('recording-camera-select');
     this.dateInput = document.getElementById('recording-date-input');
+    this.timeInput = document.getElementById('recording-time-input');
     this.clipInput = document.getElementById('recording-clip-input');
     this.summaryBanner = document.getElementById('recording-summary-container');
     this.tableBody = document.getElementById('recordings-table-body');
@@ -20,9 +26,8 @@ export class RecordingsComponent {
   }
 
   initEvents() {
-    // Set default date to today
-    const today = new Date().toISOString().split('T')[0];
-    this.dateInput.value = today;
+    // Set default date to today (local date)
+    this.dateInput.value = toLocalDateKey(new Date());
 
     // Presets row
     document.querySelectorAll('.preset-pill').forEach(btn => {
@@ -45,7 +50,7 @@ export class RecordingsComponent {
 
   async load(cameras = null) {
     try {
-      if (!cameras) {
+      if (!cameras || cameras.length === 0) {
         this.cameras = await api.getCameras();
       } else {
         this.cameras = cameras;
@@ -55,6 +60,31 @@ export class RecordingsComponent {
     } catch (err) {
       console.error('Failed to load recordings component:', err);
     }
+  }
+
+  async openForEvent(ev) {
+    if (!ev) return;
+    await this.load(this.app.camerasComp?.cameras);
+
+    if (
+      ev.camera_id !== undefined &&
+      ev.camera_id !== null &&
+      this.cameras.some((c) => String(c.id) === String(ev.camera_id))
+    ) {
+      this.cameraSelect.value = String(ev.camera_id);
+    }
+
+    const dateKey = toLocalDateKey(ev.timestamp);
+    if (dateKey && this.dateInput) {
+      this.dateInput.value = dateKey;
+    }
+
+    const timeVal = toLocalTimeString(ev.timestamp);
+    if (timeVal && this.timeInput) {
+      this.timeInput.value = timeVal;
+    }
+
+    await this.searchRecordings();
   }
 
   populateCameraSelect() {
@@ -83,7 +113,10 @@ export class RecordingsComponent {
       target.setDate(now.getDate() - 7);
     }
 
-    this.dateInput.value = target.toISOString().split('T')[0];
+    this.dateInput.value = toLocalDateKey(target);
+    if (this.timeInput) {
+      this.timeInput.value = '';
+    }
     this.searchRecordings();
   }
 
@@ -95,6 +128,7 @@ export class RecordingsComponent {
     }
 
     const dateVal = this.dateInput.value;
+    const queryDate = buildRecordingQueryTimestamp(dateVal, this.timeInput?.value);
     const clipSeconds = parseInt(this.clipInput.value, 10) || 30;
 
     this.tableBody.innerHTML = `
@@ -109,8 +143,8 @@ export class RecordingsComponent {
     `;
 
     try {
-      const recordings = await api.getRecordingsList(cameraId, dateVal, clipSeconds);
-      this.renderTable(recordings, cameraId, dateVal, clipSeconds);
+      const recordings = await api.getRecordingsList(cameraId, queryDate, clipSeconds);
+      this.renderTable(recordings, cameraId, queryDate, clipSeconds);
 
       // Also trigger a summary query in background to keep stats banner updated
       this.fetchSummary(false);

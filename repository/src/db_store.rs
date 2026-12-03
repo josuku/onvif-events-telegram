@@ -657,6 +657,24 @@ impl DbStore {
 
     pub fn get_event_by_id(&self, event_id: EventId) -> anyhow::Result<Option<StoredEvent>> {
         let connection = self.connection.lock().unwrap();
+        Self::fetch_event_by_id(&connection, event_id)
+    }
+
+    pub fn delete_event(&self, event_id: EventId) -> anyhow::Result<Option<StoredEvent>> {
+        let connection = self.connection.lock().unwrap();
+        let tx = connection.unchecked_transaction()?;
+        let Some(event) = Self::fetch_event_by_id(&tx, event_id)? else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM events WHERE id = ?1", rusqlite::params![event_id])?;
+        tx.commit()?;
+        Ok(Some(event))
+    }
+
+    fn fetch_event_by_id(
+        connection: &Connection,
+        event_id: EventId,
+    ) -> anyhow::Result<Option<StoredEvent>> {
         let event = connection
             .query_row(
                 "SELECT id, camera_id, camera_name, event_type, timestamp, snapshot_path, snapshot_size_bytes
@@ -667,14 +685,13 @@ impl DbStore {
             )
             .optional()?;
 
-        let Some(mut event) = event else {
+        let Some(event) = event else {
             return Ok(None);
         };
 
         let mut events = vec![event];
-        Self::attach_event_objects(&connection, &mut events)?;
-        event = events.pop().unwrap();
-        Ok(Some(event))
+        Self::attach_event_objects(connection, &mut events)?;
+        Ok(events.pop())
     }
 
     fn attach_event_objects(
@@ -1078,5 +1095,56 @@ mod tests {
             .unwrap();
         assert_eq!(combined_page.total, 1);
         assert_eq!(combined_page.events[0].id, e4.id);
+    }
+
+    #[test]
+    fn test_db_store_delete_event_removes_row_cascades_objects_and_returns_deleted_event() {
+        let store = DbStore::new_in_memory().unwrap();
+        let inserted = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 4,
+                camera_name: "Backyard [CH1]".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap(),
+                snapshot_path: Some("2026-12-03/4_123.jpg".to_string()),
+                snapshot_size_bytes: 512,
+                objects: vec![Object {
+                    class: ObjectClass::Person,
+                    confidence: 0.91,
+                    bbox: BoundingBox {
+                        x1: 1.0,
+                        y1: 2.0,
+                        x2: 3.0,
+                        y2: 4.0,
+                    },
+                }],
+            })
+            .unwrap();
+
+        let deleted = store
+            .delete_event(inserted.id)
+            .unwrap()
+            .expect("existing event should be returned on delete");
+        assert_eq!(deleted.id, inserted.id);
+        assert_eq!(
+            deleted.snapshot_path.as_deref(),
+            Some("2026-12-03/4_123.jpg")
+        );
+        assert_eq!(deleted.objects.len(), 1);
+        assert!(store.get_event_by_id(inserted.id).unwrap().is_none());
+
+        let conn = store.connection.lock().unwrap();
+        let child_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM event_objects WHERE event_id = ?1",
+                [inserted.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_count, 0);
+        drop(conn);
+
+        assert!(store.delete_event(inserted.id).unwrap().is_none());
+        assert!(store.delete_event(999_999).unwrap().is_none());
     }
 }

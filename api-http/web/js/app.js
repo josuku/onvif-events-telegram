@@ -71,7 +71,7 @@ class App {
     });
   }
 
-  switchTab(tabId, updateHash = true) {
+  switchTab(tabId, updateHash = true, options = {}) {
     const previousTab = this.currentTab;
     if (updateHash) {
       window.location.hash = `#${tabId}`;
@@ -95,6 +95,10 @@ class App {
       panel.classList.toggle('active', match);
     });
 
+    if (options.skipAutoLoad) {
+      return;
+    }
+
     // Lazy load data for selected tab
     if (tabId === 'cameras') {
       this.camerasComp.loadCameras();
@@ -107,6 +111,11 @@ class App {
     } else if (tabId === 'settings') {
       this.settingsComp.load();
     }
+  }
+
+  async openRecordingsForEvent(event) {
+    this.switchTab('recordings', true, { skipAutoLoad: true });
+    await this.recordingsComp.openForEvent(event);
   }
 
   // --- Authentication ---
