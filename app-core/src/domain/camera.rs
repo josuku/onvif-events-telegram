@@ -35,12 +35,38 @@ impl std::str::FromStr for SnapshotMethod {
     }
 }
 
-#[derive(Clone, Debug, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum CameraEventType {
     Motion,
     Tamper,
     ManualDetection,
 }
+
+impl CameraEventType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CameraEventType::Motion => "motion",
+            CameraEventType::Tamper => "tamper",
+            CameraEventType::ManualDetection => "manual_detection",
+        }
+    }
+}
+
+impl std::str::FromStr for CameraEventType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "motion" => Ok(CameraEventType::Motion),
+            "tamper" => Ok(CameraEventType::Tamper),
+            "manual_detection" | "manual detection" => Ok(CameraEventType::ManualDetection),
+            other => Err(format!("unknown camera event type: {other}")),
+        }
+    }
+}
+
 impl fmt::Display for CameraEventType {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {

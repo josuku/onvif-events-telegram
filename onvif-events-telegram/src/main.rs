@@ -36,6 +36,11 @@ async fn main() {
 
     let repo_store = Arc::new(DbStore::new());
     repo_store.create_tables();
+    let event_service = Arc::new(app_services::EventService::new(
+        repo_store.clone(),
+        &config.events.snapshots_dir,
+    ));
+    let event_persister = app_services::EventPersister::new(&event_bus, event_service.clone());
     let repository = Arc::new(MemoryRepository::new(config.bot_config, repo_store));
     repository
         .load_from_store()
@@ -89,6 +94,7 @@ async fn main() {
         media_service: media_service.clone(),
         config_service: config_service.clone(),
         stream_manager,
+        event_service,
     };
 
     let http_config = config.http.clone();
@@ -96,6 +102,7 @@ async fn main() {
     select! {
         _ = start_bot(telegram_bot) => (),
         _ = start_http_server(http_state, http_config) => (),
+        _ = start_event_persister(event_persister) => (),
         _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone()) => (),
         _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector) => (),
         _ = renew_subscriptions(repository.clone()) => (),
@@ -123,6 +130,12 @@ async fn start_http_server(
         error!("HTTP API server error: {}", err);
         std::future::pending::<()>().await;
     }
+}
+
+async fn start_event_persister(persister: app_services::EventPersister) {
+    persister.run().await;
+    error!("EventPersister stopped unexpectedly; keeping branch pending");
+    std::future::pending::<()>().await;
 }
 
 fn read_config() -> AppConfig {
@@ -224,5 +237,18 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         signal::ctrl_c().await.expect("Failed to listen for Ctrl+C");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_config_yaml_example_parses_into_app_config() {
+        let raw = include_str!("../../config.yaml.example");
+        let cfg: AppConfig =
+            serde_yaml::from_str(raw).expect("config.yaml.example should parse as AppConfig");
+        assert_eq!(cfg.events.snapshots_dir, "./data/snapshots");
     }
 }

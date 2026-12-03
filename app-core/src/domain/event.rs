@@ -1,0 +1,95 @@
+use crate::{
+    CameraId, EventId,
+    domain::{camera::CameraEventType, object::Object},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Persisted camera detection event record stored in SQLite and exposed by services.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StoredEvent {
+    pub id: EventId,
+    pub camera_id: CameraId,
+    pub camera_name: String,
+    pub event_type: CameraEventType,
+    pub timestamp: DateTime<Utc>,
+    pub snapshot_path: Option<String>,
+    pub snapshot_size_bytes: u64,
+    pub objects: Vec<Object>,
+}
+
+/// New camera detection event payload prior to database insertion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewStoredEvent {
+    pub camera_id: CameraId,
+    pub camera_name: String,
+    pub event_type: CameraEventType,
+    pub timestamp: DateTime<Utc>,
+    pub snapshot_path: Option<String>,
+    pub snapshot_size_bytes: u64,
+    pub objects: Vec<Object>,
+}
+
+/// Paginated slice of stored events returned by repository and service queries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EventPage {
+    pub events: Vec<StoredEvent>,
+    pub total: u64,
+    pub page: u32,
+    pub limit: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::domain::{
+        camera::CameraEventType,
+        event::StoredEvent,
+        object::{BoundingBox, Object, ObjectClass},
+    };
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn test_stored_event_round_trips_with_objects_and_event_type() {
+        let ts = Utc.with_ymd_and_hms(2026, 12, 3, 20, 15, 27).unwrap();
+        let event = StoredEvent {
+            id: 42,
+            camera_id: 7,
+            camera_name: "Front [CH2]".to_string(),
+            event_type: CameraEventType::ManualDetection,
+            timestamp: ts,
+            snapshot_path: Some("2026-12-03/7_1.jpg".to_string()),
+            snapshot_size_bytes: 12345,
+            objects: vec![Object {
+                class: ObjectClass::Person,
+                confidence: 0.91,
+                bbox: BoundingBox {
+                    x1: 10.0,
+                    y1: 20.0,
+                    x2: 110.0,
+                    y2: 220.0,
+                },
+            }],
+        };
+
+        let json = serde_json::to_string(&event).expect("StoredEvent should serialize");
+        let parsed: StoredEvent =
+            serde_json::from_str(&json).expect("StoredEvent should deserialize");
+        assert_eq!(parsed, event);
+        assert_eq!(
+            "manual_detection".parse::<CameraEventType>().unwrap(),
+            CameraEventType::ManualDetection
+        );
+        assert_eq!(
+            "Manual Detection".parse::<CameraEventType>().unwrap(),
+            CameraEventType::ManualDetection
+        );
+        assert_eq!(CameraEventType::Motion.as_str(), "motion");
+        assert_eq!(CameraEventType::Tamper.as_str(), "tamper");
+        assert_eq!(
+            CameraEventType::ManualDetection.as_str(),
+            "manual_detection"
+        );
+    }
+}

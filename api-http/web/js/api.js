@@ -171,6 +171,24 @@ class ApiClient {
     return `/api/v1/cameras/${id}/recordings/download?${params.toString()}`;
   }
 
+  // --- Events APIs ---
+  async getEvents(page = 1, limit = 24) {
+    const params = new URLSearchParams({
+      page: String(page),
+      limit: String(limit),
+    });
+    return await this.request(`/api/v1/events?${params.toString()}`);
+  }
+
+  getEventSnapshotUrl(id) {
+    const token = this.getToken();
+    if (!token) {
+      return `/api/v1/events/${id}/snapshot`;
+    }
+    const params = new URLSearchParams({ token });
+    return `/api/v1/events/${id}/snapshot?${params.toString()}`;
+  }
+
   // --- Configuration APIs ---
   async getConfig() {
     return await this.request('/api/v1/config');

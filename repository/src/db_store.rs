@@ -1,13 +1,17 @@
 use anyhow::bail;
 use app_core::{
-    CameraId, ChatId, SubscriptionId,
+    CameraId, ChatId, EventId, SubscriptionId,
     domain::{
-        camera::CameraConnectionData,
+        camera::{CameraConnectionData, CameraEventType},
         config::{BotConfig, DetectorConfig, ManualDetectionConfig},
-        object::{object_classes_to_string, string_to_object_classes},
+        event::{EventPage, NewStoredEvent, StoredEvent},
+        object::{BoundingBox, Object, ObjectClass, object_classes_to_string, string_to_object_classes},
     },
 };
-use rusqlite::Connection;
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use tracing::{error, info};
 
@@ -42,17 +46,35 @@ impl Default for DbStore {
 
 impl DbStore {
     pub fn new() -> Self {
+        let connection = Connection::open("./repo_store.db").unwrap();
+        Self::configure_connection(&connection).unwrap();
         Self {
-            connection: Mutex::new(Connection::open("./repo_store.db").unwrap()),
+            connection: Mutex::new(connection),
         }
     }
 
-    pub fn new_in_memory() -> rusqlite::Result<Self> {
+    pub fn new_at_path(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let connection = Connection::open(path)?;
+        Self::configure_connection(&connection)?;
         let store = Self {
-            connection: Mutex::new(Connection::open_in_memory()?),
+            connection: Mutex::new(connection),
         };
         store.create_tables();
         Ok(store)
+    }
+
+    pub fn new_in_memory() -> rusqlite::Result<Self> {
+        let connection = Connection::open_in_memory()?;
+        Self::configure_connection(&connection)?;
+        let store = Self {
+            connection: Mutex::new(connection),
+        };
+        store.create_tables();
+        Ok(store)
+    }
+
+    fn configure_connection(connection: &Connection) -> rusqlite::Result<()> {
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
     }
 
     pub fn create_tables(&self) {
@@ -133,6 +155,38 @@ impl DbStore {
             "ALTER TABLE settings ADD COLUMN manual_detection_types TEXT NOT NULL DEFAULT ''",
             (),
         );
+
+        connection
+            .execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    camera_id INTEGER NOT NULL,
+                    camera_name TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    snapshot_path TEXT NULL,
+                    snapshot_size_bytes INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS event_objects (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id INTEGER NOT NULL,
+                    object_class TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    x1 REAL NOT NULL,
+                    y1 REAL NOT NULL,
+                    x2 REAL NOT NULL,
+                    y2 REAL NOT NULL,
+                    FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_events_camera_timestamp ON events(camera_id, timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_events_type_timestamp ON events(event_type, timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_event_objects_class_event ON event_objects(object_class, event_id);
+                CREATE INDEX IF NOT EXISTS idx_event_objects_event_id ON event_objects(event_id);
+                ",
+            )
+            .unwrap();
     }
 
     pub fn get_cameras(&self) -> anyhow::Result<Vec<DbCamera>> {
@@ -465,5 +519,339 @@ impl DbStore {
         connection
             .execute("DELETE FROM settings WHERE id = 1", [])
             .unwrap();
+    }
+
+    pub fn insert_event(&self, event: &NewStoredEvent) -> anyhow::Result<StoredEvent> {
+        let connection = self.connection.lock().unwrap();
+        let tx = connection.unchecked_transaction()?;
+        let ts_str = event.timestamp.to_rfc3339_opts(SecondsFormat::Micros, true);
+
+        tx.execute(
+            "INSERT INTO events (camera_id, camera_name, event_type, timestamp, snapshot_path, snapshot_size_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                event.camera_id,
+                &event.camera_name,
+                event.event_type.as_str(),
+                &ts_str,
+                event.snapshot_path.as_deref(),
+                event.snapshot_size_bytes as i64,
+            ],
+        )?;
+        let event_id = tx.last_insert_rowid();
+
+        if !event.objects.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO event_objects (event_id, object_class, confidence, x1, y1, x2, y2)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for obj in &event.objects {
+                stmt.execute(rusqlite::params![
+                    event_id,
+                    obj.class.to_string(),
+                    obj.confidence,
+                    obj.bbox.x1,
+                    obj.bbox.y1,
+                    obj.bbox.x2,
+                    obj.bbox.y2,
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+
+        Ok(StoredEvent {
+            id: event_id,
+            camera_id: event.camera_id,
+            camera_name: event.camera_name.clone(),
+            event_type: event.event_type,
+            timestamp: event.timestamp,
+            snapshot_path: event.snapshot_path.clone(),
+            snapshot_size_bytes: event.snapshot_size_bytes,
+            objects: event.objects.clone(),
+        })
+    }
+
+    pub fn get_events_paginated(&self, page: u32, limit: u32) -> anyhow::Result<EventPage> {
+        let page = page.max(1);
+        let limit = limit.clamp(1, 100);
+        let offset = (page - 1) as i64 * limit as i64;
+
+        let connection = self.connection.lock().unwrap();
+        let total: i64 = connection.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?;
+
+        let mut stmt = connection.prepare(
+            "SELECT id, camera_id, camera_name, event_type, timestamp, snapshot_path, snapshot_size_bytes
+             FROM events
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+
+        let rows = stmt.query_map(rusqlite::params![limit as i64, offset], map_event_row)?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+
+        Self::attach_event_objects(&connection, &mut events)?;
+
+        Ok(EventPage {
+            events,
+            total: total.max(0) as u64,
+            page,
+            limit,
+        })
+    }
+
+    pub fn get_event_by_id(&self, event_id: EventId) -> anyhow::Result<Option<StoredEvent>> {
+        let connection = self.connection.lock().unwrap();
+        let event = connection
+            .query_row(
+                "SELECT id, camera_id, camera_name, event_type, timestamp, snapshot_path, snapshot_size_bytes
+                 FROM events
+                 WHERE id = ?1",
+                rusqlite::params![event_id],
+                map_event_row,
+            )
+            .optional()?;
+
+        let Some(mut event) = event else {
+            return Ok(None);
+        };
+
+        let mut events = vec![event];
+        Self::attach_event_objects(&connection, &mut events)?;
+        event = events.pop().unwrap();
+        Ok(Some(event))
+    }
+
+    fn attach_event_objects(
+        connection: &Connection,
+        events: &mut [StoredEvent],
+    ) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+
+        let placeholders = vec!["?"; events.len()].join(", ");
+        let sql = format!(
+            "SELECT event_id, object_class, confidence, x1, y1, x2, y2
+             FROM event_objects
+             WHERE event_id IN ({placeholders})
+             ORDER BY id ASC"
+        );
+        let mut stmt = connection.prepare(&sql)?;
+        let params: Vec<rusqlite::types::Value> = events
+            .iter()
+            .map(|e| rusqlite::types::Value::Integer(e.id))
+            .collect();
+
+        let mut by_event: HashMap<EventId, Vec<Object>> = HashMap::new();
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let event_id: EventId = row.get(0)?;
+            let class_str: String = row.get(1)?;
+            let confidence: f32 = row.get(2)?;
+            let x1: f32 = row.get(3)?;
+            let y1: f32 = row.get(4)?;
+            let x2: f32 = row.get(5)?;
+            let y2: f32 = row.get(6)?;
+            Ok((
+                event_id,
+                Object {
+                    class: ObjectClass::from(class_str.as_str()),
+                    confidence,
+                    bbox: BoundingBox { x1, y1, x2, y2 },
+                },
+            ))
+        })?;
+
+        for row in rows {
+            let (event_id, obj) = row?;
+            by_event.entry(event_id).or_default().push(obj);
+        }
+
+        for event in events {
+            if let Some(objs) = by_event.remove(&event.id) {
+                event.objects = objs;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn map_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredEvent> {
+    let id: EventId = row.get("id")?;
+    let camera_id: CameraId = row.get("camera_id")?;
+    let camera_name: String = row.get("camera_name")?;
+    let event_type_raw: String = row.get("event_type")?;
+    let timestamp_raw: String = row.get("timestamp")?;
+    let snapshot_path: Option<String> = row.get("snapshot_path")?;
+    let snapshot_size_bytes: i64 = row.get("snapshot_size_bytes")?;
+
+    let event_type = event_type_raw
+        .parse::<CameraEventType>()
+        .unwrap_or(CameraEventType::Motion);
+    let timestamp = DateTime::parse_from_rfc3339(&timestamp_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+    Ok(StoredEvent {
+        id,
+        camera_id,
+        camera_name,
+        event_type,
+        timestamp,
+        snapshot_path,
+        snapshot_size_bytes: snapshot_size_bytes.max(0) as u64,
+        objects: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_core::domain::{
+        camera::CameraEventType,
+        event::NewStoredEvent,
+        object::{BoundingBox, Object, ObjectClass},
+    };
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn test_db_store_inserts_and_paginates_events_newest_first_with_objects() {
+        let store = DbStore::new_in_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 3, 10, 5, 0).unwrap();
+        let t3 = Utc.with_ymd_and_hms(2026, 12, 3, 10, 10, 0).unwrap();
+
+        let e1 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 1,
+                camera_name: "Front".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: t1,
+                snapshot_path: Some("2026-12-03/1_1.jpg".to_string()),
+                snapshot_size_bytes: 100,
+                objects: vec![],
+            })
+            .unwrap();
+
+        let e2 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 2,
+                camera_name: "NVR [CH2]".to_string(),
+                event_type: CameraEventType::ManualDetection,
+                timestamp: t2,
+                snapshot_path: Some("2026-12-03/2_2.jpg".to_string()),
+                snapshot_size_bytes: 2048,
+                objects: vec![Object {
+                    class: ObjectClass::Person,
+                    confidence: 0.93,
+                    bbox: BoundingBox {
+                        x1: 1.0,
+                        y1: 2.0,
+                        x2: 30.0,
+                        y2: 40.0,
+                    },
+                }],
+            })
+            .unwrap();
+
+        let e3 = store
+            .insert_event(&NewStoredEvent {
+                camera_id: 1,
+                camera_name: "Front".to_string(),
+                event_type: CameraEventType::Tamper,
+                timestamp: t3,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![],
+            })
+            .unwrap();
+
+        let page1 = store.get_events_paginated(1, 2).unwrap();
+        assert_eq!(page1.total, 3);
+        assert_eq!(page1.page, 1);
+        assert_eq!(page1.limit, 2);
+        assert_eq!(page1.events.len(), 2);
+        assert_eq!(page1.events[0].id, e3.id);
+        assert_eq!(page1.events[0].event_type, CameraEventType::Tamper);
+        assert_eq!(page1.events[1].id, e2.id);
+        assert_eq!(page1.events[1].camera_name, "NVR [CH2]");
+        assert_eq!(page1.events[1].objects.len(), 1);
+        assert_eq!(page1.events[1].objects[0].class, ObjectClass::Person);
+
+        let page2 = store.get_events_paginated(2, 2).unwrap();
+        assert_eq!(page2.events.len(), 1);
+        assert_eq!(page2.events[0].id, e1.id);
+
+        let fetched = store.get_event_by_id(e2.id).unwrap().unwrap();
+        assert_eq!(fetched.snapshot_path.as_deref(), Some("2026-12-03/2_2.jpg"));
+        assert_eq!(fetched.snapshot_size_bytes, 2048);
+    }
+
+    #[test]
+    fn test_db_store_enables_wal_on_file_and_foreign_key_cascade() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_db_wal_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("test.db");
+
+        {
+            let store = DbStore::new_at_path(&db_path).unwrap();
+            let conn = store.connection.lock().unwrap();
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+                .unwrap();
+            let foreign_keys: i64 = conn
+                .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            assert_eq!(foreign_keys, 1);
+            drop(conn);
+
+            let inserted = store
+                .insert_event(&NewStoredEvent {
+                    camera_id: 1,
+                    camera_name: "Front".to_string(),
+                    event_type: CameraEventType::Motion,
+                    timestamp: Utc::now(),
+                    snapshot_path: None,
+                    snapshot_size_bytes: 0,
+                    objects: vec![Object {
+                        class: ObjectClass::Car,
+                        confidence: 0.85,
+                        bbox: BoundingBox {
+                            x1: 0.0,
+                            y1: 0.0,
+                            x2: 10.0,
+                            y2: 10.0,
+                        },
+                    }],
+                })
+                .unwrap();
+
+            let conn = store.connection.lock().unwrap();
+            conn.execute("DELETE FROM events WHERE id = ?1", [inserted.id])
+                .unwrap();
+            let child_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM event_objects WHERE event_id = ?1",
+                    [inserted.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(child_count, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

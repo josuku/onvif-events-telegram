@@ -6,8 +6,28 @@ pub struct AppConfig {
     pub telegram: TelegramConfig,
     #[serde(default)]
     pub http: HttpConfig,
+    #[serde(default)]
+    pub events: EventsConfig,
     #[serde(rename = "default_config")]
     pub bot_config: BotConfig,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct EventsConfig {
+    #[serde(default = "default_snapshots_dir")]
+    pub snapshots_dir: String,
+}
+
+fn default_snapshots_dir() -> String {
+    "./data/snapshots".to_string()
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            snapshots_dir: default_snapshots_dir(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -201,6 +221,7 @@ mod tests {
                 },
                 streaming: StreamingConfig::default(),
             },
+            events: EventsConfig::default(),
             bot_config: BotConfig {
                 polling_seconds: 1,
                 between_seconds: 600,
@@ -281,5 +302,60 @@ mod tests {
         assert_eq!(streaming.hd.fps, 10);
         assert_eq!(streaming.hd.jpeg_quality, 3);
         assert_eq!(streaming.live_yolo_interval_ms, 2000);
+    }
+
+    #[test]
+    fn test_app_config_deserializes_without_events_uses_default_snapshots_dir() {
+        let json = r#"{
+            "telegram": {
+                "bot_token": "tok",
+                "user_ids": ["1"]
+            },
+            "default_config": {
+                "polling_seconds": 1,
+                "between_seconds": 600,
+                "send_errors": true,
+                "auto_renewal": false,
+                "recording_clip": 10,
+                "detector": {
+                    "enable": false,
+                    "min_confidence": 0.5,
+                    "types": []
+                }
+            }
+        }"#;
+
+        let cfg: AppConfig =
+            serde_json::from_str(json).expect("AppConfig should deserialize without events section");
+        assert_eq!(cfg.events.snapshots_dir, "./data/snapshots");
+    }
+
+    #[test]
+    fn test_app_config_deserializes_explicit_events_snapshots_dir() {
+        let json = r#"{
+            "telegram": {
+                "bot_token": "tok",
+                "user_ids": ["1"]
+            },
+            "events": {
+                "snapshots_dir": "/var/lib/oet/snapshots"
+            },
+            "default_config": {
+                "polling_seconds": 1,
+                "between_seconds": 600,
+                "send_errors": true,
+                "auto_renewal": false,
+                "recording_clip": 10,
+                "detector": {
+                    "enable": false,
+                    "min_confidence": 0.5,
+                    "types": []
+                }
+            }
+        }"#;
+
+        let cfg: AppConfig =
+            serde_json::from_str(json).expect("AppConfig should deserialize explicit events");
+        assert_eq!(cfg.events.snapshots_dir, "/var/lib/oet/snapshots");
     }
 }

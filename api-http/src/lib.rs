@@ -2,7 +2,8 @@ use crate::{
     auth_middleware::auth_middleware,
     dto::*,
     routes::{
-        auth_routes::*, camera_routes::*, config_routes::*, media_routes::*, stream_routes::*,
+        auth_routes::*, camera_routes::*, config_routes::*, event_routes::*, media_routes::*,
+        stream_routes::*,
     },
     state::AppState,
 };
@@ -86,6 +87,8 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::media_routes::get_recording_list,
         crate::routes::media_routes::download_recording,
         crate::routes::stream_routes::get_camera_stream,
+        crate::routes::event_routes::get_events,
+        crate::routes::event_routes::get_event_snapshot,
         crate::routes::config_routes::get_config,
         crate::routes::config_routes::reset_config,
         crate::routes::config_routes::get_available_detector_types,
@@ -107,6 +110,8 @@ impl utoipa::Modify for SecurityAddon {
             SetMultiChannelDetectionRequest,
             DetectedObjectResponse,
             DetectionResponse,
+            EventResponse,
+            EventListResponse,
             Recording,
             RecordingSummary,
             UpdateDetectorConfigRequest,
@@ -123,6 +128,7 @@ impl utoipa::Modify for SecurityAddon {
         (name = "Auth", description = "Authentication and session management"),
         (name = "Cameras", description = "Camera management endpoints"),
         (name = "Media", description = "Snapshots and YOLO detection endpoints"),
+        (name = "Events", description = "Persisted camera detection event history"),
         (name = "Config", description = "Application and detector configuration")
     ),
     modifiers(&SecurityAddon),
@@ -205,6 +211,12 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/v1/cameras/{id}/stream",
             axum::routing::get(get_camera_stream),
+        )
+        // Event history routes
+        .route("/api/v1/events", axum::routing::get(get_events))
+        .route(
+            "/api/v1/events/{id}/snapshot",
+            axum::routing::get(get_event_snapshot),
         )
         // Config routes
         .route("/api/v1/config", axum::routing::get(get_config))

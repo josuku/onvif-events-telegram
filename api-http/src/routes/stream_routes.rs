@@ -546,6 +546,10 @@ mod tests {
 
     async fn build_test_state(auth_enabled: bool) -> (AppState, Arc<MockFrameSourceFactory>) {
         let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let event_service = Arc::new(app_services::EventService::new(
+            store.clone(),
+            std::env::temp_dir().join("oet_stream_test_snapshots"),
+        ));
         let repo = Arc::new(MemoryRepository::new(
             BotConfig {
                 polling_seconds: 1,
@@ -615,6 +619,7 @@ mod tests {
             media_service: Arc::new(MediaService::new(repo.clone(), detector)),
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
+            event_service,
         };
         (state, factory)
     }
@@ -794,6 +799,10 @@ mod tests {
     #[tokio::test]
     async fn test_ws_stream_emits_error_status_when_rtsp_lookup_fails_without_secret_leak() {
         let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let event_service = Arc::new(app_services::EventService::new(
+            store.clone(),
+            std::env::temp_dir().join("oet_stream_test_snapshots"),
+        ));
         let repo = Arc::new(MemoryRepository::new(
             BotConfig {
                 polling_seconds: 1,
@@ -865,6 +874,7 @@ mod tests {
             media_service: Arc::new(MediaService::new(repo.clone(), detector)),
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
+            event_service,
         };
 
         let app = create_router(state);
@@ -1183,6 +1193,10 @@ mod tests {
         frame: Bytes,
     ) -> AppState {
         let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let event_service = Arc::new(app_services::EventService::new(
+            store.clone(),
+            std::env::temp_dir().join("oet_stream_test_snapshots"),
+        ));
         let repo = Arc::new(MemoryRepository::new(bot_config, store));
         repo.add_camera(CameraData {
             id: 7,
@@ -1236,6 +1250,7 @@ mod tests {
             media_service: Arc::new(MediaService::new(repo.clone(), detector)),
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
+            event_service,
         }
     }
 

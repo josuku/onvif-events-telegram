@@ -1,4 +1,5 @@
-use app_core::domain::object::ObjectClass;
+use app_core::domain::{event::StoredEvent, object::ObjectClass};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -231,4 +232,57 @@ impl From<app_services::StreamStatusEvent> for WsServerEvent {
             message: event.message,
         }
     }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct EventsQuery {
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct EventResponse {
+    pub id: i64,
+    pub camera_id: i64,
+    pub camera_name: String,
+    pub event_type: String,
+    pub timestamp: DateTime<Utc>,
+    pub has_snapshot: bool,
+    pub snapshot_size_bytes: u64,
+    pub objects: Vec<DetectedObjectResponse>,
+}
+
+impl From<StoredEvent> for EventResponse {
+    fn from(event: StoredEvent) -> Self {
+        Self {
+            id: event.id,
+            camera_id: event.camera_id,
+            camera_name: event.camera_name,
+            event_type: event.event_type.as_str().to_string(),
+            timestamp: event.timestamp,
+            has_snapshot: event.snapshot_path.is_some(),
+            snapshot_size_bytes: event.snapshot_size_bytes,
+            objects: event
+                .objects
+                .into_iter()
+                .map(|obj| DetectedObjectResponse {
+                    class: obj.class.to_string(),
+                    confidence: obj.confidence,
+                    x1: obj.bbox.x1,
+                    y1: obj.bbox.y1,
+                    x2: obj.bbox.x2,
+                    y2: obj.bbox.y2,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct EventListResponse {
+    pub events: Vec<EventResponse>,
+    pub total: u64,
+    pub page: u32,
+    pub limit: u32,
+    pub total_pages: u32,
 }

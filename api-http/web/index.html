@@ -29,6 +29,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
         <span>Cameras</span>
       </button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-tab="events">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+        <span>Events</span>
+      </button>
       <button class="nav-tab" role="tab" aria-selected="false" data-tab="detector">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 4.24 4.24"/><path d="m14.83 9.17 4.24-4.24"/><path d="m14.83 14.83 4.24 4.24"/><path d="m9.17 14.83-4.24 4.24"/></svg>
         <span>YOLO Detector</span>
@@ -100,7 +104,38 @@
       </div>
     </section>
 
-    <!-- Tab 2: YOLO Detector Settings -->
+    <!-- Tab 2: Persisted Events History -->
+    <section id="tab-events" class="tab-panel" role="tabpanel" aria-labelledby="Events">
+      <div class="panel-header">
+        <div>
+          <h1 class="panel-title">Events History</h1>
+          <p class="panel-subtitle">Chronological camera detection history with snapshots and detected objects.</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="refresh-events-btn" class="btn btn-secondary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="events-grid" class="events-grid">
+        <!-- Rendered via JS -->
+      </div>
+      <div id="events-empty" class="empty-state hidden">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+        <h2>No events recorded yet</h2>
+        <p>Motion, tamper, and manual YOLO detection events will appear here automatically.</p>
+      </div>
+
+      <nav id="events-pagination" class="pagination-bar hidden" aria-label="Events pagination">
+        <button type="button" id="events-prev-btn" class="btn btn-secondary btn-sm">Previous</button>
+        <span id="events-page-info" class="pagination-info">Page 1 of 1</span>
+        <button type="button" id="events-next-btn" class="btn btn-secondary btn-sm">Next</button>
+      </nav>
+    </section>
+
+    <!-- Tab 3: YOLO Detector Settings -->
     <section id="tab-detector" class="tab-panel" role="tabpanel" aria-labelledby="YOLO Detector">
       <div class="panel-header">
         <div>

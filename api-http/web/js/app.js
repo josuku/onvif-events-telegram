@@ -1,6 +1,7 @@
 import { api } from './api.js';
 import { CamerasComponent } from './components/cameras.js';
 import { DetectorComponent } from './components/detector.js';
+import { EventsComponent } from './components/events.js';
 import { RecordingsComponent } from './components/recordings.js';
 import { SettingsComponent } from './components/settings.js';
 
@@ -11,6 +12,7 @@ class App {
 
     // Components
     this.camerasComp = new CamerasComponent(this);
+    this.eventsComp = new EventsComponent(this);
     this.detectorComp = new DetectorComponent(this);
     this.recordingsComp = new RecordingsComponent(this);
     this.settingsComp = new SettingsComponent(this);
@@ -53,7 +55,7 @@ class App {
 
     window.addEventListener('hashchange', () => {
       const hash = window.location.hash.replace('#', '');
-      if (hash && ['cameras', 'detector', 'recordings', 'settings'].includes(hash)) {
+      if (hash && ['cameras', 'events', 'detector', 'recordings', 'settings'].includes(hash)) {
         this.switchTab(hash, false);
       }
     });
@@ -96,6 +98,8 @@ class App {
     // Lazy load data for selected tab
     if (tabId === 'cameras') {
       this.camerasComp.loadCameras();
+    } else if (tabId === 'events') {
+      this.eventsComp.load();
     } else if (tabId === 'detector') {
       this.detectorComp.load();
     } else if (tabId === 'recordings') {
