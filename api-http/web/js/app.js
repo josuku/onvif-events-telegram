@@ -68,6 +68,7 @@ class App {
 
     window.addEventListener('beforeunload', () => {
       this.camerasComp.handleBeforeUnload();
+      this.recordingsComp.handleTabLeave();
     });
   }
 
@@ -80,6 +81,9 @@ class App {
 
     if (previousTab === 'cameras' && tabId !== 'cameras') {
       this.camerasComp.handleTabLeave();
+    }
+    if (previousTab === 'recordings' && tabId !== 'recordings') {
+      this.recordingsComp.handleTabLeave();
     }
 
     // Update tab buttons

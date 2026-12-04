@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use app_core::domain::camera::{Recording, RecordingSummary};
+use app_core::domain::camera::{Recording, RecordingSegment, RecordingSummary};
 use app_core::traits::api_camera_client::ApiCameraClient;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, Local, Utc};
@@ -76,18 +76,70 @@ impl HikvisionIsapiApiCameraClient {
         query_start: DateTime<Utc>,
         query_end: DateTime<Utc>,
     ) -> Result<Vec<SearchMatchItem>> {
+        self.search_all_matches_filtered(query_start, query_end, true)
+            .await
+    }
+
+    async fn search_with_broad_fallback(
+        &self,
+        query_start: DateTime<Utc>,
+        query_end: DateTime<Utc>,
+    ) -> Result<Vec<SearchMatchItem>> {
+        match self
+            .search_all_matches_filtered(query_start, query_end, false)
+            .await
+        {
+            Ok(items) if !items.is_empty() => Ok(items),
+            Ok(empty) => {
+                tracing::debug!(
+                    "ISAPI broad search returned 0 items for {}; falling back to VideoMotion filter",
+                    self.host
+                );
+                match self
+                    .search_all_matches_filtered(query_start, query_end, true)
+                    .await
+                {
+                    Ok(filtered) => Ok(filtered),
+                    Err(err) => {
+                        tracing::debug!(
+                            "ISAPI VideoMotion fallback failed after empty broad search ({}); returning empty",
+                            err
+                        );
+                        Ok(empty)
+                    }
+                }
+            }
+            Err(broad_err) => {
+                tracing::warn!(
+                    "ISAPI broad search failed for {} ({}); falling back to VideoMotion filter",
+                    self.host,
+                    broad_err
+                );
+                self.search_all_matches_filtered(query_start, query_end, true)
+                    .await
+            }
+        }
+    }
+
+    async fn search_all_matches_filtered(
+        &self,
+        query_start: DateTime<Utc>,
+        query_end: DateTime<Utc>,
+        include_motion_filter: bool,
+    ) -> Result<Vec<SearchMatchItem>> {
         let search_id = uuid::Uuid::new_v4().to_string();
         let mut position: u32 = 0;
         let mut all_items: Vec<SearchMatchItem> = Vec::new();
 
         for _ in 0..MAX_SEARCH_PAGES {
-            let body = build_search_body(
+            let body = build_search_body_with_filter(
                 DEFAULT_TRACK_ID,
                 query_start,
                 query_end,
                 &search_id,
                 position,
                 ISAPI_SEARCH_PAGE_SIZE,
+                include_motion_filter,
             );
 
             let resp = self
@@ -198,6 +250,37 @@ impl ApiCameraClient for HikvisionIsapiApiCameraClient {
             .collect();
 
         Ok(recordings)
+    }
+
+    async fn get_recordings_range(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<RecordingSegment>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+
+        let local_offset = self
+            .local_time_labeled_as_utc
+            .then(|| *start.with_timezone(&Local).offset());
+
+        let (query_start, query_end) = if self.local_time_labeled_as_utc {
+            let start_off = *start.with_timezone(&Local).offset();
+            let end_off = *end.with_timezone(&Local).offset();
+            (
+                fake_utc_with_offset(start, start_off),
+                fake_utc_with_offset(end, end_off),
+            )
+        } else {
+            (start, end)
+        };
+
+        let items = self
+            .search_with_broad_fallback(query_start, query_end)
+            .await?;
+
+        Ok(normalize_isapi_matches(items, local_offset, start, end))
     }
 
     async fn get_recording_summary(
@@ -424,6 +507,7 @@ struct MediaSegmentDescriptor {
     playback_uri: String,
 }
 
+#[allow(dead_code)]
 fn build_search_body(
     track_id: u32,
     start: DateTime<Utc>,
@@ -432,6 +516,23 @@ fn build_search_body(
     position: u32,
     max_results: u32,
 ) -> String {
+    build_search_body_with_filter(track_id, start, end, search_id, position, max_results, true)
+}
+
+fn build_search_body_with_filter(
+    track_id: u32,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    search_id: &str,
+    position: u32,
+    max_results: u32,
+    include_motion_filter: bool,
+) -> String {
+    let metadata_block = if include_motion_filter {
+        "\n  <metadataList>\n    <metadataDescriptor>//metadata.psia.org/VideoMotion</metadataDescriptor>\n  </metadataList>"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <CMSearchDescription>
@@ -446,10 +547,7 @@ fn build_search_body(
     </timeSpan>
   </timeSpanList>
   <maxResults>{max_results}</maxResults>
-  <searchResultPostion>{position}</searchResultPostion>
-  <metadataList>
-    <metadataDescriptor>//metadata.psia.org/VideoMotion</metadataDescriptor>
-  </metadataList>
+  <searchResultPostion>{position}</searchResultPostion>{metadata_block}
 </CMSearchDescription>"#,
         start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -481,10 +579,48 @@ fn fake_utc_with_offset(real: DateTime<Utc>, local_offset: FixedOffset) -> DateT
     real + Duration::seconds(local_offset.local_minus_utc() as i64)
 }
 
-fn correct_fake_utc(wire_time: &str, local_offset: FixedOffset) -> Result<String> {
+fn correct_fake_utc_dt(wire_time: &str, local_offset: FixedOffset) -> Result<DateTime<Utc>> {
     let fake = parse_isapi_time(wire_time)?;
-    let real = fake - Duration::seconds(local_offset.local_minus_utc() as i64);
+    Ok(fake - Duration::seconds(local_offset.local_minus_utc() as i64))
+}
+
+fn correct_fake_utc(wire_time: &str, local_offset: FixedOffset) -> Result<String> {
+    let real = correct_fake_utc_dt(wire_time, local_offset)?;
     Ok(real.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+fn normalize_isapi_matches(
+    items: Vec<SearchMatchItem>,
+    local_offset: Option<FixedOffset>,
+    range_start: DateTime<Utc>,
+    range_end: DateTime<Utc>,
+) -> Vec<RecordingSegment> {
+    let mut segments: Vec<RecordingSegment> = items
+        .into_iter()
+        .filter_map(|item| {
+            let (begin, end) = match local_offset {
+                Some(offset) => (
+                    correct_fake_utc_dt(&item.time_span.start_time, offset).ok()?,
+                    correct_fake_utc_dt(&item.time_span.end_time, offset).ok()?,
+                ),
+                None => (
+                    parse_isapi_time(&item.time_span.start_time).ok()?,
+                    parse_isapi_time(&item.time_span.end_time).ok()?,
+                ),
+            };
+            if end <= begin {
+                return None;
+            }
+            let size_mb = extract_query_param(&item.descriptor.playback_uri, "size")
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|bytes| bytes / 1024.0 / 1024.0)
+                .unwrap_or(0.0);
+            let seg = RecordingSegment::new(item.descriptor.playback_uri, begin, end, size_mb);
+            seg.intersects(range_start, range_end).then_some(seg)
+        })
+        .collect();
+    segments.sort_by_key(|s| s.begin);
+    segments
 }
 
 pub fn get_chosen_isapi_recording(
@@ -573,6 +709,7 @@ fn compute_isapi_clip_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn test_parse_cm_search_result_ok() {
@@ -650,5 +787,166 @@ mod tests {
         assert_eq!(parsed.status_code, 1);
         assert_eq!(parsed.status_string, "OK");
         assert_eq!(parsed.sub_status_code, "ok");
+    }
+
+    #[test]
+    fn build_search_body_omits_motion_filter_for_broad_search_and_includes_for_fallback() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap();
+
+        let broad = build_search_body_with_filter(101, start, end, "id-1", 0, 40, false);
+        assert!(!broad.contains("VideoMotion"));
+        assert!(!broad.contains("<metadataList>"));
+
+        let filtered = build_search_body_with_filter(101, start, end, "id-1", 0, 40, true);
+        assert!(filtered.contains("//metadata.psia.org/VideoMotion"));
+    }
+
+    async fn spawn_isapi_mock_server<F>(handler: F) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, usize) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut idx = 0usize;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = handler(req, idx);
+                idx += 1;
+                let reason = if status == 200 { "OK" } else { "Bad Request" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn isapi_get_recordings_range_uses_broad_search_and_normalizes_segments() {
+        let saw_motion_filter = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = saw_motion_filter.clone();
+
+        let (addr, _server) = spawn_isapi_mock_server(move |req, _idx| {
+            if req.contains("VideoMotion") {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CMSearchResult version="2.0">
+  <responseStatusStrg>OK</responseStatusStrg>
+  <matchList>
+    <searchMatchItem>
+      <timeSpan>
+        <startTime>2026-12-04T11:00:00Z</startTime>
+        <endTime>2026-12-04T11:30:00Z</endTime>
+      </timeSpan>
+      <mediaSegmentDescriptor>
+        <playbackURI>rtsp://cam/tracks/101/?starttime=20261204T110000Z&amp;endtime=20261204T113000Z&amp;size=2097152</playbackURI>
+      </mediaSegmentDescriptor>
+    </searchMatchItem>
+    <searchMatchItem>
+      <timeSpan>
+        <startTime>2026-12-04T09:00:00Z</startTime>
+        <endTime>2026-12-04T09:10:00Z</endTime>
+      </timeSpan>
+      <mediaSegmentDescriptor>
+        <playbackURI>rtsp://cam/tracks/101/?starttime=20261204T090000Z&amp;endtime=20261204T091000Z&amp;size=1048576</playbackURI>
+      </mediaSegmentDescriptor>
+    </searchMatchItem>
+  </matchList>
+</CMSearchResult>"#;
+            (200, xml.to_string())
+        })
+        .await;
+
+        let client = HikvisionIsapiApiCameraClient::new(
+            addr.to_string(),
+            "admin".to_string(),
+            "pass".to_string(),
+            false,
+        );
+        let start = Utc.with_ymd_and_hms(2026, 12, 4, 8, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+        let segments = client.get_recordings_range(start, end).await.unwrap();
+
+        assert!(!saw_motion_filter.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].begin, Utc.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap());
+        assert_eq!(segments[0].duration_secs, 600);
+        assert!((segments[0].size_mb - 1.0).abs() < 1e-6);
+        assert_eq!(segments[1].begin, Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap());
+        assert_eq!(segments[1].duration_secs, 1800);
+    }
+
+    #[tokio::test]
+    async fn isapi_get_recordings_range_falls_back_to_videomotion_when_broad_fails_or_empty() {
+        let (addr, _server) = spawn_isapi_mock_server(|req, _idx| {
+            if !req.contains("VideoMotion") {
+                return (400, "<ResponseStatus><statusCode>4</statusCode></ResponseStatus>".to_string());
+            }
+            let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CMSearchResult version="2.0">
+  <responseStatusStrg>OK</responseStatusStrg>
+  <matchList>
+    <searchMatchItem>
+      <timeSpan>
+        <startTime>2026-12-04T10:00:00Z</startTime>
+        <endTime>2026-12-04T10:05:00Z</endTime>
+      </timeSpan>
+      <mediaSegmentDescriptor>
+        <playbackURI>rtsp://cam/tracks/101/?size=524288</playbackURI>
+      </mediaSegmentDescriptor>
+    </searchMatchItem>
+  </matchList>
+</CMSearchResult>"#;
+            (200, xml.to_string())
+        })
+        .await;
+
+        let client = HikvisionIsapiApiCameraClient::new(
+            addr.to_string(),
+            "admin".to_string(),
+            "pass".to_string(),
+            false,
+        );
+        let start = Utc.with_ymd_and_hms(2026, 12, 4, 8, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+        let segments = client.get_recordings_range(start, end).await.unwrap();
+
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].duration_secs, 300);
+        assert!((segments[0].size_mb - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn isapi_normalize_matches_compensates_fake_utc() {
+        let offset = FixedOffset::east_opt(3600).unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 4, 11, 0, 0).unwrap();
+        let items = vec![SearchMatchItem {
+            time_span: TimeSpan {
+                // TVF-1103 labels local 10:30 (+01:00) as 10:30Z -> real UTC is 09:30Z
+                start_time: "2026-12-04T10:30:00Z".to_string(),
+                end_time: "2026-12-04T10:45:00Z".to_string(),
+            },
+            descriptor: MediaSegmentDescriptor {
+                playback_uri: "rtsp://cam/101?size=1048576".to_string(),
+            },
+        }];
+
+        let segments = normalize_isapi_matches(items, Some(offset), start, end);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].begin, Utc.with_ymd_and_hms(2026, 12, 4, 9, 30, 0).unwrap());
+        assert_eq!(segments[0].end, Utc.with_ymd_and_hms(2026, 12, 4, 9, 45, 0).unwrap());
     }
 }

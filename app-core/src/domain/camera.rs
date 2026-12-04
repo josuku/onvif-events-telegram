@@ -232,6 +232,57 @@ pub struct Recording {
     pub end: String,
 }
 
+/// Normalized camera recording interval with canonical UTC timestamps.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RecordingSegment {
+    pub name: String,
+    pub begin: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub duration_secs: u64,
+    pub size_mb: f64,
+}
+
+impl RecordingSegment {
+    /// Creates a normalized UTC recording segment, computing `duration_secs` from `end - begin`.
+    pub fn new(
+        name: impl Into<String>,
+        begin: DateTime<Utc>,
+        end: DateTime<Utc>,
+        size_mb: f64,
+    ) -> Self {
+        let duration_secs = (end - begin).num_seconds().max(0) as u64;
+        Self {
+            name: name.into(),
+            begin,
+            end,
+            duration_secs,
+            size_mb,
+        }
+    }
+
+    /// Returns `true` when `timestamp` falls within `[begin, end)` (half-open match).
+    pub fn contains(&self, timestamp: DateTime<Utc>) -> bool {
+        self.begin <= timestamp && timestamp < self.end
+    }
+
+    /// Returns `true` when this segment overlaps the half-open query interval `[from, to)`.
+    pub fn intersects(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+        self.begin < to && self.end > from
+    }
+
+    /// Clamps this segment to `[from, to)`, returning `None` if the intersection is empty.
+    pub fn clamp_to(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let clamped_begin = self.begin.max(from);
+        let clamped_end = self.end.min(to);
+        (clamped_begin < clamped_end).then_some((clamped_begin, clamped_end))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RecordingSummary {
@@ -338,5 +389,61 @@ impl CameraData {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn recording_segment_computes_duration_and_bounds_semantics() {
+        let begin = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 4, 10, 15, 30).unwrap();
+        let seg = RecordingSegment::new("/mnt/sd/clip.dav", begin, end, 42.5);
+
+        assert_eq!(seg.name, "/mnt/sd/clip.dav");
+        assert_eq!(seg.begin, begin);
+        assert_eq!(seg.end, end);
+        assert_eq!(seg.duration_secs, 930);
+        assert!((seg.size_mb - 42.5).abs() < f64::EPSILON);
+
+        // Half-open [begin, end) containment
+        assert!(seg.contains(begin));
+        assert!(seg.contains(begin + Duration::seconds(1)));
+        assert!(!seg.contains(end));
+        assert!(!seg.contains(begin - Duration::seconds(1)));
+
+        // Intersection checks
+        assert!(seg.intersects(begin - Duration::minutes(5), begin + Duration::seconds(1)));
+        assert!(seg.intersects(end - Duration::seconds(1), end + Duration::minutes(5)));
+        assert!(!seg.intersects(begin - Duration::minutes(5), begin));
+        assert!(!seg.intersects(end, end + Duration::minutes(5)));
+
+        // Clamping to a narrower window
+        let win_start = begin - Duration::minutes(2);
+        let win_end = begin + Duration::minutes(5);
+        assert_eq!(seg.clamp_to(win_start, win_end), Some((begin, win_end)));
+        assert_eq!(seg.clamp_to(end, end + Duration::minutes(1)), None);
+    }
+
+    #[test]
+    fn recording_segment_clamps_negative_duration_to_zero() {
+        let t = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+        let seg = RecordingSegment::new("bad", t, t - Duration::seconds(10), 0.0);
+        assert_eq!(seg.duration_secs, 0);
+        assert!(!seg.contains(t));
+    }
+
+    #[test]
+    fn recording_segment_serializes_utc_rfc3339() {
+        let begin = Utc.with_ymd_and_hms(2026, 12, 4, 8, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 4, 8, 5, 0).unwrap();
+        let seg = RecordingSegment::new("seg1", begin, end, 12.0);
+        let json = serde_json::to_value(&seg).unwrap();
+        assert_eq!(json["begin"], "2026-12-04T08:00:00Z");
+        assert_eq!(json["end"], "2026-12-04T08:05:00Z");
+        assert_eq!(json["duration_secs"], 300);
     }
 }

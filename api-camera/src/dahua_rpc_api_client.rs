@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use app_core::domain::camera::{Recording, RecordingSummary};
+use app_core::domain::camera::{Recording, RecordingSegment, RecordingSummary};
 use app_core::traits::api_camera_client::ApiCameraClient;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
@@ -89,6 +89,25 @@ impl ApiCameraClient for DahuaRpcApiCameraClient {
         }
 
         Ok(recordings)
+    }
+
+    async fn get_recordings_range(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<RecordingSegment>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+
+        let mut client = self.connect_and_login().await?;
+        let result = client
+            .find_recordings(0, start.into(), end.into())
+            .await;
+        client.logout().await.ok();
+
+        let files = result.map_err(|e| anyhow!("Error listing files: {e}"))?;
+        Ok(normalize_dahua_recordings_with_tz(&files, &Local, start, end))
     }
 
     async fn get_recording_summary(
@@ -568,12 +587,52 @@ pub fn parse_dahua_time(
     time_string: &str,
     local_offset: FixedOffset,
 ) -> anyhow::Result<DateTime<Utc>> {
+    parse_dahua_time_with_tz(time_string, &local_offset)
+}
+
+fn parse_dahua_time_with_tz<Tz: TimeZone>(
+    time_string: &str,
+    tz: &Tz,
+) -> anyhow::Result<DateTime<Utc>> {
     let naive = NaiveDateTime::parse_from_str(time_string, "%Y-%m-%d %H:%M:%S")?;
-    let local = local_offset
+    let local = tz
         .from_local_datetime(&naive)
-        .single()
+        .earliest()
         .ok_or_else(|| anyhow::anyhow!("hora local ambigua o inválida: {time_string}"))?;
     Ok(local.with_timezone(&Utc))
+}
+
+fn normalize_dahua_recordings_with_tz<Tz: TimeZone>(
+    files: &[DahuaRecording],
+    tz: &Tz,
+    range_start: DateTime<Utc>,
+    range_end: DateTime<Utc>,
+) -> Vec<RecordingSegment> {
+    let mut segments: Vec<RecordingSegment> = files
+        .iter()
+        .filter_map(|file| {
+            let begin = parse_dahua_time_with_tz(&file.start_time, tz).ok()?;
+            let end = parse_dahua_time_with_tz(&file.end_time, tz).ok()?;
+            if end <= begin {
+                return None;
+            }
+            let size_mb = file.length_bytes.max(0) as f64 / 1024.0 / 1024.0;
+            let seg = RecordingSegment::new(file.file_path.clone(), begin, end, size_mb);
+            seg.intersects(range_start, range_end).then_some(seg)
+        })
+        .collect();
+    segments.sort_by_key(|s| s.begin);
+    segments
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_dahua_recordings(
+    files: &[DahuaRecording],
+    local_offset: FixedOffset,
+    range_start: DateTime<Utc>,
+    range_end: DateTime<Utc>,
+) -> Vec<RecordingSegment> {
+    normalize_dahua_recordings_with_tz(files, &local_offset, range_start, range_end)
 }
 
 pub fn get_chosen_recording(
@@ -661,4 +720,165 @@ fn compute_clip_window(
     );
 
     Ok((offset_secs, duration_secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn normalize_dahua_recordings_converts_local_to_utc_filters_and_sorts() {
+        let offset = FixedOffset::east_opt(2 * 3600).unwrap();
+        let range_start = Utc.with_ymd_and_hms(2026, 12, 4, 8, 0, 0).unwrap();
+        let range_end = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+
+        let files = vec![
+            DahuaRecording {
+                file_path: "/mnt/sd/later.dav".to_string(),
+                start_time: "2026-12-04 12:30:00".to_string(), // 10:30Z
+                end_time: "2026-12-04 13:00:00".to_string(),   // 11:00Z
+                length_bytes: 2 * 1024 * 1024,
+                channel: 0,
+                file_type: "dav".to_string(),
+            },
+            DahuaRecording {
+                file_path: "/mnt/sd/outside.dav".to_string(),
+                start_time: "2026-12-04 09:00:00".to_string(), // 07:00Z
+                end_time: "2026-12-04 10:00:00".to_string(),   // 08:00Z (non-overlapping [8:00, 12:00))
+                length_bytes: 1024 * 1024,
+                channel: 0,
+                file_type: "dav".to_string(),
+            },
+            DahuaRecording {
+                file_path: "/mnt/sd/earlier.dav".to_string(),
+                start_time: "2026-12-04 09:55:00".to_string(), // 07:55Z (crosses start boundary)
+                end_time: "2026-12-04 10:10:00".to_string(),   // 08:10Z
+                length_bytes: 5 * 1024 * 1024,
+                channel: 0,
+                file_type: "dav".to_string(),
+            },
+        ];
+
+        let segments = normalize_dahua_recordings(&files, offset, range_start, range_end);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].name, "/mnt/sd/earlier.dav");
+        assert_eq!(
+            segments[0].begin,
+            Utc.with_ymd_and_hms(2026, 12, 4, 7, 55, 0).unwrap()
+        );
+        assert_eq!(
+            segments[0].end,
+            Utc.with_ymd_and_hms(2026, 12, 4, 8, 10, 0).unwrap()
+        );
+        assert_eq!(segments[0].duration_secs, 900);
+        assert!((segments[0].size_mb - 5.0).abs() < 1e-6);
+
+        assert_eq!(segments[1].name, "/mnt/sd/later.dav");
+        assert_eq!(
+            segments[1].begin,
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 30, 0).unwrap()
+        );
+        assert_eq!(segments[1].duration_secs, 1800);
+    }
+
+    #[tokio::test]
+    async fn dahua_get_recordings_range_queries_rpc2_and_returns_utc_segments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut find_next_count = 0u32;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let method = json["method"].as_str().unwrap_or("");
+
+                let resp_json = match method {
+                    "global.login" => {
+                        if json["params"]["password"].as_str() == Some("") {
+                            json!({
+                                "result": false,
+                                "session": 12345,
+                                "params": { "realm": "Login to cam", "random": "999999" }
+                            })
+                        } else {
+                            json!({ "result": true, "session": 12345 })
+                        }
+                    }
+                    "mediaFileFind.factory.create" => json!({ "result": 7 }),
+                    "mediaFileFind.findFile" => json!({ "result": true }),
+                    "mediaFileFind.findNextFile" => {
+                        find_next_count += 1;
+                        if find_next_count == 1 {
+                            let now_local = Local::now();
+                            let b = (now_local - Duration::minutes(10))
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string();
+                            let e = (now_local - Duration::minutes(5))
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string();
+                            json!({
+                                "result": true,
+                                "params": {
+                                    "infos": [{
+                                        "FilePath": "/mnt/sd/2026-12-04/001.dav",
+                                        "StartTime": b,
+                                        "EndTime": e,
+                                        "Length": 3145728,
+                                        "Channel": 0,
+                                        "Type": "dav"
+                                    }]
+                                }
+                            })
+                        } else {
+                            json!({ "result": true, "params": { "infos": [] } })
+                        }
+                    }
+                    "mediaFileFind.close" | "mediaFileFind.destroy" | "global.logout" => {
+                        json!({ "result": true })
+                    }
+                    _ => json!({ "result": false }),
+                };
+
+                let resp_body = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+                if method == "global.logout" {
+                    break;
+                }
+            }
+        });
+
+        let client = DahuaRpcApiCameraClient::new(
+            addr.to_string(),
+            "admin".to_string(),
+            "pass".to_string(),
+        );
+        let end = Utc::now();
+        let start = end - Duration::hours(1);
+        let segments = client.get_recordings_range(start, end).await.unwrap();
+
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].name, "/mnt/sd/2026-12-04/001.dav");
+        assert_eq!(segments[0].duration_secs, 300);
+        assert!((segments[0].size_mb - 3.0).abs() < 1e-6);
+
+        let _ = server.await;
+    }
 }

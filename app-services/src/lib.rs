@@ -13,7 +13,9 @@ pub use config_service::ConfigService;
 pub use dtos::*;
 pub use event_persister::EventPersister;
 pub use event_service::{EventService, EventServiceError};
-pub use media_service::{DetectionOutcome, MediaService};
+pub use media_service::{
+    DetectionOutcome, MAX_TIMELINE_SPAN_HOURS, MediaService, MediaServiceError,
+};
 pub use stream_manager::{
     FfmpegFrameSourceFactory, FrameSource, FrameSourceFactory, StreamKey, StreamManager,
     StreamQuality, StreamStatusEvent, StreamStatusState, StreamSubscription,

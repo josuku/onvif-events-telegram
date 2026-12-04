@@ -4,16 +4,38 @@ import {
   toLocalDateKey,
   toLocalTimeString,
 } from '../event-helpers.js';
+import {
+  RecordingTimeline,
+  findSegmentAtTime,
+  formatLocalTimeHMS,
+  getLocalDayBounds,
+  shiftLocalDateKey,
+} from '../recording-timeline.js';
 
 export class RecordingsComponent {
   constructor(app) {
     this.app = app;
     this.cameras = [];
+    this.segments = [];
+    this.requestSeq = 0;
+    this.timelineAbortController = null;
 
     this.cameraSelect = document.getElementById('recording-camera-select');
     this.dateInput = document.getElementById('recording-date-input');
+    this.prevDayBtn = document.getElementById('recording-prev-day-btn');
+    this.nextDayBtn = document.getElementById('recording-next-day-btn');
+    this.todayBtn = document.getElementById('recording-today-btn');
+    this.refreshBtn = document.getElementById('refresh-timeline-btn');
+    this.retryBtn = document.getElementById('recording-timeline-retry-btn');
+
+    this.timelineContainer = document.getElementById('recording-timeline-container');
+    this.timelineLoadingEl = document.getElementById('recording-timeline-loading');
+    this.timelineErrorEl = document.getElementById('recording-timeline-error');
+    this.timelineErrorMsgEl = document.getElementById('recording-timeline-error-msg');
+
     this.timeInput = document.getElementById('recording-time-input');
     this.clipInput = document.getElementById('recording-clip-input');
+    this.legacyFilterForm = document.getElementById('recordings-filter-form');
     this.summaryBanner = document.getElementById('recording-summary-container');
     this.tableBody = document.getElementById('recordings-table-body');
 
@@ -22,30 +44,110 @@ export class RecordingsComponent {
     this.firstBeginEl = document.getElementById('summary-first-begin');
     this.lastEndEl = document.getElementById('summary-last-end');
 
+    this.timeline = new RecordingTimeline(this.timelineContainer, {
+      onSeekAttempt: ({ timestampMs, segment }) => {
+        this.handleTimelineSeekAttempt(timestampMs, segment);
+      },
+      onGapClick: () => {},
+    });
+
     this.initEvents();
   }
 
-  initEvents() {
-    // Set default date to today (local date)
-    this.dateInput.value = toLocalDateKey(new Date());
+  getTodayKey() {
+    return toLocalDateKey(new Date());
+  }
 
-    // Presets row
-    document.querySelectorAll('.preset-pill').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const preset = btn.getAttribute('data-preset');
-        this.applyDatePreset(preset);
-      });
+  initEvents() {
+    const todayKey = this.getTodayKey();
+    if (this.dateInput) {
+      this.dateInput.max = todayKey;
+      this.dateInput.value = todayKey;
+    }
+    this.syncDayNavControls();
+
+    this.cameraSelect?.addEventListener('change', () => {
+      this.loadTimeline();
     });
 
-    // Query list button
+    this.dateInput?.addEventListener('change', () => {
+      this.clampDateToToday();
+      this.syncDayNavControls();
+      this.loadTimeline();
+    });
+
+    this.prevDayBtn?.addEventListener('click', () => {
+      this.shiftSelectedDay(-1);
+    });
+
+    this.nextDayBtn?.addEventListener('click', () => {
+      this.shiftSelectedDay(1);
+    });
+
+    this.todayBtn?.addEventListener('click', () => {
+      if (!this.dateInput) return;
+      const today = this.getTodayKey();
+      this.dateInput.max = today;
+      this.dateInput.value = today;
+      this.syncDayNavControls();
+      this.loadTimeline();
+    });
+
+    this.refreshBtn?.addEventListener('click', () => {
+      this.loadTimeline();
+    });
+
+    this.retryBtn?.addEventListener('click', () => {
+      this.loadTimeline();
+    });
+
+    this.legacyFilterForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.searchRecordings();
+    });
+
     document.getElementById('query-recordings-btn')?.addEventListener('click', () => {
       this.searchRecordings();
     });
 
-    // Query summary button
     document.getElementById('query-summary-btn')?.addEventListener('click', () => {
       this.fetchSummary();
     });
+  }
+
+  clampDateToToday() {
+    if (!this.dateInput) return;
+    const today = this.getTodayKey();
+    this.dateInput.max = today;
+    if (!this.dateInput.value || this.dateInput.value > today) {
+      this.dateInput.value = today;
+    }
+  }
+
+  syncDayNavControls() {
+    if (!this.dateInput) return;
+    const today = this.getTodayKey();
+    this.dateInput.max = today;
+    const selected = this.dateInput.value || today;
+    const isTodayOrLater = selected >= today;
+    if (this.nextDayBtn) {
+      this.nextDayBtn.disabled = isTodayOrLater;
+    }
+    if (this.todayBtn) {
+      this.todayBtn.disabled = selected === today;
+    }
+  }
+
+  shiftSelectedDay(deltaDays) {
+    if (!this.dateInput) return;
+    const current = this.dateInput.value || this.getTodayKey();
+    const shifted = shiftLocalDateKey(current, deltaDays);
+    if (!shifted) return;
+    const today = this.getTodayKey();
+    this.dateInput.max = today;
+    this.dateInput.value = shifted > today ? today : shifted;
+    this.syncDayNavControls();
+    this.loadTimeline();
   }
 
   async load(cameras = null) {
@@ -57,8 +159,23 @@ export class RecordingsComponent {
       }
 
       this.populateCameraSelect();
+      this.syncDayNavControls();
+      if (this.cameraSelect?.value) {
+        await this.loadTimeline();
+      }
     } catch (err) {
       console.error('Failed to load recordings component:', err);
+    }
+  }
+
+  handleTabLeave() {
+    this.abortPendingTimelineRequest();
+  }
+
+  abortPendingTimelineRequest() {
+    if (this.timelineAbortController) {
+      this.timelineAbortController.abort();
+      this.timelineAbortController = null;
     }
   }
 
@@ -77,6 +194,8 @@ export class RecordingsComponent {
     const dateKey = toLocalDateKey(ev.timestamp);
     if (dateKey && this.dateInput) {
       this.dateInput.value = dateKey;
+      this.clampDateToToday();
+      this.syncDayNavControls();
     }
 
     const timeVal = toLocalTimeString(ev.timestamp);
@@ -84,52 +203,123 @@ export class RecordingsComponent {
       this.timeInput.value = timeVal;
     }
 
-    await this.searchRecordings();
+    await this.loadTimeline();
+
+    const eventMs = Date.parse(ev.timestamp);
+    if (Number.isFinite(eventMs) && this.segments.length > 0) {
+      const targetMs = Math.max(0, eventMs - 5000);
+      const seg = findSegmentAtTime(this.segments, targetMs) || findSegmentAtTime(this.segments, eventMs);
+      if (seg) {
+        const clampedMs = Math.max(Date.parse(seg.begin), targetMs);
+        this.timeline.setPlayhead(clampedMs);
+        this.timeline.setFeedback(
+          `Event time ${formatLocalTimeHMS(eventMs)} matched segment starting ${formatLocalTimeHMS(Date.parse(seg.begin))}`,
+          'info',
+        );
+      }
+    }
   }
 
   populateCameraSelect() {
+    if (!this.cameraSelect) return;
     const currentVal = this.cameraSelect.value;
-    this.cameraSelect.innerHTML = '<option value="">Select a camera...</option>' +
-      this.cameras.map(c => `<option value="${c.id}">${this.escapeHtml(c.name)} (${c.address || c.uri})</option>`).join('');
+    this.cameraSelect.innerHTML =
+      '<option value="">Select a camera...</option>' +
+      this.cameras
+        .map(
+          (c) =>
+            `<option value="${c.id}">${this.escapeHtml(c.name)} (${this.escapeHtml(c.address || c.uri)})</option>`,
+        )
+        .join('');
 
-    if (currentVal && this.cameras.some(c => String(c.id) === currentVal)) {
+    if (currentVal && this.cameras.some((c) => String(c.id) === currentVal)) {
       this.cameraSelect.value = currentVal;
     } else if (this.cameras.length > 0) {
-      this.cameraSelect.value = this.cameras[0].id;
+      this.cameraSelect.value = String(this.cameras[0].id);
     }
   }
 
-  applyDatePreset(preset) {
-    const now = new Date();
-    let target = new Date();
+  async loadTimeline() {
+    const cameraId = this.cameraSelect?.value;
+    const dateVal = this.dateInput?.value || this.getTodayKey();
+    const bounds = getLocalDayBounds(dateVal);
+    if (!bounds) return;
 
-    if (preset === 'today') {
-      target = now;
-    } else if (preset === 'yesterday') {
-      target.setDate(now.getDate() - 1);
-    } else if (preset === '3days') {
-      target.setDate(now.getDate() - 3);
-    } else if (preset === '7days') {
-      target.setDate(now.getDate() - 7);
+    this.timeline.setViewport(bounds.viewStartMs, bounds.viewEndMs);
+    this.hideTimelineError();
+
+    if (!cameraId) {
+      this.segments = [];
+      this.timeline.setSegments([]);
+      this.renderTable([], cameraId, dateVal, 30);
+      return;
     }
 
-    this.dateInput.value = toLocalDateKey(target);
+    this.abortPendingTimelineRequest();
+    const controller = new AbortController();
+    this.timelineAbortController = controller;
+    const seq = ++this.requestSeq;
+
+    this.timelineLoadingEl?.classList.remove('hidden');
+
+    try {
+      const fromIso = new Date(bounds.viewStartMs).toISOString();
+      const toIso = new Date(bounds.viewEndMs).toISOString();
+      const segments = await api.getRecordingTimeline(cameraId, fromIso, toIso, {
+        signal: controller.signal,
+      });
+
+      if (seq !== this.requestSeq) return;
+      this.segments = Array.isArray(segments) ? segments : [];
+      this.timeline.setSegments(this.segments);
+      this.renderTable(this.segments, cameraId, dateVal, parseInt(this.clipInput?.value, 10) || 30);
+      this.fetchSummary(false);
+    } catch (err) {
+      if (err?.name === 'AbortError' || seq !== this.requestSeq) {
+        return;
+      }
+      console.error('Failed to load recording timeline:', err);
+      this.segments = [];
+      this.timeline.setSegments([]);
+      this.showTimelineError(err.message || 'Failed to load recording timeline.');
+    } finally {
+      if (seq === this.requestSeq) {
+        this.timelineLoadingEl?.classList.add('hidden');
+      }
+      if (this.timelineAbortController === controller) {
+        this.timelineAbortController = null;
+      }
+    }
+  }
+
+  handleTimelineSeekAttempt(timestampMs, segment) {
+    if (!segment) return;
     if (this.timeInput) {
-      this.timeInput.value = '';
+      this.timeInput.value = formatLocalTimeHMS(timestampMs);
     }
-    this.searchRecordings();
+  }
+
+  showTimelineError(message) {
+    if (this.timelineErrorMsgEl) {
+      this.timelineErrorMsgEl.textContent = message;
+    }
+    this.timelineErrorEl?.classList.remove('hidden');
+  }
+
+  hideTimelineError() {
+    this.timelineErrorEl?.classList.add('hidden');
   }
 
   async searchRecordings() {
-    const cameraId = this.cameraSelect.value;
+    const cameraId = this.cameraSelect?.value;
     if (!cameraId) {
       this.app.showToast('Please select a camera first', 'warning');
       return;
     }
 
-    const dateVal = this.dateInput.value;
+    const dateVal = this.dateInput?.value || this.getTodayKey();
     const queryDate = buildRecordingQueryTimestamp(dateVal, this.timeInput?.value);
-    const clipSeconds = parseInt(this.clipInput.value, 10) || 30;
+    const clipSeconds = parseInt(this.clipInput?.value, 10) || 30;
 
     this.tableBody.innerHTML = `
       <tr>
@@ -145,8 +335,6 @@ export class RecordingsComponent {
     try {
       const recordings = await api.getRecordingsList(cameraId, queryDate, clipSeconds);
       this.renderTable(recordings, cameraId, queryDate, clipSeconds);
-
-      // Also trigger a summary query in background to keep stats banner updated
       this.fetchSummary(false);
     } catch (err) {
       console.error('Failed to search recordings:', err);
@@ -161,7 +349,7 @@ export class RecordingsComponent {
   }
 
   async fetchSummary(showToast = true) {
-    const cameraId = this.cameraSelect.value;
+    const cameraId = this.cameraSelect?.value;
     if (!cameraId) {
       if (showToast) this.app.showToast('Please select a camera first', 'warning');
       return;
@@ -179,57 +367,69 @@ export class RecordingsComponent {
 
   renderSummary(summary) {
     if (!summary) return;
-    this.summaryBanner.classList.remove('hidden');
+    this.summaryBanner?.classList.remove('hidden');
 
     this.totalFilesEl.textContent = summary.total_files ?? 0;
     const size = summary.total_size_mb || 0;
-    this.totalSizeEl.textContent = size >= 1024 ? `${(size / 1024).toFixed(2)} GB` : `${size.toFixed(1)} MB`;
+    this.totalSizeEl.textContent =
+      size >= 1024 ? `${(size / 1024).toFixed(2)} GB` : `${size.toFixed(1)} MB`;
     this.firstBeginEl.textContent = summary.first_begin ? this.formatDate(summary.first_begin) : 'None';
     this.lastEndEl.textContent = summary.last_end ? this.formatDate(summary.last_end) : 'None';
   }
 
   renderTable(recordings, cameraId, dateVal, clipSeconds) {
+    if (!this.tableBody) return;
     if (!recordings || recordings.length === 0) {
       this.tableBody.innerHTML = `
         <tr>
           <td colspan="6" class="text-center text-muted" style="padding:2rem;">
-            No recording files found for ${this.escapeHtml(dateVal || 'this date')}.
+            No recording segments found for ${this.escapeHtml(dateVal || 'this date')}.
           </td>
         </tr>
       `;
       return;
     }
 
-    this.tableBody.innerHTML = recordings.map((rec, idx) => {
-      const durationSecs = this.calculateDurationSeconds(rec.begin, rec.end);
-      const durationLabel = this.formatDuration(durationSecs);
-      const downloadUrl = api.getRecordingDownloadUrl(cameraId, rec.begin, durationSecs || clipSeconds);
+    this.tableBody.innerHTML = recordings
+      .map((rec, idx) => {
+        const durationSecs =
+          typeof rec.duration_secs === 'number' && rec.duration_secs > 0
+            ? rec.duration_secs
+            : this.calculateDurationSeconds(rec.begin, rec.end);
+        const durationLabel = this.formatDuration(durationSecs);
+        const downloadUrl = api.getRecordingDownloadUrl(
+          cameraId,
+          rec.begin,
+          durationSecs || clipSeconds,
+        );
 
-      return `
+        return `
         <tr>
           <td><strong>${this.escapeHtml(rec.name || `File #${idx + 1}`)}</strong></td>
-          <td>${this.escapeHtml(rec.begin)}</td>
-          <td>${this.escapeHtml(rec.end)}</td>
+          <td>${this.escapeHtml(this.formatDate(rec.begin))}</td>
+          <td>${this.escapeHtml(this.formatDate(rec.end))}</td>
           <td>${durationLabel}</td>
           <td>${rec.size_mb ? `${rec.size_mb.toFixed(1)} MB` : '—'}</td>
           <td>
             <a href="${downloadUrl}" class="btn btn-secondary" style="padding:0.25rem 0.625rem; font-size:0.75rem;" download>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:0.875rem; height:0.875rem;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:0.875rem; height:0.875rem;" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span>Download</span>
             </a>
           </td>
         </tr>
       `;
-    }).join('');
+      })
+      .join('');
   }
 
   calculateDurationSeconds(beginStr, endStr) {
     if (!beginStr || !endStr) return null;
     try {
-      const normalize = (s) => (typeof s === 'string' && s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s);
+      const normalize = (s) =>
+        typeof s === 'string' && s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s;
       const b = new Date(normalize(beginStr)).getTime();
       const e = new Date(normalize(endStr)).getTime();
-      if (isNaN(b) || isNaN(e)) return null;
+      if (Number.isNaN(b) || Number.isNaN(e)) return null;
       return Math.max(1, Math.round((e - b) / 1000));
     } catch (_) {
       return null;
@@ -238,15 +438,17 @@ export class RecordingsComponent {
 
   formatDuration(diffSec) {
     if (diffSec === null || diffSec === undefined) return '—';
-    const m = Math.floor(diffSec / 60);
+    const h = Math.floor(diffSec / 3600);
+    const m = Math.floor((diffSec % 3600) / 60);
     const s = diffSec % 60;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
     return m > 0 ? `${m}m ${s}s` : `${s}s`;
   }
 
   formatDate(dateStr) {
     try {
       const d = new Date(dateStr);
-      return isNaN(d.getTime()) ? dateStr : d.toLocaleString();
+      return Number.isNaN(d.getTime()) ? dateStr : d.toLocaleString();
     } catch (_) {
       return dateStr;
     }
@@ -254,7 +456,7 @@ export class RecordingsComponent {
 
   escapeHtml(str) {
     if (!str) return '';
-    return str.replace(/[&<>'"]/g, tag => ({
+    return str.replace(/[&<>'"]/g, (tag) => ({
       '&': '&amp;',
       '<': '&lt;',
       '>': '&gt;',

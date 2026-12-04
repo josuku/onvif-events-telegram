@@ -149,6 +149,12 @@ pub struct RecordingListQuery {
 }
 
 #[derive(Deserialize, Debug, Clone)]
+pub struct RecordingTimelineQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub struct StreamQuery {
     pub quality: Option<String>,
 }
