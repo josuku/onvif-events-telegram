@@ -23,6 +23,7 @@ pub async fn check_for_detections_in_cameras(
     repository: Arc<MemoryRepository>,
     event_bus: Arc<EventBus>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
+    media_service: Arc<app_services::MediaService>,
 ) {
     let now = chrono::Utc::now();
     let cameras = repository.get_cameras().await;
@@ -34,8 +35,17 @@ pub async fn check_for_detections_in_cameras(
             let repository = repository.clone();
             let event_bus = event_bus.clone();
             let object_detector = object_detector.clone();
+            let media_service = media_service.clone();
             tokio::spawn(async move {
-                check_camera(camera.id, repository, event_bus, now, object_detector).await;
+                check_camera(
+                    camera.id,
+                    repository,
+                    event_bus,
+                    now,
+                    object_detector,
+                    media_service,
+                )
+                .await;
             })
         })
         .collect();
@@ -53,6 +63,7 @@ async fn check_camera(
     event_bus: Arc<EventBus>,
     now: chrono::DateTime<chrono::Utc>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
+    media_service: Arc<app_services::MediaService>,
 ) {
     let camera = match repository.get_camera(camera_id).await {
         Some(camera) => camera,
@@ -146,7 +157,7 @@ async fn check_camera(
 
     clean_sync_error_and_notify(&camera, &repository, &event_bus).await;
 
-    let snapshot = match camera.get_snapshot().await {
+    let snapshot = match media_service.get_snapshot(camera.id).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             error!(

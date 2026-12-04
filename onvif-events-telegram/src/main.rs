@@ -104,8 +104,8 @@ async fn main() {
         _ = start_http_server(http_state, http_config) => (),
         _ = start_event_persister(event_persister) => (),
         _ = start_event_retention_worker(event_service, repository.clone()) => (),
-        _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone()) => (),
-        _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector) => (),
+        _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
+        _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector, media_service.clone()) => (),
         _ = renew_subscriptions(repository.clone()) => (),
         _ = shutdown_signal() => {
             close_subscriptions(repository).await;
@@ -186,6 +186,7 @@ async fn start_polling(
     repository: Arc<MemoryRepository>,
     event_bus: Arc<EventBus>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
+    media_service: Arc<app_services::MediaService>,
 ) {
     let mut last_polling = chrono::Local::now();
     loop {
@@ -193,6 +194,7 @@ async fn start_polling(
             repository.clone(),
             event_bus.clone(),
             object_detector.clone(),
+            media_service.clone(),
         )
         .await;
         manage_daily_report(notifier.clone(), repository.clone(), last_polling).await;

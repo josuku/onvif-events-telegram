@@ -593,6 +593,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         })
         .await
@@ -847,6 +848,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         })
         .await
@@ -1226,6 +1228,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         })
         .await
@@ -1606,6 +1609,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         })
         .await

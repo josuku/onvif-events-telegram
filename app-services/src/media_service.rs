@@ -6,7 +6,7 @@ use api_camera::{
 use app_core::{
     CameraId,
     domain::{
-        camera::{CameraData, Recording, RecordingSummary},
+        camera::{CameraData, Recording, RecordingSummary, SnapshotMethod, SnapshotSource},
         object::Object,
     },
     traits::{api_camera_client::ApiCameraClient, object_detector::ObjectDetector},
@@ -15,6 +15,8 @@ use chrono::{DateTime, Duration, Utc};
 use repository::memory_repository::MemoryRepository;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+pub const MAX_API_SNAPSHOT_FAILURES_BEFORE_RTSP_SWITCH: u32 = 5;
 
 pub struct MediaService {
     repository: Arc<MemoryRepository>,
@@ -100,7 +102,44 @@ impl MediaService {
             .await
             .context(format!("Camera with id {} not found", camera_id))?;
 
-        camera.get_snapshot().await
+        let (bytes, source) = camera.get_snapshot_with_source().await?;
+        match source {
+            SnapshotSource::Api => {
+                if camera.status.api_snapshot_failures > 0 {
+                    self.repository
+                        .reset_api_snapshot_failures(camera_id)
+                        .await;
+                }
+            }
+            SnapshotSource::RtspFallback => {
+                let failures = self
+                    .repository
+                    .record_api_snapshot_failure(camera_id)
+                    .await;
+                if failures >= MAX_API_SNAPSHOT_FAILURES_BEFORE_RTSP_SWITCH {
+                    tracing::warn!(
+                        "camera {} ({}) failed API snapshot {} consecutive times while RTSP fallback succeeded; switching snapshot_method to 'rtsp'",
+                        camera.id,
+                        camera.name,
+                        failures
+                    );
+                    if let Err(err) = self
+                        .repository
+                        .update_snapshot_method(camera_id, SnapshotMethod::Rtsp)
+                        .await
+                    {
+                        tracing::error!(
+                            "failed to persist snapshot_method='rtsp' for camera {}: {}",
+                            camera_id,
+                            err
+                        );
+                    }
+                }
+            }
+            SnapshotSource::Rtsp => {}
+        }
+
+        Ok(bytes)
     }
 
     pub async fn detect_objects(&self, camera_id: CameraId) -> Result<DetectionOutcome> {
@@ -110,7 +149,7 @@ impl MediaService {
             .await
             .context(format!("Camera with id {} not found", camera_id))?;
 
-        let snapshot = camera.get_snapshot().await?;
+        let snapshot = self.get_snapshot(camera_id).await?;
         let config = self.repository.get_config().await;
 
         let objects = {
@@ -238,5 +277,275 @@ impl MediaService {
             camera.name.clone(),
             camera.onvif_client.get_connection_data().uri,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+    use app_core::{
+        domain::{
+            camera::{
+                CameraConnectionData, CameraStatus, DeviceInfo, OnvifCameraEvent, SnapshotMethod,
+            },
+            config::{BotConfig, DetectorConfig},
+            object::ObjectClass,
+        },
+        traits::onvif_camera_client::OnvifCameraClient,
+    };
+    use async_trait::async_trait;
+    use repository::db_store::DbStore;
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    };
+
+    struct MockOnvifCameraClient {
+        conn: CameraConnectionData,
+        api_calls: AtomicU32,
+        rtsp_calls: AtomicU32,
+        api_succeeds: AtomicBool,
+        rtsp_succeeds: AtomicBool,
+    }
+
+    impl MockOnvifCameraClient {
+        fn new(api_succeeds: bool, rtsp_succeeds: bool) -> Self {
+            Self {
+                conn: CameraConnectionData {
+                    uri: "http://127.0.0.1:80/onvif/device_service".to_string(),
+                    username: "admin".to_string(),
+                    password: "pass".to_string(),
+                },
+                api_calls: AtomicU32::new(0),
+                rtsp_calls: AtomicU32::new(0),
+                api_succeeds: AtomicBool::new(api_succeeds),
+                rtsp_succeeds: AtomicBool::new(rtsp_succeeds),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl OnvifCameraClient for MockOnvifCameraClient {
+        async fn get_snapshot_uri(&self) -> Result<String> {
+            Ok("http://127.0.0.1/snapshot.jpg".to_string())
+        }
+        async fn get_rtsp_uri(&self) -> Result<String> {
+            Ok("rtsp://127.0.0.1:554/stream1".to_string())
+        }
+        async fn get_rtsp_channels(&self) -> Result<Vec<(String, String)>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self) -> Result<Vec<u8>> {
+            self.api_calls.fetch_add(1, Ordering::SeqCst);
+            if self.api_succeeds.load(Ordering::SeqCst) {
+                Ok(vec![1, 2, 3])
+            } else {
+                Err(anyhow!("HTTP snapshot not supported"))
+            }
+        }
+        async fn snapshot_via_rtsp(&self) -> Result<Vec<u8>> {
+            self.rtsp_calls.fetch_add(1, Ordering::SeqCst);
+            if self.rtsp_succeeds.load(Ordering::SeqCst) {
+                Ok(vec![4, 5, 6])
+            } else {
+                Err(anyhow!("RTSP snapshot failed"))
+            }
+        }
+        async fn snapshot_via_rtsp_uri(&self, _: &str) -> Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn get_event_message(&self) -> Result<Option<OnvifCameraEvent>> {
+            Ok(None)
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn get_connection_data(&self) -> CameraConnectionData {
+            self.conn.clone()
+        }
+        async fn create_user_and_fix_snapshot_uri(&self, _: &str, _: &str) -> Result<String> {
+            Err(anyhow!("not implemented"))
+        }
+        async fn unsubscribe(&self) {}
+        async fn renew_subscription(&self, _: &str) {}
+        async fn get_device_info(&self) -> Result<DeviceInfo> {
+            Ok(DeviceInfo {
+                manufacturer: "Test".to_string(),
+                model: "Cam".to_string(),
+                firmware_version: "1.0".to_string(),
+                serial_number: "123".to_string(),
+            })
+        }
+    }
+
+    struct DummyObjectDetector;
+
+    impl ObjectDetector for DummyObjectDetector {
+        fn detect(
+            &mut self,
+            _image: &[u8],
+            _min_confidence: f32,
+            _types: &[ObjectClass],
+        ) -> Result<Vec<Object>> {
+            Ok(vec![])
+        }
+    }
+
+    async fn setup_media_service(
+        api_succeeds: bool,
+        rtsp_succeeds: bool,
+    ) -> (
+        Arc<DbStore>,
+        Arc<MemoryRepository>,
+        Arc<MockOnvifCameraClient>,
+        MediaService,
+    ) {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+            },
+            store.clone(),
+        ));
+        let client = Arc::new(MockOnvifCameraClient::new(api_succeeds, rtsp_succeeds));
+        repo.add_camera(CameraData {
+            id: 0,
+            name: "NoSnapshotCam".to_string(),
+            address: "127.0.0.1".to_string(),
+            snapshot_uri: Some("http://127.0.0.1/snapshot.jpg".to_string()),
+            snapshot_method: SnapshotMethod::Api,
+            rtsp_uri: Some("rtsp://127.0.0.1:554/stream1".to_string()),
+            multi_channel_detection: false,
+            device_info: None,
+            onvif_client: client.clone(),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                today_notifications: vec![],
+                event_subscription_failures: 0,
+                api_snapshot_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let detector = Arc::new(Mutex::new(DummyObjectDetector));
+        let service = MediaService::new(repo.clone(), detector);
+        (store, repo, client, service)
+    }
+
+    #[tokio::test]
+    async fn get_snapshot_switches_to_rtsp_after_five_consecutive_api_failures() {
+        let (store, repo, client, media_service) = setup_media_service(false, true).await;
+
+        for _ in 0..5 {
+            let bytes = media_service.get_snapshot(1).await.unwrap();
+            assert_eq!(bytes, vec![4, 5, 6]);
+        }
+
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().snapshot_method,
+            SnapshotMethod::Rtsp
+        );
+        let db_cameras = store.get_cameras().unwrap();
+        let db_cam = db_cameras.iter().find(|c| c.id == 1).unwrap();
+        assert_eq!(db_cam.snapshot_method, "rtsp");
+
+        let bytes = media_service.get_snapshot(1).await.unwrap();
+        assert_eq!(bytes, vec![4, 5, 6]);
+        assert_eq!(client.api_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(client.rtsp_calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn get_snapshot_resets_failure_counter_on_api_success() {
+        let (_store, repo, client, media_service) = setup_media_service(false, true).await;
+
+        for _ in 0..4 {
+            assert_eq!(media_service.get_snapshot(1).await.unwrap(), vec![4, 5, 6]);
+        }
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().status.api_snapshot_failures,
+            4
+        );
+
+        client.api_succeeds.store(true, Ordering::SeqCst);
+        assert_eq!(media_service.get_snapshot(1).await.unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().status.api_snapshot_failures,
+            0
+        );
+
+        client.api_succeeds.store(false, Ordering::SeqCst);
+        for _ in 0..4 {
+            assert_eq!(media_service.get_snapshot(1).await.unwrap(), vec![4, 5, 6]);
+        }
+        let cam = repo.get_camera(1).await.unwrap();
+        assert_eq!(cam.snapshot_method, SnapshotMethod::Api);
+        assert_eq!(cam.status.api_snapshot_failures, 4);
+    }
+
+    #[tokio::test]
+    async fn get_snapshot_does_not_switch_when_rtsp_fallback_also_fails() {
+        let (_store, repo, _client, media_service) = setup_media_service(false, false).await;
+
+        for _ in 0..5 {
+            assert!(media_service.get_snapshot(1).await.is_err());
+        }
+
+        let cam = repo.get_camera(1).await.unwrap();
+        assert_eq!(cam.snapshot_method, SnapshotMethod::Api);
+        assert_eq!(cam.status.api_snapshot_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn update_snapshot_method_back_to_api_resets_failure_counter() {
+        let (_store, repo, _client, media_service) = setup_media_service(false, true).await;
+
+        for _ in 0..4 {
+            assert_eq!(media_service.get_snapshot(1).await.unwrap(), vec![4, 5, 6]);
+        }
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().status.api_snapshot_failures,
+            4
+        );
+
+        repo.update_snapshot_method(1, SnapshotMethod::Api)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().status.api_snapshot_failures,
+            0
+        );
+
+        for _ in 0..4 {
+            assert_eq!(media_service.get_snapshot(1).await.unwrap(), vec![4, 5, 6]);
+        }
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().snapshot_method,
+            SnapshotMethod::Api
+        );
+
+        assert_eq!(media_service.get_snapshot(1).await.unwrap(), vec![4, 5, 6]);
+        assert_eq!(
+            repo.get_camera(1).await.unwrap().snapshot_method,
+            SnapshotMethod::Rtsp
+        );
     }
 }

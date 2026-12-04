@@ -84,6 +84,7 @@ impl MemoryRepository {
                     last_notification_by_chat_id: HashMap::new(),
                     today_notifications: Vec::new(),
                     event_subscription_failures: 0,
+                    api_snapshot_failures: 0,
                 },
             };
             camera_data.device_info = camera_data.get_device_info().await;
@@ -334,6 +335,29 @@ impl MemoryRepository {
         }
     }
 
+    pub async fn record_api_snapshot_failure(&self, camera_id: CameraId) -> u32 {
+        let mut cameras = self.cameras.lock().await;
+        match cameras.get_mut(&camera_id) {
+            Some(camera) => {
+                camera.status.api_snapshot_failures += 1;
+                camera.status.api_snapshot_failures
+            }
+            None => {
+                error!("camera {} not found", camera_id);
+                0
+            }
+        }
+    }
+
+    pub async fn reset_api_snapshot_failures(&self, camera_id: CameraId) {
+        let mut cameras = self.cameras.lock().await;
+        if let Some(camera) = cameras.get_mut(&camera_id) {
+            camera.status.api_snapshot_failures = 0;
+        } else {
+            error!("camera {} not found", camera_id);
+        }
+    }
+
     pub async fn get_config(&self) -> BotConfig {
         let config = self.config.lock().await;
         config.clone()
@@ -481,6 +505,7 @@ impl MemoryRepository {
             Some(camera) => {
                 camera.onvif_client = client;
                 camera.api_camera_client = None;
+                camera.status.api_snapshot_failures = 0;
                 self.repo_store
                     .update_credentials_from_camera(camera_id, username, password);
             }
@@ -519,6 +544,7 @@ impl MemoryRepository {
                     let old_client = camera.onvif_client.clone();
                     camera.onvif_client = new_client.clone();
                     camera.api_camera_client = None;
+                    camera.status.api_snapshot_failures = 0;
                     if uri_changed {
                         camera.device_info = None;
                     }
@@ -559,6 +585,7 @@ impl MemoryRepository {
         match cameras.get_mut(&camera_id) {
             Some(camera) => {
                 camera.snapshot_method = snapshot_method;
+                camera.status.api_snapshot_failures = 0;
                 self.repo_store
                     .update_snapshot_method(camera_id, &snapshot_method.to_string());
             }
@@ -663,6 +690,7 @@ impl MemoryRepository {
                         last_notification_by_chat_id: HashMap::new(),
                         today_notifications: Vec::new(),
                         event_subscription_failures: 0,
+                        api_snapshot_failures: 0,
                     },
                 };
                 camera_data.device_info = camera_data.get_device_info().await;

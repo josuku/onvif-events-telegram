@@ -15,6 +15,7 @@ pub async fn start_manual_detection_loop(
     repository: Arc<MemoryRepository>,
     event_bus: Arc<EventBus>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
+    media_service: Arc<app_services::MediaService>,
 ) {
     loop {
         let (enabled, interval, types) = {
@@ -35,6 +36,7 @@ pub async fn start_manual_detection_loop(
                 repository.clone(),
                 event_bus.clone(),
                 object_detector.clone(),
+                media_service.clone(),
                 &types,
             )
             .await;
@@ -48,6 +50,7 @@ async fn check_manual_detection_in_cameras(
     repository: Arc<MemoryRepository>,
     event_bus: Arc<EventBus>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
+    media_service: Arc<app_services::MediaService>,
     types: &[ObjectClass],
 ) {
     let cameras = repository.get_cameras().await;
@@ -60,7 +63,7 @@ async fn check_manual_detection_in_cameras(
 
     // Strict sequential execution: one camera at a time to prevent CPU/GPU overload
     for camera in subscribed_cameras {
-        let snapshot = match camera.get_snapshot().await {
+        let snapshot = match media_service.get_snapshot(camera.id).await {
             Ok(bytes) => bytes,
             Err(err) => {
                 warn!(

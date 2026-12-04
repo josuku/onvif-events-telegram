@@ -13,6 +13,13 @@ pub enum SnapshotMethod {
     Rtsp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotSource {
+    Api,
+    Rtsp,
+    RtspFallback,
+}
+
 impl fmt::Display for SnapshotMethod {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -213,6 +220,7 @@ pub struct CameraStatus {
     pub last_notification_by_chat_id: HashMap<ChatId, chrono::DateTime<Utc>>,
     pub today_notifications: Vec<DateTime<Utc>>,
     pub event_subscription_failures: u32,
+    pub api_snapshot_failures: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -254,21 +262,35 @@ impl CameraData {
         self.onvif_client.get_connection_data().password
     }
 
-    pub async fn get_snapshot(&self) -> anyhow::Result<Vec<u8>> {
+    /// Captures a snapshot and reports which transport produced it.
+    pub async fn get_snapshot_with_source(&self) -> anyhow::Result<(Vec<u8>, SnapshotSource)> {
         match self.snapshot_method {
-            SnapshotMethod::Rtsp => self.onvif_client.snapshot_via_rtsp().await,
+            SnapshotMethod::Rtsp => self
+                .onvif_client
+                .snapshot_via_rtsp()
+                .await
+                .map(|bytes| (bytes, SnapshotSource::Rtsp)),
             SnapshotMethod::Api => match self.onvif_client.snapshot().await {
-                Ok(bytes) => Ok(bytes),
+                Ok(bytes) => Ok((bytes, SnapshotSource::Api)),
                 Err(err) => {
                     tracing::warn!(
                         "snapshot via api failed for camera {} ({}), falling back to rtsp",
                         self.id,
                         err
                     );
-                    self.onvif_client.snapshot_via_rtsp().await
+                    self.onvif_client
+                        .snapshot_via_rtsp()
+                        .await
+                        .map(|bytes| (bytes, SnapshotSource::RtspFallback))
                 }
             },
         }
+    }
+
+    pub async fn get_snapshot(&self) -> anyhow::Result<Vec<u8>> {
+        self.get_snapshot_with_source()
+            .await
+            .map(|(bytes, _)| bytes)
     }
 
     // Captures a snapshot from every rtsp channel the camera exposes sequentially
