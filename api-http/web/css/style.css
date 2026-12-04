@@ -2452,3 +2452,308 @@ body.fullscreen-scroll-locked {
     min-height: 44px;
   }
 }
+
+/* ==========================================================================
+   RECORDINGS DAY TIMELINE & DAY SWITCHER
+   ========================================================================== */
+
+.recordings-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: flex-end;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: 1rem 1.25rem;
+  margin-bottom: 1rem;
+}
+
+.recordings-camera-field {
+  flex: 1 1 240px;
+  min-width: 200px;
+}
+
+.recordings-day-field {
+  flex: 0 1 auto;
+  min-width: 280px;
+}
+
+.day-switcher {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+}
+
+.day-nav-btn {
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0.375rem 0.75rem;
+  font-size: 0.875rem;
+}
+
+.day-date-input {
+  width: auto;
+  min-width: 150px;
+  min-height: 2.5rem;
+}
+
+.timeline-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: 1rem 1.25rem 1.25rem;
+  margin-bottom: 1.25rem;
+  box-shadow: var(--shadow-sm);
+}
+
+.timeline-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  margin-bottom: 0.75rem;
+}
+
+.timeline-spinner {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.timeline-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.recording-timeline-container {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.timeline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  min-height: 1.5rem;
+}
+
+.timeline-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.timeline-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.timeline-legend-swatch {
+  width: 0.875rem;
+  height: 0.875rem;
+  border-radius: 3px;
+  background-color: var(--primary);
+  display: inline-block;
+}
+
+.timeline-feedback {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.timeline-feedback.tone-warning {
+  color: var(--warning-text);
+}
+
+.timeline-feedback.tone-info {
+  color: var(--primary);
+}
+
+.timeline-viewport {
+  position: relative;
+  padding-top: 0.25rem;
+  user-select: none;
+}
+
+.timeline-track {
+  position: relative;
+  height: 2.75rem;
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.timeline-track:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.timeline-segments-layer {
+  position: absolute;
+  inset: 0;
+}
+
+.timeline-segment {
+  position: absolute;
+  top: 0.25rem;
+  bottom: 0.25rem;
+  left: var(--seg-left, 0%);
+  width: var(--seg-width, 0%);
+  background-color: var(--primary);
+  border-radius: 3px;
+  opacity: 0.9;
+  transition: opacity var(--transition-fast);
+}
+
+.timeline-segment:hover {
+  opacity: 1;
+}
+
+.timeline-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--playhead-left, 0%);
+  width: 2px;
+  background-color: var(--danger);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.timeline-hover-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--hover-left, 0%);
+  width: 1px;
+  background-color: var(--text-primary);
+  opacity: 0.45;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.timeline-tooltip {
+  position: absolute;
+  bottom: calc(100% - 0.125rem);
+  left: var(--tooltip-left, 50%);
+  transform: translateX(-50%);
+  padding: 0.25rem 0.5rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--text-primary);
+  color: var(--text-inverse);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--shadow-md);
+  z-index: 5;
+}
+
+.timeline-tooltip.is-gap {
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.timeline-ticks {
+  position: relative;
+  height: 1.375rem;
+  margin-top: 0.375rem;
+}
+
+.timeline-tick {
+  position: absolute;
+  left: var(--tick-left, 0%);
+  transform: translateX(-50%);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.timeline-tick:first-child {
+  transform: translateX(0);
+}
+
+.timeline-tick:last-child {
+  transform: translateX(-100%);
+}
+
+.recordings-details {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: 0.75rem 1.25rem;
+}
+
+.recordings-details summary {
+  cursor: pointer;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 0.25rem 0;
+  min-height: 2rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  list-style: none;
+}
+
+.recordings-details summary::before {
+  content: '▶';
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  transition: transform var(--transition-fast);
+}
+
+.recordings-details[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.recordings-details-body {
+  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.recordings-legacy-filter {
+  margin-bottom: 0;
+}
+
+@media (max-width: 768px) {
+  .recordings-toolbar {
+    padding: 0.875rem;
+  }
+
+  .recordings-camera-field,
+  .recordings-day-field {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .day-date-input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .timeline-tick:nth-child(even):not(:last-child) {
+    display: none;
+  }
+}

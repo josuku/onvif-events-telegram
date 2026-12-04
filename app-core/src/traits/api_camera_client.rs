@@ -1,4 +1,4 @@
-use crate::domain::camera::{Recording, RecordingSummary};
+use crate::domain::camera::{Recording, RecordingSegment, RecordingSummary};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 
@@ -10,6 +10,11 @@ pub trait ApiCameraClient: Send + Sync {
         time: DateTime<Utc>,
         clip_time: Duration,
     ) -> anyhow::Result<Vec<Recording>>;
+    async fn get_recordings_range(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<RecordingSegment>>;
     async fn get_recording_summary(
         &self,
         start_time: Option<DateTime<Utc>>,

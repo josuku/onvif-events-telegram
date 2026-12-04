@@ -298,53 +298,51 @@
     <section id="tab-recordings" class="tab-panel" role="tabpanel" aria-labelledby="Recordings">
       <div class="panel-header">
         <div>
-          <h1 class="panel-title">Recordings History</h1>
-          <p class="panel-subtitle">Browse, inspect summary stats, and download video clips directly from cameras.</p>
+          <h1 class="panel-title">Recordings Timeline</h1>
+          <p class="panel-subtitle">Inspect 24-hour camera recording timelines, summary stats, and downloadable segments.</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="refresh-timeline-btn" class="btn btn-secondary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="query-summary-btn" class="btn btn-secondary">
+            <span>Summary</span>
+          </button>
         </div>
       </div>
 
-      <!-- Filters Form -->
-      <form id="recordings-filter-form" class="filter-bar" onsubmit="event.preventDefault();">
-        <div class="filter-item">
+      <!-- Camera & Agile Day Switcher -->
+      <div class="recordings-toolbar">
+        <div class="filter-item recordings-camera-field">
           <label for="recording-camera-select">Camera</label>
           <select id="recording-camera-select" class="form-select">
             <option value="">Select a camera...</option>
           </select>
         </div>
 
-        <div class="filter-item">
-          <label for="recording-date-input">Date</label>
-          <input type="date" id="recording-date-input" class="form-input">
+        <div class="filter-item recordings-day-field">
+          <label for="recording-date-input">Day (Local)</label>
+          <div class="day-switcher" role="group" aria-label="Day switcher">
+            <button type="button" id="recording-prev-day-btn" class="btn btn-secondary day-nav-btn" aria-label="Previous day" title="Previous day">◀</button>
+            <input type="date" id="recording-date-input" class="form-input day-date-input">
+            <button type="button" id="recording-next-day-btn" class="btn btn-secondary day-nav-btn" aria-label="Next day" title="Next day">▶</button>
+            <button type="button" id="recording-today-btn" class="btn btn-secondary">Today</button>
+          </div>
         </div>
+      </div>
 
-        <div class="filter-item">
-          <label for="recording-time-input">Time (optional)</label>
-          <input type="time" id="recording-time-input" class="form-input" step="1">
+      <!-- 24-Hour Day Timeline Card -->
+      <div class="timeline-card">
+        <div id="recording-timeline-loading" class="timeline-status-bar hidden" aria-live="polite">
+          <div class="spinner timeline-spinner" aria-hidden="true"></div>
+          <span>Loading 24-hour recording timeline...</span>
         </div>
-
-        <div class="filter-item">
-          <label for="recording-clip-input">Window (seconds)</label>
-          <input type="number" id="recording-clip-input" class="form-input" min="5" max="3600" value="30">
+        <div id="recording-timeline-error" class="alert alert-danger timeline-error-bar hidden" role="alert">
+          <span id="recording-timeline-error-msg">Failed to load recording timeline.</span>
+          <button type="button" id="recording-timeline-retry-btn" class="btn btn-secondary btn-sm">Retry</button>
         </div>
-
-        <div class="filter-actions">
-          <button type="button" id="query-recordings-btn" class="btn btn-primary">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <span>Search Recordings</span>
-          </button>
-          <button type="button" id="query-summary-btn" class="btn btn-secondary">
-            <span>Summary</span>
-          </button>
-        </div>
-      </form>
-
-      <!-- Date Presets -->
-      <div class="presets-row">
-        <span class="preset-label">Quick Presets:</span>
-        <button type="button" class="preset-pill" data-preset="today">Today</button>
-        <button type="button" class="preset-pill" data-preset="yesterday">Yesterday</button>
-        <button type="button" class="preset-pill" data-preset="3days">Last 3 Days</button>
-        <button type="button" class="preset-pill" data-preset="7days">Last 7 Days</button>
+        <div id="recording-timeline-container" class="recording-timeline-container"></div>
       </div>
 
       <!-- Summary Stats Card (populated when queried) -->
@@ -367,26 +365,50 @@
         </div>
       </div>
 
-      <!-- Recordings Table / List -->
-      <div class="table-container" tabindex="0" role="region" aria-label="Recordings table">
-        <table id="recordings-table" class="data-table">
-          <thead>
-            <tr>
-              <th>File Name</th>
-              <th>Begin Time</th>
-              <th>End Time</th>
-              <th>Duration</th>
-              <th>Size</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="recordings-table-body">
-            <tr>
-              <td colspan="6" class="text-center text-muted">Select a camera and date to search for recordings.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <!-- Collapsible Segments & Legacy Search Panel -->
+      <details id="recording-segments-details" class="recordings-details">
+        <summary>Recorded Segments &amp; Legacy Search</summary>
+        <div class="recordings-details-body">
+          <form id="recordings-filter-form" class="filter-bar recordings-legacy-filter">
+            <div class="filter-item">
+              <label for="recording-time-input">Time (optional)</label>
+              <input type="time" id="recording-time-input" class="form-input" step="1">
+            </div>
+
+            <div class="filter-item">
+              <label for="recording-clip-input">Window (seconds)</label>
+              <input type="number" id="recording-clip-input" class="form-input" min="5" max="3600" value="30">
+            </div>
+
+            <div class="filter-actions">
+              <button type="button" id="query-recordings-btn" class="btn btn-secondary">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <span>Legacy Window Search</span>
+              </button>
+            </div>
+          </form>
+
+          <div class="table-container" tabindex="0" role="region" aria-label="Recordings table">
+            <table id="recordings-table" class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">File Name</th>
+                  <th scope="col">Begin Time</th>
+                  <th scope="col">End Time</th>
+                  <th scope="col">Duration</th>
+                  <th scope="col">Size</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="recordings-table-body">
+                <tr>
+                  <td colspan="6" class="text-center text-muted">Select a camera and date to view recorded segments.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- Tab 4: General Settings -->

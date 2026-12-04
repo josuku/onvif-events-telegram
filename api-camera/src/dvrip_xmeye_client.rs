@@ -1,12 +1,13 @@
 use std::path::Path;
 
 use app_core::{
-    domain::camera::{Recording, RecordingSummary},
+    domain::camera::{Recording, RecordingSegment, RecordingSummary},
     traits::api_camera_client::ApiCameraClient,
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
 use dvrip_rs::{Authentication, Connection, DVRIPCam, FileManagement, SystemInfo};
+use serde_json::Value;
 
 use crate::{MAX_FILES, ffmpeg_trim_and_convert, get_clip_interval, get_clip_interval_clamped};
 
@@ -125,6 +126,26 @@ impl ApiCameraClient for DvrIpXmeyeApiCameraClient {
         }
 
         Ok(recordings)
+    }
+
+    async fn get_recordings_range(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<RecordingSegment>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+
+        let mut cam = self.connect_and_login().await?;
+        let result = cam
+            .list_local_files(DateTime::from(start), DateTime::from(end), "video", 0)
+            .await;
+        cam.close().await.ok();
+
+        let files = result.map_err(|e| anyhow::anyhow!("Error listing files: {e}"))?;
+        tracing::info!("XMeye range query found {} files.", files.len());
+        Ok(normalize_xmeye_recordings(&files, None, start, end))
     }
 
     async fn get_recording_summary(
@@ -469,5 +490,130 @@ impl DvrIpXmeyeApiCameraClient {
         let raw_path = format!("./{target_name}.h265x");
         tokio::fs::write(&raw_path, &combined).await?;
         Ok(raw_path)
+    }
+}
+
+fn parse_xmeye_local_time(raw: &str, local_offset: Option<FixedOffset>) -> Option<DateTime<Utc>> {
+    let naive = NaiveDateTime::parse_from_str(raw, CAMERA_TIME_FORMAT).ok()?;
+    let dt = match local_offset {
+        Some(offset) => offset.from_local_datetime(&naive).earliest()?.with_timezone(&Utc),
+        None => Local.from_local_datetime(&naive).earliest()?.with_timezone(&Utc),
+    };
+    Some(dt)
+}
+
+fn normalize_xmeye_recordings(
+    files: &[Value],
+    local_offset: Option<FixedOffset>,
+    range_start: DateTime<Utc>,
+    range_end: DateTime<Utc>,
+) -> Vec<RecordingSegment> {
+    let mut segments: Vec<RecordingSegment> = files
+        .iter()
+        .filter_map(|file| {
+            let name = file
+                .get("FileName")
+                .and_then(|f| f.as_str())
+                .unwrap_or("Unknown")
+                .to_string();
+            let size_str = file
+                .get("FileLength")
+                .and_then(|s| s.as_str())
+                .unwrap_or("0");
+            let size_kb = u64::from_str_radix(size_str.trim_start_matches("0x"), 16).unwrap_or(0);
+            let size_mb = size_kb as f64 / 1024.0;
+
+            let begin_raw = file.get("BeginTime").and_then(|t| t.as_str())?;
+            let end_raw = file.get("EndTime").and_then(|t| t.as_str())?;
+            let begin = parse_xmeye_local_time(begin_raw, local_offset)?;
+            let end = parse_xmeye_local_time(end_raw, local_offset)?;
+            if end <= begin {
+                return None;
+            }
+
+            let seg = RecordingSegment::new(name, begin, end, size_mb);
+            seg.intersects(range_start, range_end).then_some(seg)
+        })
+        .collect();
+    segments.sort_by_key(|s| s.begin);
+    segments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{FixedOffset, TimeZone};
+    use serde_json::json;
+
+    #[test]
+    fn normalize_xmeye_recordings_returns_all_files_without_cap_in_utc() {
+        let offset = FixedOffset::east_opt(3600).unwrap();
+        let range_start = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        let range_end = Utc.with_ymd_and_hms(2026, 12, 4, 23, 59, 59).unwrap();
+
+        // Create 8 files (> legacy MAX_FILES = 5) in reverse order to verify no cap and sorting
+        let files: Vec<Value> = (0..8)
+            .rev()
+            .map(|i| {
+                let hour = 10 + i;
+                json!({
+                    "FileName": format!("/idea0/2026-12-04/001/{hour:02}.00.00.h264"),
+                    "FileLength": format!("0x{:X}", 1024 * (i + 1)),
+                    "BeginTime": format!("2026-12-04 {hour:02}:00:00"),
+                    "EndTime": format!("2026-12-04 {hour:02}:10:00")
+                })
+            })
+            .collect();
+
+        let segments = normalize_xmeye_recordings(&files, Some(offset), range_start, range_end);
+        assert_eq!(segments.len(), 8);
+        // First item corresponds to local 10:00 -> 09:00 UTC
+        assert_eq!(
+            segments[0].begin,
+            Utc.with_ymd_and_hms(2026, 12, 4, 9, 0, 0).unwrap()
+        );
+        assert_eq!(
+            segments[0].end,
+            Utc.with_ymd_and_hms(2026, 12, 4, 9, 10, 0).unwrap()
+        );
+        assert_eq!(segments[0].duration_secs, 600);
+        assert!((segments[0].size_mb - 1.0).abs() < 1e-6);
+        assert_eq!(
+            segments[7].begin,
+            Utc.with_ymd_and_hms(2026, 12, 4, 16, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn normalize_xmeye_recordings_filters_non_intersecting_and_invalid_entries() {
+        let offset = FixedOffset::east_opt(0).unwrap();
+        let range_start = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+        let range_end = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+
+        let files = vec![
+            json!({
+                "FileName": "before.h264",
+                "FileLength": "0x400",
+                "BeginTime": "2026-12-04 09:00:00",
+                "EndTime": "2026-12-04 10:00:00"
+            }),
+            json!({
+                "FileName": "invalid_date.h264",
+                "FileLength": "0x400",
+                "BeginTime": "?",
+                "EndTime": "?"
+            }),
+            json!({
+                "FileName": "inside.h264",
+                "FileLength": "0x800",
+                "BeginTime": "2026-12-04 11:30:00",
+                "EndTime": "2026-12-04 12:15:00"
+            }),
+        ];
+
+        let segments = normalize_xmeye_recordings(&files, Some(offset), range_start, range_end);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].name, "inside.h264");
+        assert!((segments[0].size_mb - 2.0).abs() < 1e-6);
     }
 }

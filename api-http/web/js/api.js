@@ -157,6 +157,14 @@ class ApiClient {
     return await this.request(`/api/v1/cameras/${id}/recordings/summary?days=${days}`);
   }
 
+  async getRecordingTimeline(id, from, to, options = {}) {
+    const params = new URLSearchParams({ from, to });
+    return await this.request(
+      `/api/v1/cameras/${id}/recordings/timeline?${params.toString()}`,
+      options,
+    );
+  }
+
   async getRecordingsList(id, date, clipSeconds = 30) {
     const params = new URLSearchParams();
     if (date) params.set('date', date);

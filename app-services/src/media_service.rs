@@ -6,7 +6,10 @@ use api_camera::{
 use app_core::{
     CameraId,
     domain::{
-        camera::{CameraData, Recording, RecordingSummary, SnapshotMethod, SnapshotSource},
+        camera::{
+            CameraData, Recording, RecordingSegment, RecordingSummary, SnapshotMethod,
+            SnapshotSource,
+        },
         object::Object,
     },
     traits::{api_camera_client::ApiCameraClient, object_detector::ObjectDetector},
@@ -14,9 +17,20 @@ use app_core::{
 use chrono::{DateTime, Duration, Utc};
 use repository::memory_repository::MemoryRepository;
 use std::sync::Arc;
+use thiserror::Error;
 use tokio::sync::Mutex;
 
 pub const MAX_API_SNAPSHOT_FAILURES_BEFORE_RTSP_SWITCH: u32 = 5;
+pub const MAX_TIMELINE_SPAN_HOURS: i64 = 48;
+
+/// Typed errors returned by [`MediaService`] timeline/range operations.
+#[derive(Debug, Error)]
+pub enum MediaServiceError {
+    #[error("{0}")]
+    InvalidRange(String),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
 
 pub struct MediaService {
     repository: Arc<MemoryRepository>,
@@ -234,6 +248,30 @@ impl MediaService {
         };
 
         api_client.get_recording_list(date, clip).await
+    }
+
+    pub async fn get_recording_timeline(
+        &self,
+        camera_id: CameraId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> std::result::Result<Vec<RecordingSegment>, MediaServiceError> {
+        if from >= to {
+            return Err(MediaServiceError::InvalidRange(
+                "`from` must be earlier than `to`".to_string(),
+            ));
+        }
+        if to - from > Duration::hours(MAX_TIMELINE_SPAN_HOURS) {
+            return Err(MediaServiceError::InvalidRange(format!(
+                "timeline range cannot exceed {MAX_TIMELINE_SPAN_HOURS} hours"
+            )));
+        }
+
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
+        let mut segments = api_client.get_recordings_range(from, to).await?;
+        segments.retain(|seg| seg.end > seg.begin && seg.intersects(from, to));
+        segments.sort_by_key(|seg| seg.begin);
+        Ok(segments)
     }
 
     pub async fn download_recording(
@@ -547,5 +585,112 @@ mod tests {
             repo.get_camera(1).await.unwrap().snapshot_method,
             SnapshotMethod::Rtsp
         );
+    }
+
+    struct MockApiCameraClient {
+        segments: Vec<app_core::domain::camera::RecordingSegment>,
+    }
+
+    #[async_trait]
+    impl ApiCameraClient for MockApiCameraClient {
+        async fn init(&mut self, _: Option<String>, _: Option<String>, _: Option<String>) {}
+        async fn get_recordings(
+            &self,
+            _: DateTime<Utc>,
+            _: Duration,
+        ) -> Result<Vec<Recording>> {
+            Ok(vec![])
+        }
+        async fn get_recordings_range(
+            &self,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+        ) -> Result<Vec<app_core::domain::camera::RecordingSegment>> {
+            Ok(self.segments.clone())
+        }
+        async fn get_recording_summary(
+            &self,
+            _: Option<DateTime<Utc>>,
+            _: Option<DateTime<Utc>>,
+        ) -> Result<RecordingSummary> {
+            Ok(RecordingSummary::default())
+        }
+        async fn get_recording_list(
+            &self,
+            _: DateTime<Utc>,
+            _: Duration,
+        ) -> Result<Vec<Recording>> {
+            Ok(vec![])
+        }
+        async fn download_recording(
+            &self,
+            _: &[Recording],
+            _: DateTime<Utc>,
+            _: Duration,
+            _: String,
+        ) -> Result<String> {
+            Err(anyhow!("not used"))
+        }
+        async fn set_optical_zoom(&self, _: u8) -> Result<()> {
+            Ok(())
+        }
+        async fn reboot(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn get_recording_timeline_validates_range_and_sorts_intersecting_segments() {
+        use app_core::domain::camera::RecordingSegment;
+        use chrono::TimeZone;
+
+        let (_store, repo, _client, media_service) = setup_media_service(true, true).await;
+        let from = Utc.with_ymd_and_hms(2026, 12, 4, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap();
+
+        let seg_late = RecordingSegment::new(
+            "late",
+            Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 15, 10, 0).unwrap(),
+            5.0,
+        );
+        let seg_early = RecordingSegment::new(
+            "early",
+            Utc.with_ymd_and_hms(2026, 12, 3, 23, 50, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 0, 5, 0).unwrap(),
+            3.0,
+        );
+        let seg_outside = RecordingSegment::new(
+            "outside",
+            Utc.with_ymd_and_hms(2026, 12, 5, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 5, 0, 5, 0).unwrap(),
+            1.0,
+        );
+
+        let mock_api: Arc<dyn ApiCameraClient> = Arc::new(MockApiCameraClient {
+            segments: vec![seg_late.clone(), seg_outside, seg_early.clone()],
+        });
+        repo.set_api_camera_client(1, None, Some(mock_api)).await;
+
+        assert!(matches!(
+            media_service.get_recording_timeline(1, to, from).await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+        assert!(matches!(
+            media_service.get_recording_timeline(1, from, from).await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+        assert!(matches!(
+            media_service
+                .get_recording_timeline(1, from, from + Duration::hours(48) + Duration::seconds(1))
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+
+        let result = media_service
+            .get_recording_timeline(1, from, to)
+            .await
+            .unwrap();
+        assert_eq!(result, vec![seg_early, seg_late]);
     }
 }
