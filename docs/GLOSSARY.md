@@ -58,6 +58,19 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 
 ---
 
+## Recording Playback & Clipping
+
+| Term | Code Symbol | Definition |
+|------|-------------|------------|
+| **Recording Segment** | `RecordingSegment` | Normalized camera recording interval with canonical UTC `[begin, end)` timestamps, duration in seconds, size in MB, and vendor file/URI identifier returned by range queries. |
+| **Day Timeline** | `RecordingTimeline` | Interactive 24-hour local-day view (`[viewStart, viewEnd]`, structured for future zoom) rendering painted `RecordingSegment` intervals, a seekable playhead, and optional clip handles. |
+| **Playback Window** | `PlaybackWindow` / `window_seconds` | Bounded browser-compatible H.264/AAC MP4 slice (default `120s`) generated on demand from a `RecordingSegment`, served with HTTP `206 Partial Content` and lookahead prefetching. |
+| **Playback Cache** | `PlaybackCache` / `http.recording_playback` | Bounded temporary disk cache (`data/playback_cache/`, LRU `cache_max_mb` + `cache_ttl_minutes`) with single-flight deduplication storing reusable raw camera downloads and H.264 MP4 playback windows. |
+| **Clip Selection** | `ClipRange` | User-selected `[start, end]` download interval constrained within a single `RecordingSegment` and `MAX_DOWNLOAD_SECONDS` (`600s`), adjustable via draggable timeline handles and `HH:MM:SS` inputs. |
+| **ISAPI Broad Search Fallback** | `HikvisionIsapiApiCameraClient` | Recording search strategy that omits the strict `//metadata.psia.org/VideoMotion` filter to return continuous and motion recordings alike, falling back automatically to `VideoMotion` on firmwares that require it. |
+
+---
+
 ## Live Streaming
 
 | Term | Code Symbol | Definition |
