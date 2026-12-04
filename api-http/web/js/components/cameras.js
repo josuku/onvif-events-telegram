@@ -9,6 +9,7 @@ import {
   renderBlobToImage,
   revokeImageBlobUrl,
 } from '../live-stream.js';
+import { bindHorizontalSwipe, getAdjacentNavigation } from '../modal-nav.js';
 
 export class CamerasComponent {
   constructor(app) {
@@ -107,6 +108,8 @@ export class CamerasComponent {
     this.dialogLiveYoloBtn = document.getElementById('dialog-toggle-live-yolo-btn');
     this.dialogLiveYoloLabel = document.getElementById('dialog-toggle-live-yolo-label');
     this.dialogFullscreenBtn = document.getElementById('dialog-fullscreen-btn');
+    this.mediaPrevBtn = document.getElementById('media-prev-btn');
+    this.mediaNextBtn = document.getElementById('media-next-btn');
     this.dialogLiveBadge = document.getElementById('dialog-live-badge');
     this.dialogLiveBadgeText = document.getElementById('dialog-live-badge-text');
     this.dialogLiveError = document.getElementById('dialog-live-error');
@@ -220,6 +223,22 @@ export class CamerasComponent {
       this.enterFullscreen({ origin: 'modal' });
     });
 
+    this.mediaPrevBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.navigateCamera(-1);
+    });
+
+    this.mediaNextBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.navigateCamera(1);
+    });
+
+    this.mediaSwipeGuard = bindHorizontalSwipe(this.viewportContainer, {
+      onPrev: () => this.navigateCamera(-1),
+      onNext: () => this.navigateCamera(1),
+      isEnabled: () => Boolean(this.mediaDialog?.open),
+    });
+
     // Fullscreen HUD buttons
     this.fullscreenExitBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -253,6 +272,18 @@ export class CamerasComponent {
     // Reveal HUD on tap, pointer movement, or keyboard focus
     ['pointerdown', 'pointermove', 'focusin', 'keydown'].forEach((evt) => {
       this.viewportContainer?.addEventListener(evt, (e) => {
+        if (evt === 'keydown' && this.mediaDialog?.open) {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            this.navigateCamera(-1);
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            this.navigateCamera(1);
+            return;
+          }
+        }
         if (!this.fullscreen.active) return;
         if (evt === 'keydown' && e.key === 'Escape' && this.fullscreen.mode === 'css') {
           e.preventDefault();
@@ -262,6 +293,17 @@ export class CamerasComponent {
         }
         this.fullscreen.notifyHudInteraction();
       });
+    });
+
+    this.mediaDialog?.addEventListener('keydown', (e) => {
+      if (!this.mediaDialog.open || this.fullscreen.active) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        this.navigateCamera(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        this.navigateCamera(1);
+      }
     });
 
     // Prevent Escape in CSS fallback fullscreen from closing the underlying modal when launched from modal
@@ -321,6 +363,7 @@ export class CamerasComponent {
       this.resultsBar?.classList.add('hidden');
       this.hideLoading();
       this.activeCameraId = null;
+      this.syncCameraNavButtons();
     });
   }
 
@@ -1130,6 +1173,7 @@ export class CamerasComponent {
 
     const id = Number(cameraId);
     this.activeCameraId = id;
+    this.syncCameraNavButtons();
     const camera = this.cameras.find(c => Number(c.id) === id);
 
     this.dialogTitle.textContent = camera ? camera.name : `Camera ${id}`;
@@ -1172,14 +1216,52 @@ export class CamerasComponent {
         isAlreadyLive ? 'live' : 'connecting',
         isAlreadyLive ? '' : 'Connecting...'
       );
-      this.mediaDialog.showModal();
+      if (!this.mediaDialog.open) {
+        this.mediaDialog.showModal();
+      }
       return { id, mode };
     }
 
     this.modalQuality = STREAM_QUALITY.GRID;
     this.setModalLiveState('snapshot', '');
-    this.mediaDialog.showModal();
+    if (!this.mediaDialog.open) {
+      this.mediaDialog.showModal();
+    }
     return { id, mode };
+  }
+
+  syncCameraNavButtons() {
+    const idx =
+      this.activeCameraId !== null
+        ? this.cameras.findIndex((c) => Number(c.id) === Number(this.activeCameraId))
+        : -1;
+    const nav = getAdjacentNavigation(this.cameras, idx);
+    this.mediaPrevBtn?.classList.toggle('hidden', !nav.hasPrev);
+    this.mediaNextBtn?.classList.toggle('hidden', !nav.hasNext);
+  }
+
+  async navigateCamera(delta) {
+    if (this.activeCameraId === null || this.cameras.length === 0) return;
+    const idx = this.cameras.findIndex((c) => Number(c.id) === Number(this.activeCameraId));
+    const nav = getAdjacentNavigation(this.cameras, idx);
+    const target = delta < 0 ? nav.prevItem : nav.nextItem;
+    if (!target) return;
+
+    const wasLive =
+      this.modalLiveState.state === 'live' || this.modalLiveState.state === 'connecting';
+    const preferredQuality = this.modalQuality || STREAM_QUALITY.GRID;
+    const origin = this.fullscreen.active ? this.fullscreen.origin : 'modal';
+
+    const { id, mode } = this.#prepareMediaDialog(target.id, 'preview-click', origin);
+    if (this.fullscreen.active) {
+      this.fullscreen.notifyHudInteraction();
+    }
+
+    if (wasLive && mode === 'snapshot') {
+      this.startModalLive({ quality: preferredQuality });
+    } else if (mode === 'snapshot') {
+      await this.loadSnapshotInDialog(id);
+    }
   }
 
   async openMediaDialog(cameraId, intent = 'snapshot', { origin = 'modal' } = {}) {
@@ -1200,6 +1282,9 @@ export class CamerasComponent {
 
     try {
       const blob = await api.fetchSnapshotBlob(cameraId);
+      if (Number(this.activeCameraId) !== Number(cameraId)) {
+        return;
+      }
       if (this.activeBlobUrl) {
         URL.revokeObjectURL(this.activeBlobUrl);
       }
@@ -1209,12 +1294,19 @@ export class CamerasComponent {
       await new Promise((resolve) => {
         this.dialogImg.onload = resolve;
       });
+      if (Number(this.activeCameraId) !== Number(cameraId)) {
+        return;
+      }
 
       document.getElementById('snapshot-timestamp').textContent = `Updated: ${new Date().toLocaleTimeString()}`;
     } catch (err) {
-      this.app.showToast(`Snapshot error: ${err.message}`, 'error');
+      if (Number(this.activeCameraId) === Number(cameraId)) {
+        this.app.showToast(`Snapshot error: ${err.message}`, 'error');
+      }
     } finally {
-      this.hideLoading();
+      if (Number(this.activeCameraId) === Number(cameraId)) {
+        this.hideLoading();
+      }
     }
   }
 

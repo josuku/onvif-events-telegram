@@ -443,6 +443,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         };
 
@@ -575,6 +576,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         }
     }
@@ -871,6 +873,11 @@ mod tests {
         assert!(index_html.contains("closedby=\"any\""));
         assert!(index_html.contains("id=\"event-detail-canvas\""));
         assert!(index_html.contains("id=\"event-detail-toggle-boxes-btn\""));
+        assert!(index_html.contains("id=\"event-detail-fullscreen-btn\""));
+        assert!(index_html.contains("id=\"event-detail-prev-btn\""));
+        assert!(index_html.contains("id=\"event-detail-next-btn\""));
+        assert!(index_html.contains("id=\"media-prev-btn\""));
+        assert!(index_html.contains("id=\"media-next-btn\""));
         assert!(index_html.contains("id=\"event-detail-objects\""));
         assert!(index_html.contains("id=\"event-detail-delete-btn\""));
         assert!(index_html.contains("id=\"event-detail-go-recording-btn\""));
@@ -882,6 +889,7 @@ mod tests {
         assert!(index_html.contains("id=\"cfg-events-cleanup-mode\""));
 
         assert!(crate::WebAssets::get("js/event-helpers.js").is_some());
+        assert!(crate::WebAssets::get("js/modal-nav.js").is_some());
         let api_asset = crate::WebAssets::get("js/api.js").unwrap();
         let api_js = std::str::from_utf8(&api_asset.data).unwrap();
         assert!(api_js.contains("deleteEvent"));
@@ -934,6 +942,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         };
 
@@ -1078,6 +1087,7 @@ mod tests {
                 last_notification_by_chat_id: HashMap::new(),
                 today_notifications: vec![],
                 event_subscription_failures: 0,
+                api_snapshot_failures: 0,
             },
         };
         let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x42, 0xFF, 0xD9];

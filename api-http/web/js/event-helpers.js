@@ -108,3 +108,57 @@ export function formatBoundingBox(obj) {
   if (!coords) return '—';
   return `[${coords.map((v) => Math.round(v)).join(', ')}]`;
 }
+
+/**
+ * Per-camera local cache for SD recording summaries. Avoids hammering the
+ * camera API when inspecting multiple events from the same camera until the
+ * user clicks Refresh or reloads the page.
+ */
+export class RecordingSummaryCache {
+  constructor() {
+    this.entries = new Map();
+    this.inFlight = new Map();
+  }
+
+  clear() {
+    this.entries.clear();
+    this.inFlight.clear();
+  }
+
+  async getOrFetch(cameraId, lookbackDays, fetcher) {
+    const key = Number(cameraId);
+    const days = Number(lookbackDays) || 7;
+    const cached = this.entries.get(key);
+
+    if (cached && (cached.failed || cached.lookbackDays >= days)) {
+      if (cached.failed) {
+        throw cached.error;
+      }
+      return cached.summary;
+    }
+
+    const pending = this.inFlight.get(key);
+    if (pending && pending.lookbackDays >= days) {
+      return pending.promise;
+    }
+
+    const promise = (async () => {
+      try {
+        const summary = await fetcher(key, days);
+        this.entries.set(key, { lookbackDays: days, summary, failed: false, error: null });
+        return summary;
+      } catch (err) {
+        this.entries.set(key, { lookbackDays: days, summary: null, failed: true, error: err });
+        throw err;
+      } finally {
+        const active = this.inFlight.get(key);
+        if (active && active.promise === promise) {
+          this.inFlight.delete(key);
+        }
+      }
+    })();
+
+    this.inFlight.set(key, { lookbackDays: days, promise });
+    return promise;
+  }
+}

@@ -1,9 +1,12 @@
 import { api } from '../api.js';
 import {
+  RecordingSummaryCache,
   computeSummaryLookbackDays,
   extractObjectBbox,
   isEventWithinRecordingSummary,
 } from '../event-helpers.js';
+import { FullscreenViewerController } from '../live-stream.js';
+import { bindHorizontalSwipe, getAdjacentNavigation } from '../modal-nav.js';
 
 const EVENT_TYPE_LABELS = {
   motion: 'Motion',
@@ -37,6 +40,16 @@ export class EventsComponent {
     this.objectClassesLoaded = false;
     this.deleting = false;
     this.showDetailBoxes = false;
+    this.recordingSummaryCache = new RecordingSummaryCache();
+    this.detailFullscreen = new FullscreenViewerController({
+      setScrollLock: (locked) => {
+        if (typeof document !== 'undefined') {
+          document.documentElement.classList.toggle('fullscreen-scroll-locked', locked);
+          document.body.classList.toggle('fullscreen-scroll-locked', locked);
+        }
+      },
+      onStateChange: (fsState) => this.applyDetailFullscreenState(fsState),
+    });
 
     this.gridEl = document.getElementById('events-grid');
     this.emptyEl = document.getElementById('events-empty');
@@ -66,11 +79,18 @@ export class EventsComponent {
     this.clearBtn = document.getElementById('events-clear-filters-btn');
 
     this.detailDialog = document.getElementById('event-detail-dialog');
+    this.detailViewport = document.getElementById('event-detail-viewport');
     this.detailTitle = document.getElementById('event-detail-title');
     this.detailSubtitle = document.getElementById('event-detail-subtitle');
     this.detailImg = document.getElementById('event-detail-img');
     this.detailCanvas = document.getElementById('event-detail-canvas');
     this.detailImgPlaceholder = document.getElementById('event-detail-img-placeholder');
+    this.detailPrevBtn = document.getElementById('event-detail-prev-btn');
+    this.detailNextBtn = document.getElementById('event-detail-next-btn');
+    this.detailFullscreenTitle = document.getElementById('event-detail-fullscreen-title');
+    this.detailFullscreenExitBtn = document.getElementById('event-detail-fullscreen-exit-btn');
+    this.detailFullscreenBoxesBtn = document.getElementById('event-detail-fullscreen-boxes-btn');
+    this.detailFullscreenBoxesLabel = document.getElementById('event-detail-fullscreen-boxes-label');
     this.detailCamera = document.getElementById('event-detail-camera');
     this.detailType = document.getElementById('event-detail-type');
     this.detailTimestamp = document.getElementById('event-detail-timestamp');
@@ -80,6 +100,7 @@ export class EventsComponent {
     this.detailDeleteBtn = document.getElementById('event-detail-delete-btn');
     this.detailToggleBoxesBtn = document.getElementById('event-detail-toggle-boxes-btn');
     this.detailToggleBoxesLabel = document.getElementById('event-detail-toggle-boxes-label');
+    this.detailFullscreenBtn = document.getElementById('event-detail-fullscreen-btn');
     this.detailGoRecordingBtn = document.getElementById('event-detail-go-recording-btn');
     this.detailCloseBtn = document.getElementById('event-detail-close-btn');
     this.detailFooterCloseBtn = document.getElementById('event-detail-footer-close-btn');
@@ -90,6 +111,7 @@ export class EventsComponent {
 
   initEvents() {
     this.refreshBtn?.addEventListener('click', () => {
+      this.recordingSummaryCache.clear();
       this.load(this.currentPage);
     });
 
@@ -155,15 +177,110 @@ export class EventsComponent {
       this.toggleDetailBoxes();
     });
 
+    this.detailFullscreenBtn?.addEventListener('click', () => {
+      this.enterDetailFullscreen();
+    });
+
+    this.detailFullscreenExitBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.exitDetailFullscreen();
+    });
+
+    this.detailFullscreenBoxesBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleDetailBoxes();
+      this.detailFullscreen.notifyHudInteraction();
+    });
+
+    this.detailPrevBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.navigateEvent(-1);
+    });
+
+    this.detailNextBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.navigateEvent(1);
+    });
+
+    this.detailSwipeGuard = bindHorizontalSwipe(this.detailViewport, {
+      onPrev: () => this.navigateEvent(-1),
+      onNext: () => this.navigateEvent(1),
+      isEnabled: () => Boolean(this.detailDialog?.open),
+    });
+
+    this.detailImg?.addEventListener('click', () => {
+      if (this.detailSwipeGuard?.consumeRecentSwipe()) return;
+      if (!this.activeEvent?.has_snapshot || this.detailFullscreen.active) return;
+      this.enterDetailFullscreen();
+    });
+
+    ['pointerdown', 'pointermove', 'focusin', 'keydown'].forEach((evt) => {
+      this.detailViewport?.addEventListener(evt, (e) => {
+        if (evt === 'keydown' && this.detailDialog?.open) {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            this.navigateEvent(-1);
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            this.navigateEvent(1);
+            return;
+          }
+        }
+        if (!this.detailFullscreen.active) return;
+        if (evt === 'keydown' && e.key === 'Escape' && this.detailFullscreen.mode === 'css') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.exitDetailFullscreen();
+          return;
+        }
+        this.detailFullscreen.notifyHudInteraction();
+      });
+    });
+
+    this.detailDialog?.addEventListener('keydown', (e) => {
+      if (!this.detailDialog.open || this.detailFullscreen.active) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        this.navigateEvent(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        this.navigateEvent(1);
+      }
+    });
+
+    this.detailDialog?.addEventListener('cancel', (e) => {
+      if (this.detailFullscreen.active && this.detailFullscreen.mode === 'css') {
+        e.preventDefault();
+        this.exitDetailFullscreen();
+      }
+    });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', () => {
+        this.detailFullscreen.handleFullscreenChange();
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', () => this.detailFullscreen.handleViewportResize());
+      window.addEventListener('orientationchange', () => this.detailFullscreen.handleViewportResize());
+    }
+
     this.detailGoRecordingBtn?.addEventListener('click', () => {
       this.goToRecordingForActiveEvent();
     });
 
     this.detailDialog?.addEventListener('close', () => {
+      if (this.detailFullscreen.active) {
+        this.detailFullscreen.exit();
+      }
       this.modalRequestSeq += 1;
       this.activeEvent = null;
       this.showDetailBoxes = false;
       this.syncDetailBoxesToggle();
+      this.syncDetailNavButtons();
+      this.detailFullscreenBtn?.classList.add('hidden');
       this.clearDetailCanvas();
       this.detailDialog.returnValue = '';
       if (this.detailImg) {
@@ -171,6 +288,7 @@ export class EventsComponent {
         this.detailImg.onerror = null;
         this.detailImg.removeAttribute('src');
         this.detailImg.classList.add('hidden');
+        this.detailImg.classList.remove('is-clickable');
       }
       this.detailImgPlaceholder?.classList.add('hidden');
     });
@@ -592,11 +710,20 @@ export class EventsComponent {
     this.showDetailBoxes = false;
     this.clearDetailCanvas();
     this.syncDetailBoxesToggle(hasDrawableBoxes);
+    this.syncDetailNavButtons();
+
+    if (this.detailFullscreenTitle) {
+      this.detailFullscreenTitle.textContent = `${ev.camera_name || 'Event'} • ${formattedTime}`;
+    }
+    if (this.detailFullscreenBtn) {
+      this.detailFullscreenBtn.classList.toggle('hidden', !ev.has_snapshot);
+    }
 
     if (this.detailImg && this.detailImgPlaceholder) {
       if (ev.has_snapshot) {
         this.detailImgPlaceholder.classList.add('hidden');
         this.detailImg.classList.remove('hidden');
+        this.detailImg.classList.add('is-clickable');
         this.detailImg.alt = `${ev.camera_name} ${eventTypeLabel} snapshot`;
         this.detailImg.onload = () => {
           if (this.modalRequestSeq !== seq) return;
@@ -607,6 +734,8 @@ export class EventsComponent {
         this.detailImg.onerror = () => {
           if (this.modalRequestSeq !== seq) return;
           this.detailImg.classList.add('hidden');
+          this.detailImg.classList.remove('is-clickable');
+          this.detailFullscreenBtn?.classList.add('hidden');
           this.clearDetailCanvas();
           this.showDetailBoxes = false;
           this.syncDetailBoxesToggle(false);
@@ -619,6 +748,7 @@ export class EventsComponent {
         this.detailImg.onerror = null;
         this.detailImg.removeAttribute('src');
         this.detailImg.classList.add('hidden');
+        this.detailImg.classList.remove('is-clickable');
         this.detailImgPlaceholder.textContent = 'No snapshot stored';
         this.detailImgPlaceholder.classList.remove('hidden');
       }
@@ -637,18 +767,73 @@ export class EventsComponent {
       this.detailRecordingStatus.textContent = 'Checking SD recordings...';
     }
 
-    this.detailDialog.showModal();
+    if (!this.detailDialog.open) {
+      this.detailDialog.showModal();
+    }
     this.checkRecordingAvailability(ev, seq);
   }
 
+  applyDetailFullscreenState(fsState) {
+    const container = this.detailViewport;
+    if (!container) return;
+
+    container.classList.toggle('is-fullscreen', fsState.active);
+    container.classList.toggle('is-fullscreen-native', fsState.active && fsState.mode === 'native');
+    container.classList.toggle('is-fullscreen-css', fsState.active && fsState.mode === 'css');
+    container.classList.toggle('is-rotated-portrait', fsState.active && fsState.mode === 'css' && fsState.rotated);
+    container.classList.toggle('is-hud-hidden', fsState.active && !fsState.hudVisible);
+  }
+
+  async enterDetailFullscreen() {
+    if (!this.detailViewport || !this.activeEvent?.has_snapshot) return;
+    await this.detailFullscreen.enter({
+      element: this.detailViewport,
+      origin: 'modal',
+      liveState: 'snapshot',
+    });
+    this.detailViewport.focus?.({ preventScroll: true });
+  }
+
+  async exitDetailFullscreen() {
+    await this.detailFullscreen.exit();
+  }
+
+  syncDetailNavButtons() {
+    const idx = this.activeEvent
+      ? this.currentEvents.findIndex((item) => Number(item.id) === Number(this.activeEvent.id))
+      : -1;
+    const nav = getAdjacentNavigation(this.currentEvents, idx);
+    this.detailPrevBtn?.classList.toggle('hidden', !nav.hasPrev);
+    this.detailNextBtn?.classList.toggle('hidden', !nav.hasNext);
+  }
+
+  navigateEvent(delta) {
+    if (!this.activeEvent || this.currentEvents.length === 0) return;
+    const idx = this.currentEvents.findIndex(
+      (item) => Number(item.id) === Number(this.activeEvent.id)
+    );
+    const nav = getAdjacentNavigation(this.currentEvents, idx);
+    const target = delta < 0 ? nav.prevItem : nav.nextItem;
+    if (!target) return;
+    this.openEventModal(target);
+    if (this.detailFullscreen.active) {
+      this.detailFullscreen.notifyHudInteraction();
+    }
+  }
+
   syncDetailBoxesToggle(visible = false) {
-    if (!this.detailToggleBoxesBtn) return;
-    this.detailToggleBoxesBtn.classList.toggle('hidden', !visible);
-    this.detailToggleBoxesBtn.setAttribute('aria-pressed', this.showDetailBoxes ? 'true' : 'false');
-    this.detailToggleBoxesBtn.classList.toggle('btn-primary', this.showDetailBoxes);
-    this.detailToggleBoxesBtn.classList.toggle('btn-secondary', !this.showDetailBoxes);
-    if (this.detailToggleBoxesLabel) {
-      this.detailToggleBoxesLabel.textContent = this.showDetailBoxes ? 'Boxes: ON' : 'Boxes: OFF';
+    for (const [btn, labelEl] of [
+      [this.detailToggleBoxesBtn, this.detailToggleBoxesLabel],
+      [this.detailFullscreenBoxesBtn, this.detailFullscreenBoxesLabel],
+    ]) {
+      if (!btn) continue;
+      btn.classList.toggle('hidden', !visible);
+      btn.setAttribute('aria-pressed', this.showDetailBoxes ? 'true' : 'false');
+      btn.classList.toggle('btn-primary', this.showDetailBoxes);
+      btn.classList.toggle('btn-secondary', !this.showDetailBoxes);
+      if (labelEl) {
+        labelEl.textContent = this.showDetailBoxes ? 'Boxes: ON' : 'Boxes: OFF';
+      }
     }
   }
 
@@ -751,7 +936,11 @@ export class EventsComponent {
   async checkRecordingAvailability(ev, seq) {
     try {
       const lookbackDays = computeSummaryLookbackDays(ev.timestamp);
-      const summary = await api.getRecordingsSummary(ev.camera_id, lookbackDays);
+      const summary = await this.recordingSummaryCache.getOrFetch(
+        ev.camera_id,
+        lookbackDays,
+        (cameraId, days) => api.getRecordingsSummary(cameraId, days)
+      );
       if (this.modalRequestSeq !== seq || !this.detailDialog?.open) return;
 
       const check = isEventWithinRecordingSummary(ev.timestamp, summary);

@@ -516,6 +516,12 @@
           <img id="dialog-snapshot-img" alt="Camera Live Snapshot">
           <canvas id="dialog-detection-canvas"></canvas>
         </div>
+        <button type="button" id="media-prev-btn" class="modal-nav-btn modal-nav-prev hidden" aria-label="Previous camera" title="Previous camera (Left arrow)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <button type="button" id="media-next-btn" class="modal-nav-btn modal-nav-next hidden" aria-label="Next camera" title="Next camera (Right arrow)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
         <div id="dialog-live-badge" class="camera-live-badge hidden" aria-live="polite">
           <span class="camera-live-dot"></span>
           <span id="dialog-live-badge-text" class="camera-live-badge-text"></span>
@@ -671,12 +677,38 @@
     </div>
 
     <div class="dialog-content">
-      <div class="event-detail-media">
+      <div id="event-detail-viewport" class="media-viewport-container event-detail-media" tabindex="-1">
         <div class="canvas-image-wrapper">
           <img id="event-detail-img" class="event-detail-img hidden" alt="Event snapshot">
           <canvas id="event-detail-canvas" class="hidden" aria-hidden="true"></canvas>
         </div>
         <div id="event-detail-img-placeholder" class="event-detail-img-placeholder hidden">No snapshot available</div>
+
+        <button type="button" id="event-detail-prev-btn" class="modal-nav-btn modal-nav-prev hidden" aria-label="Previous event" title="Previous event (Left arrow)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <button type="button" id="event-detail-next-btn" class="modal-nav-btn modal-nav-next hidden" aria-label="Next event" title="Next event (Right arrow)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+
+        <!-- Floating Fullscreen HUD -->
+        <div id="event-detail-fullscreen-hud" class="fullscreen-hud" aria-label="Fullscreen controls">
+          <div class="fullscreen-hud-bar fullscreen-hud-top">
+            <div class="fullscreen-hud-title-group">
+              <span id="event-detail-fullscreen-title" class="fullscreen-camera-title">Event Snapshot</span>
+            </div>
+            <button type="button" id="event-detail-fullscreen-exit-btn" class="btn btn-secondary btn-sm fullscreen-hud-btn" aria-label="Exit fullscreen" title="Exit fullscreen">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
+              <span>Exit</span>
+            </button>
+          </div>
+          <div class="fullscreen-hud-bar fullscreen-hud-bottom">
+            <button type="button" id="event-detail-fullscreen-boxes-btn" class="btn btn-secondary btn-sm fullscreen-hud-btn hidden" aria-pressed="false" title="Toggle YOLO bounding boxes overlay">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="3"/></svg>
+              <span id="event-detail-fullscreen-boxes-label">Boxes: OFF</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       <dl class="event-detail-meta">
@@ -699,7 +731,13 @@
       </dl>
 
       <section class="event-detail-objects-section" aria-labelledby="event-detail-objects-heading">
-        <h3 id="event-detail-objects-heading">Detected Objects</h3>
+        <div class="event-detail-objects-header">
+          <h3 id="event-detail-objects-heading">Detected Objects</h3>
+          <button type="button" id="event-detail-toggle-boxes-btn" class="btn btn-secondary btn-sm hidden" aria-pressed="false" title="Toggle YOLO bounding boxes overlay">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="3"/></svg>
+            <span id="event-detail-toggle-boxes-label">Boxes: OFF</span>
+          </button>
+        </div>
         <ul id="event-detail-objects" class="event-detail-objects-list"></ul>
       </section>
 
@@ -711,9 +749,9 @@
         <button type="button" id="event-detail-delete-btn" class="btn btn-danger">Delete</button>
       </div>
       <div class="dialog-footer-right">
-        <button type="button" id="event-detail-toggle-boxes-btn" class="btn btn-secondary hidden" aria-pressed="false" title="Toggle YOLO bounding boxes overlay">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="12" cy="12" r="3"/></svg>
-          <span id="event-detail-toggle-boxes-label">Boxes: OFF</span>
+        <button type="button" id="event-detail-fullscreen-btn" class="btn btn-secondary hidden" aria-label="Enter fullscreen" title="Fullscreen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+          <span>Fullscreen</span>
         </button>
         <button type="button" id="event-detail-go-recording-btn" class="btn btn-primary hidden" disabled>Go to Recording</button>
         <button type="button" id="event-detail-footer-close-btn" class="btn btn-secondary">Close</button>

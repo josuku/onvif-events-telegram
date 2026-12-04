@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  RecordingSummaryCache,
   buildRecordingQueryTimestamp,
   computeSummaryLookbackDays,
   extractObjectBbox,
@@ -10,6 +11,10 @@ import {
   toLocalDateKey,
   toLocalTimeString,
 } from '../web/js/event-helpers.js';
+import {
+  detectHorizontalSwipe,
+  getAdjacentNavigation,
+} from '../web/js/modal-nav.js';
 
 test('isEventWithinRecordingSummary enables link only when total_files > 0 and local date is within [first_begin, last_end]', () => {
   const summary = {
@@ -109,4 +114,75 @@ test('extractObjectBbox normalizes flat, nested, and array bboxes and rejects in
   assert.equal(extractObjectBbox({ x1: 100, y1: 20, x2: 50, y2: 220 }), null);
   assert.equal(extractObjectBbox({ x1: 10, y1: 20, x2: Number.NaN, y2: 50 }), null);
   assert.equal(extractObjectBbox(null), null);
+});
+
+test('RecordingSummaryCache caches per camera until cleared or wider lookback needed', async () => {
+  const cache = new RecordingSummaryCache();
+  let calls = 0;
+  const fetcher = async (camId, days) => {
+    calls += 1;
+    return { cameraId: camId, days, total_files: 5 };
+  };
+
+  // Same lookback or narrower lookback hits cache
+  const first = await cache.getOrFetch(1, 7, fetcher);
+  const second = await cache.getOrFetch(1, 7, fetcher);
+  assert.equal(calls, 1);
+  assert.deepEqual(first, second);
+
+  // Wider lookback triggers fresh fetch for that camera
+  const wider = await cache.getOrFetch(1, 14, fetcher);
+  assert.equal(calls, 2);
+  assert.equal(wider.days, 14);
+
+  // Narrower lookback after wider stays cached
+  await cache.getOrFetch(1, 7, fetcher);
+  assert.equal(calls, 2);
+
+  // Clear invalidates cache
+  cache.clear();
+  await cache.getOrFetch(1, 7, fetcher);
+  assert.equal(calls, 3);
+
+  // Failures are also cached until cleared
+  let failCalls = 0;
+  const failingFetcher = async () => {
+    failCalls += 1;
+    throw new Error('Camera offline');
+  };
+  await assert.rejects(() => cache.getOrFetch(2, 7, failingFetcher), /Camera offline/);
+  await assert.rejects(() => cache.getOrFetch(2, 7, failingFetcher), /Camera offline/);
+  assert.equal(failCalls, 1);
+});
+
+test('getAdjacentNavigation and detectHorizontalSwipe handle list bounds and touch gestures', () => {
+  const items = [{ id: 10 }, { id: 20 }, { id: 30 }];
+
+  const first = getAdjacentNavigation(items, 0);
+  assert.equal(first.hasPrev, false);
+  assert.equal(first.hasNext, true);
+  assert.equal(first.nextItem.id, 20);
+  assert.equal(first.positionText, '1 / 3');
+
+  const mid = getAdjacentNavigation(items, 1);
+  assert.equal(mid.hasPrev, true);
+  assert.equal(mid.hasNext, true);
+  assert.equal(mid.prevItem.id, 10);
+  assert.equal(mid.nextItem.id, 30);
+  assert.equal(mid.positionText, '2 / 3');
+
+  const last = getAdjacentNavigation(items, 2);
+  assert.equal(last.hasPrev, true);
+  assert.equal(last.hasNext, false);
+  assert.equal(last.prevItem.id, 20);
+  assert.equal(last.positionText, '3 / 3');
+
+  assert.equal(getAdjacentNavigation([], 0).hasPrev, false);
+
+  // Swiping left moves to next item; swiping right moves to prev item
+  assert.equal(detectHorizontalSwipe(200, 100, 120, 110), 'next');
+  assert.equal(detectHorizontalSwipe(120, 100, 210, 105), 'prev');
+  // Small tap or vertical scroll ignored
+  assert.equal(detectHorizontalSwipe(100, 100, 120, 105), null);
+  assert.equal(detectHorizontalSwipe(100, 100, 160, 220), null);
 });
