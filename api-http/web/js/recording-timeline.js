@@ -59,6 +59,21 @@ export function clampNumber(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+/**
+ * Resolves a normalized [0, 1] timeline pointer ratio from a DOMRect,
+ * mapping clientY when the timeline lives inside a 90deg clockwise rotated
+ * portrait CSS fullscreen stage.
+ */
+export function resolveTimelinePointerRatio(clientX, clientY, rect, isRotatedPortrait = false) {
+  if (!rect) return null;
+  if (isRotatedPortrait) {
+    if (!(rect.height > 0)) return null;
+    return clampNumber((clientY - rect.top) / rect.height, 0, 1);
+  }
+  if (!(rect.width > 0)) return null;
+  return clampNumber((clientX - rect.left) / rect.width, 0, 1);
+}
+
 export function timeToRatio(timeMs, viewStartMs, viewEndMs) {
   const span = viewEndMs - viewStartMs;
   if (!(span > 0)) return 0;
@@ -169,6 +184,7 @@ export class RecordingTimeline {
     this.containerEl = containerEl;
     this.onSeekAttempt = options.onSeekAttempt || null;
     this.onGapClick = options.onGapClick || null;
+    this.isRotated = options.isRotated || null;
 
     const today = new Date();
     const todayKey = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}-${pad2(today.getDate())}`;
@@ -265,8 +281,11 @@ export class RecordingTimeline {
 
   resolvePointer(e) {
     const rect = this.trackEl.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return null;
-    const ratio = clampNumber((e.clientX - rect.left) / rect.width, 0, 1);
+    const isRotated = Boolean(
+      this.isRotated?.() || this.trackEl.closest?.('.is-rotated-portrait'),
+    );
+    const ratio = resolveTimelinePointerRatio(e.clientX, e.clientY, rect, isRotated);
+    if (ratio === null) return null;
     const timestampMs = ratioToTimeMs(ratio, this.viewStartMs, this.viewEndMs);
     const segment = findSegmentAtTime(this.segments, timestampMs);
     return { ratio, timestampMs, segment };

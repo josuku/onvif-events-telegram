@@ -993,6 +993,31 @@ mod tests {
         assert!(player_src.contains("isTimestampInWindow"));
     }
 
+    #[test]
+    fn embedded_web_assets_include_recording_fullscreen_hud() {
+        let index = crate::WebAssets::get("index.html").expect("index.html should be embedded");
+        let html = std::str::from_utf8(&index.data).unwrap();
+        for expected_id in [
+            "id=\"recording-fullscreen-btn\"",
+            "id=\"recording-fullscreen-exit-btn\"",
+            "id=\"recording-fullscreen-hud-top\"",
+            "id=\"recording-fullscreen-hud-bottom\"",
+            "id=\"recording-fullscreen-timeline-slot\"",
+            "id=\"recording-fullscreen-camera-title\"",
+            "id=\"recording-fullscreen-date-label\"",
+            "id=\"recording-fullscreen-status-badge\"",
+        ] {
+            assert!(html.contains(expected_id), "index.html missing {expected_id}");
+        }
+
+        let fs_js = crate::WebAssets::get("js/recording-fullscreen.js")
+            .expect("js/recording-fullscreen.js should be embedded");
+        let fs_src = std::str::from_utf8(&fs_js.data).unwrap();
+        assert!(fs_src.contains("mapPlayerStateToFullscreenLiveState"));
+        assert!(fs_src.contains("dockElementToSlot"));
+        assert!(fs_src.contains("restoreDockedElement"));
+    }
+
     #[tokio::test]
     async fn playback_endpoint_serves_200_206_416_and_validates_auth_and_query() {
         use axum::http::Request;

@@ -297,3 +297,32 @@ test('AutoPauseController pauses active non-grid session (e.g. fullscreen/HD) af
   assert.equal(resumedIds, null);
 });
 
+test('setScrubbing keeps HUD visible during active playback and resumes inactivity timer on release', async () => {
+  const { controller, timers, targetEl } = createHarness({ hudHideDelayMs: 3000 });
+
+  await controller.enter({ element: targetEl, origin: 'recordings', liveState: 'live' });
+  assert.equal(controller.hudVisible, true);
+  assert.equal(timers.pendingCount(), 1);
+
+  // Scrubbing while playing cancels timer and keeps HUD visible
+  controller.setScrubbing(true);
+  assert.equal(timers.pendingCount(), 0);
+  assert.equal(controller.hudVisible, true);
+
+  // Releasing scrub restarts the 3s inactivity timer and auto-hides after timeout
+  controller.setScrubbing(false);
+  assert.equal(timers.pendingCount(), 1);
+  timers.runAll();
+  assert.equal(controller.hudVisible, false);
+
+  // Starting scrub while HUD is hidden reveals HUD immediately
+  controller.setScrubbing(true);
+  assert.equal(controller.hudVisible, true);
+  assert.equal(timers.pendingCount(), 0);
+
+  // Exiting fullscreen resets scrubbing flag cleanly
+  await controller.exit();
+  assert.equal(controller.scrubbing, false);
+});
+
+
