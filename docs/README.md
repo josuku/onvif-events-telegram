@@ -34,7 +34,7 @@ Central index of architectural invariants, module specifications, design decisio
 | [06 — Embedded Web Dashboard](./specs/06-web-dashboard.md) | `rust-embed` Vanilla JS SPA, 4 tabs, Canvas 2D YOLO overlays & feature parity |
 | [07 — Configuration & Persistence](./specs/07-configuration-and-persistence.md) | `config.yaml` schema, secret redaction, SQLite `DbStore` precedence & daily log rotation |
 | [08 — Live RTSP Web Streaming *(Planned)*](./specs/08-live-streaming.md) | Multiplexed binary WebSocket (`/api/v1/stream/ws`), `grid`/`hd` FFmpeg fan-out, modal `Live YOLO` & auto-pause |
-| [09 — Recording Playback & Clipping *(Planned)*](./specs/09-recording-playback-and-clipping.md) | 24h day timeline, hybrid windowed H.264 MP4 playback (`206` Range), bounded disk cache, hybrid fullscreen HUD & single-segment clipping |
+| [09 — Recording Playback & Clipping](./specs/09-recording-playback-and-clipping.md) | 24h day timeline, hybrid windowed H.264 MP4 playback (`206` Range), bounded disk cache, hybrid fullscreen HUD & single-segment clipping |
 
 ## Operations & Workspace Skills
 

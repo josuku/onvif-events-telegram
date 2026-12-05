@@ -1,6 +1,6 @@
 # ADR-011: Hybrid Windowed H.264 MP4 Recording Playback, Bounded Cache, and Day Timeline
 
-- **Status**: Accepted (Pending Impl)
+- **Status**: Accepted (Implemented)
 - **Date**: 2026-12-04
 
 ## Context

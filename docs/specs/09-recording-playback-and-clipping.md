@@ -1,6 +1,6 @@
 # Spec 09 — Recording Playback, Day Timeline & Clipping
 
-> **Status**: Planned (see [ADR-011](../adrs/ADR-011-recording-playback-windowing-and-cache.md))
+> **Status**: Implemented (see [ADR-011](../adrs/ADR-011-recording-playback-windowing-and-cache.md))
 
 ## Purpose
 
