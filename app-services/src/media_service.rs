@@ -1,3 +1,4 @@
+use crate::playback_cache::PlaybackCache;
 use anyhow::{Context, Result};
 use api_camera::{
     dahua_rpc_api_client::DahuaRpcApiCameraClient, dvrip_xmeye_client::DvrIpXmeyeApiCameraClient,
@@ -10,31 +11,43 @@ use app_core::{
             CameraData, Recording, RecordingSegment, RecordingSummary, SnapshotMethod,
             SnapshotSource,
         },
+        config::RecordingPlaybackConfig,
         object::Object,
     },
     traits::{api_camera_client::ApiCameraClient, object_detector::ObjectDetector},
 };
 use chrono::{DateTime, Duration, Utc};
 use repository::memory_repository::MemoryRepository;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
 pub const MAX_API_SNAPSHOT_FAILURES_BEFORE_RTSP_SWITCH: u32 = 5;
 pub const MAX_TIMELINE_SPAN_HOURS: i64 = 48;
 
-/// Typed errors returned by [`MediaService`] timeline/range operations.
+/// Typed errors returned by [`MediaService`] timeline/playback operations.
 #[derive(Debug, Error)]
 pub enum MediaServiceError {
     #[error("{0}")]
     InvalidRange(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+/// Prepared browser-ready MP4 playback window on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackWindowFile {
+    pub path: PathBuf,
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
 }
 
 pub struct MediaService {
     repository: Arc<MemoryRepository>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
+    playback_cache: Arc<PlaybackCache>,
 }
 
 pub struct DetectionOutcome {
@@ -49,10 +62,40 @@ impl MediaService {
         repository: Arc<MemoryRepository>,
         object_detector: Arc<Mutex<dyn ObjectDetector>>,
     ) -> Self {
+        Self::with_playback_config(
+            repository,
+            object_detector,
+            RecordingPlaybackConfig::default(),
+        )
+    }
+
+    pub fn with_playback_config(
+        repository: Arc<MemoryRepository>,
+        object_detector: Arc<Mutex<dyn ObjectDetector>>,
+        playback_config: RecordingPlaybackConfig,
+    ) -> Self {
+        let playback_cache = Arc::new(PlaybackCache::new(playback_config));
+        Self::with_playback_cache(repository, object_detector, playback_cache)
+    }
+
+    pub fn with_playback_cache(
+        repository: Arc<MemoryRepository>,
+        object_detector: Arc<Mutex<dyn ObjectDetector>>,
+        playback_cache: Arc<PlaybackCache>,
+    ) -> Self {
         Self {
             repository,
             object_detector,
+            playback_cache,
         }
+    }
+
+    pub fn playback_config(&self) -> &RecordingPlaybackConfig {
+        self.playback_cache.config()
+    }
+
+    pub fn playback_cache(&self) -> &Arc<PlaybackCache> {
+        &self.playback_cache
     }
 
     pub async fn get_api_camera_client(
@@ -274,6 +317,65 @@ impl MediaService {
         Ok(segments)
     }
 
+    pub async fn prepare_playback_window(
+        &self,
+        camera_id: CameraId,
+        segment_begin: DateTime<Utc>,
+        segment_end: DateTime<Utc>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        segment_name: Option<&str>,
+    ) -> std::result::Result<PlaybackWindowFile, MediaServiceError> {
+        let (win_start, win_end) = clamp_playback_window(
+            segment_begin,
+            segment_end,
+            start,
+            end,
+            self.playback_cache.config().window_seconds,
+        )?;
+
+        if self.repository.get_camera(camera_id).await.is_none() {
+            return Err(MediaServiceError::NotFound(format!(
+                "Camera with id {camera_id} not found"
+            )));
+        }
+
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
+
+        let segment = if let Some(name) = segment_name.map(str::trim).filter(|s| !s.is_empty()) {
+            RecordingSegment::new(name, segment_begin, segment_end, 0.0)
+        } else {
+            let candidates = api_client
+                .get_recordings_range(segment_begin, segment_end)
+                .await?;
+            candidates
+                .iter()
+                .find(|s| s.begin == segment_begin && s.end == segment_end)
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .find(|s| s.begin <= win_start && win_end <= s.end)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    MediaServiceError::NotFound(format!(
+                        "Recording segment [{segment_begin}, {segment_end}) not found for camera {camera_id}"
+                    ))
+                })?
+        };
+
+        let path = self
+            .playback_cache
+            .get_or_prepare_window(camera_id, &segment, win_start, win_end, &api_client)
+            .await?;
+
+        Ok(PlaybackWindowFile {
+            path,
+            window_start: win_start,
+            window_end: win_end,
+        })
+    }
+
     pub async fn download_recording(
         &self,
         camera_id: CameraId,
@@ -316,6 +418,41 @@ impl MediaService {
             camera.onvif_client.get_connection_data().uri,
         ))
     }
+}
+
+/// Validates and clamps a playback request `[start, end]` inside `[segment_begin, segment_end]`
+/// capped to `max_window_seconds`.
+pub fn clamp_playback_window(
+    segment_begin: DateTime<Utc>,
+    segment_end: DateTime<Utc>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    max_window_seconds: u64,
+) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), MediaServiceError> {
+    if segment_begin >= segment_end {
+        return Err(MediaServiceError::InvalidRange(
+            "`segment_begin` must be earlier than `segment_end`".to_string(),
+        ));
+    }
+    if start >= end {
+        return Err(MediaServiceError::InvalidRange(
+            "`start` must be earlier than `end`".to_string(),
+        ));
+    }
+
+    let win_start = start.max(segment_begin);
+    let max_secs = max_window_seconds.max(1) as i64;
+    let win_end = end
+        .min(segment_end)
+        .min(win_start + Duration::seconds(max_secs));
+
+    if win_start >= win_end {
+        return Err(MediaServiceError::InvalidRange(
+            "clamped playback window is empty or outside segment bounds".to_string(),
+        ));
+    }
+
+    Ok((win_start, win_end))
 }
 
 #[cfg(test)]
@@ -631,6 +768,15 @@ mod tests {
         ) -> Result<String> {
             Err(anyhow!("not used"))
         }
+        async fn download_recording_segment_raw(
+            &self,
+            _: &app_core::domain::camera::RecordingSegment,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+            _: &str,
+        ) -> Result<app_core::domain::camera::RawRecordingDownload> {
+            Err(anyhow!("not used"))
+        }
         async fn set_optical_zoom(&self, _: u8) -> Result<()> {
             Ok(())
         }
@@ -692,5 +838,162 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, vec![seg_early, seg_late]);
+    }
+
+    #[tokio::test]
+    async fn prepare_playback_window_clamps_to_window_seconds_and_validates_bounds() {
+        use app_core::domain::{
+            camera::{RawRecordingDownload, RecordingSegment},
+            config::RecordingPlaybackConfig,
+        };
+        use chrono::TimeZone;
+
+        struct PlaybackMockApi {
+            seg: RecordingSegment,
+        }
+
+        #[async_trait]
+        impl ApiCameraClient for PlaybackMockApi {
+            async fn init(&mut self, _: Option<String>, _: Option<String>, _: Option<String>) {}
+            async fn get_recordings(&self, _: DateTime<Utc>, _: Duration) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn get_recordings_range(
+                &self,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> Result<Vec<RecordingSegment>> {
+                Ok(vec![self.seg.clone()])
+            }
+            async fn get_recording_summary(
+                &self,
+                _: Option<DateTime<Utc>>,
+                _: Option<DateTime<Utc>>,
+            ) -> Result<RecordingSummary> {
+                Ok(RecordingSummary::default())
+            }
+            async fn get_recording_list(
+                &self,
+                _: DateTime<Utc>,
+                _: Duration,
+            ) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn download_recording(
+                &self,
+                _: &[Recording],
+                _: DateTime<Utc>,
+                _: Duration,
+                _: String,
+            ) -> Result<String> {
+                Err(anyhow!("unused"))
+            }
+            async fn download_recording_segment_raw(
+                &self,
+                _: &RecordingSegment,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+                target_stem: &str,
+            ) -> Result<RawRecordingDownload> {
+                let p = format!("{target_stem}.dav");
+                if let Some(parent) = std::path::Path::new(&p).parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&p, b"RAW").await?;
+                Ok(RawRecordingDownload {
+                    file_path: p,
+                    covers_full_segment: true,
+                    input_format: None,
+                })
+            }
+            async fn set_optical_zoom(&self, _: u8) -> Result<()> {
+                Ok(())
+            }
+            async fn reboot(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FakeTranscoder;
+        #[async_trait]
+        impl crate::playback_cache::MediaTranscoder for FakeTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                _: &std::path::Path,
+                output: &std::path::Path,
+                _: Option<&str>,
+                _: f64,
+                _: f64,
+            ) -> Result<()> {
+                tokio::fs::write(output, b"FAKE_MP4").await?;
+                Ok(())
+            }
+        }
+
+        let (_store, repo, _client, _base_service) = setup_media_service(true, true).await;
+        let seg = RecordingSegment::new(
+            "/mnt/sd/seg.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 20, 0).unwrap(),
+            20.0,
+        );
+        repo.set_api_camera_client(
+            1,
+            None,
+            Some(Arc::new(PlaybackMockApi { seg: seg.clone() })),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!("oet_ms_pb_{}", Utc::now().timestamp_nanos_opt().unwrap_or(1)));
+        let cfg = RecordingPlaybackConfig {
+            window_seconds: 120,
+            cache_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = Arc::new(PlaybackCache::with_transcoder(cfg, Arc::new(FakeTranscoder)));
+        let service = MediaService::with_playback_cache(
+            repo,
+            Arc::new(Mutex::new(DummyObjectDetector)),
+            cache,
+        );
+
+        // Invalid ranges rejected
+        assert!(matches!(
+            service
+                .prepare_playback_window(1, seg.end, seg.begin, seg.begin, seg.end, None)
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+        assert!(matches!(
+            service
+                .prepare_playback_window(1, seg.begin, seg.end, seg.end, seg.end + Duration::seconds(10), None)
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+        // Missing camera -> NotFound
+        assert!(matches!(
+            service
+                .prepare_playback_window(999, seg.begin, seg.end, seg.begin, seg.begin + Duration::seconds(60), None)
+                .await,
+            Err(MediaServiceError::NotFound(_))
+        ));
+
+        // Oversized [start, end] is clamped to 120s inside segment
+        let prepared = service
+            .prepare_playback_window(
+                1,
+                seg.begin,
+                seg.end,
+                seg.begin - Duration::seconds(30),
+                seg.begin + Duration::seconds(600),
+                Some("/mnt/sd/seg.dav"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.window_start, seg.begin);
+        assert_eq!(prepared.window_end, seg.begin + Duration::seconds(120));
+        assert_eq!(tokio::fs::read(&prepared.path).await.unwrap(), b"FAKE_MP4");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

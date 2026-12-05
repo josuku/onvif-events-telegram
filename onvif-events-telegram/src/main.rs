@@ -65,9 +65,10 @@ async fn main() {
         repository.clone(),
         stream_manager.clone(),
     ));
-    let media_service = Arc::new(app_services::MediaService::new(
+    let media_service = Arc::new(app_services::MediaService::with_playback_config(
         repository.clone(),
         object_detector.clone(),
+        config.http.recording_playback.clone(),
     ));
     let config_service = Arc::new(app_services::ConfigService::new(repository.clone()));
 
@@ -281,6 +282,11 @@ mod tests {
         let cfg: AppConfig =
             serde_yaml::from_str(raw).expect("config.yaml.example should parse as AppConfig");
         assert_eq!(cfg.events.snapshots_dir, "./data/snapshots");
+        assert_eq!(cfg.http.recording_playback.window_seconds, 120);
+        assert_eq!(cfg.http.recording_playback.prefetch_lead_seconds, 20);
+        assert_eq!(cfg.http.recording_playback.cache_dir, "data/playback_cache");
+        assert_eq!(cfg.http.recording_playback.cache_max_mb, 500);
+        assert_eq!(cfg.http.recording_playback.cache_ttl_minutes, 30);
         assert_eq!(cfg.bot_config.events.max_storage_mb, 1024);
         assert_eq!(cfg.bot_config.events.max_age_days, 30);
         assert_eq!(

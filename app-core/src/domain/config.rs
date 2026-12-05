@@ -39,6 +39,8 @@ pub struct HttpConfig {
     pub auth: AuthConfig,
     #[serde(default)]
     pub streaming: StreamingConfig,
+    #[serde(default)]
+    pub recording_playback: RecordingPlaybackConfig,
 }
 
 impl Default for HttpConfig {
@@ -49,6 +51,53 @@ impl Default for HttpConfig {
             port: 8080,
             auth: AuthConfig::default(),
             streaming: StreamingConfig::default(),
+            recording_playback: RecordingPlaybackConfig::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RecordingPlaybackConfig {
+    #[serde(default = "default_playback_window_seconds")]
+    pub window_seconds: u64,
+    #[serde(default = "default_prefetch_lead_seconds")]
+    pub prefetch_lead_seconds: u64,
+    #[serde(default = "default_playback_cache_dir")]
+    pub cache_dir: String,
+    #[serde(default = "default_playback_cache_max_mb")]
+    pub cache_max_mb: u64,
+    #[serde(default = "default_playback_cache_ttl_minutes")]
+    pub cache_ttl_minutes: u64,
+}
+
+fn default_playback_window_seconds() -> u64 {
+    120
+}
+
+fn default_prefetch_lead_seconds() -> u64 {
+    20
+}
+
+fn default_playback_cache_dir() -> String {
+    "data/playback_cache".to_string()
+}
+
+fn default_playback_cache_max_mb() -> u64 {
+    500
+}
+
+fn default_playback_cache_ttl_minutes() -> u64 {
+    30
+}
+
+impl Default for RecordingPlaybackConfig {
+    fn default() -> Self {
+        Self {
+            window_seconds: default_playback_window_seconds(),
+            prefetch_lead_seconds: default_prefetch_lead_seconds(),
+            cache_dir: default_playback_cache_dir(),
+            cache_max_mb: default_playback_cache_max_mb(),
+            cache_ttl_minutes: default_playback_cache_ttl_minutes(),
         }
     }
 }
@@ -287,6 +336,7 @@ mod tests {
                     token_expiration_hours: 24,
                 },
                 streaming: StreamingConfig::default(),
+                recording_playback: RecordingPlaybackConfig::default(),
             },
             events: EventsConfig::default(),
             bot_config: BotConfig {
@@ -470,5 +520,41 @@ mod tests {
             "delete_snapshot_only".parse::<CleanupMode>().unwrap(),
             CleanupMode::DeleteSnapshotOnly
         );
+    }
+
+    #[test]
+    fn test_http_config_deserializes_without_recording_playback_uses_defaults() {
+        let json = r#"{
+            "enabled": true,
+            "host": "127.0.0.1",
+            "port": 8080
+        }"#;
+
+        let http_config: HttpConfig = serde_json::from_str(json)
+            .expect("HttpConfig should deserialize without recording_playback");
+        assert_eq!(http_config.recording_playback.window_seconds, 120);
+        assert_eq!(http_config.recording_playback.prefetch_lead_seconds, 20);
+        assert_eq!(
+            http_config.recording_playback.cache_dir,
+            "data/playback_cache"
+        );
+        assert_eq!(http_config.recording_playback.cache_max_mb, 500);
+        assert_eq!(http_config.recording_playback.cache_ttl_minutes, 30);
+    }
+
+    #[test]
+    fn test_recording_playback_config_deserializes_partial_overrides() {
+        let json = r#"{
+            "window_seconds": 90,
+            "cache_max_mb": 1024
+        }"#;
+
+        let cfg: RecordingPlaybackConfig = serde_json::from_str(json)
+            .expect("RecordingPlaybackConfig should deserialize partial overrides");
+        assert_eq!(cfg.window_seconds, 90);
+        assert_eq!(cfg.prefetch_lead_seconds, 20);
+        assert_eq!(cfg.cache_dir, "data/playback_cache");
+        assert_eq!(cfg.cache_max_mb, 1024);
+        assert_eq!(cfg.cache_ttl_minutes, 30);
     }
 }

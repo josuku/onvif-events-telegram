@@ -11,6 +11,10 @@ import {
   getLocalDayBounds,
   shiftLocalDateKey,
 } from '../recording-timeline.js';
+import {
+  RecordingPlayer,
+  formatActiveIntervalLabel,
+} from '../recording-player.js';
 
 export class RecordingsComponent {
   constructor(app) {
@@ -33,6 +37,25 @@ export class RecordingsComponent {
     this.timelineErrorEl = document.getElementById('recording-timeline-error');
     this.timelineErrorMsgEl = document.getElementById('recording-timeline-error-msg');
 
+    this.playerStageEl = document.getElementById('recording-player-stage');
+    this.videoEl = document.getElementById('recording-player-video');
+    this.playerEmptyEl = document.getElementById('recording-player-empty');
+    this.playerLoadingEl = document.getElementById('recording-player-loading');
+    this.playerErrorEl = document.getElementById('recording-player-error');
+    this.playerErrorMsgEl = document.getElementById('recording-player-error-msg');
+    this.playerRetryBtn = document.getElementById('recording-player-retry-btn');
+    this.playPauseBtn = document.getElementById('recording-play-pause-btn');
+    this.playPauseLabelEl = document.getElementById('recording-play-pause-label');
+    this.stopBtn = document.getElementById('recording-stop-btn');
+    this.seekBackBtn = document.getElementById('recording-seek-back-btn');
+    this.seekFwdBtn = document.getElementById('recording-seek-fwd-btn');
+    this.speedSelect = document.getElementById('recording-speed-select');
+    this.muteBtn = document.getElementById('recording-mute-btn');
+    this.muteLabelEl = document.getElementById('recording-mute-label');
+    this.volumeSlider = document.getElementById('recording-volume-slider');
+    this.currentTimeEl = document.getElementById('recording-current-time');
+    this.intervalBoundsEl = document.getElementById('recording-interval-bounds');
+
     this.timeInput = document.getElementById('recording-time-input');
     this.clipInput = document.getElementById('recording-clip-input');
     this.legacyFilterForm = document.getElementById('recordings-filter-form');
@@ -51,7 +74,22 @@ export class RecordingsComponent {
       onGapClick: () => {},
     });
 
+    this.player = new RecordingPlayer({
+      videoEl: this.videoEl,
+      onStateChange: (playerState) => this.renderPlayerState(playerState),
+      onTimeUpdate: ({ timestampMs }) => {
+        this.renderPlayerClock(timestampMs);
+        if (timestampMs !== null) {
+          this.timeline.setPlayhead(timestampMs);
+        }
+      },
+      onAuthError: () => {
+        api.checkMe().catch(() => {});
+      },
+    });
+
     this.initEvents();
+    this.renderPlayerState(this.player.getState());
   }
 
   getTodayKey() {
@@ -113,6 +151,39 @@ export class RecordingsComponent {
     document.getElementById('query-summary-btn')?.addEventListener('click', () => {
       this.fetchSummary();
     });
+
+    this.playPauseBtn?.addEventListener('click', () => {
+      this.player.togglePlay();
+    });
+
+    this.stopBtn?.addEventListener('click', () => {
+      this.player.stop();
+      this.timeline.setPlayhead(null);
+    });
+
+    this.seekBackBtn?.addEventListener('click', () => {
+      this.player.seekRelative(-10);
+    });
+
+    this.seekFwdBtn?.addEventListener('click', () => {
+      this.player.seekRelative(10);
+    });
+
+    this.speedSelect?.addEventListener('change', (e) => {
+      this.player.setPlaybackRate(e.target.value);
+    });
+
+    this.muteBtn?.addEventListener('click', () => {
+      this.player.toggleMute();
+    });
+
+    this.volumeSlider?.addEventListener('input', (e) => {
+      this.player.setVolume(e.target.value);
+    });
+
+    this.playerRetryBtn?.addEventListener('click', () => {
+      this.player.retry();
+    });
   }
 
   clampDateToToday() {
@@ -170,6 +241,11 @@ export class RecordingsComponent {
 
   handleTabLeave() {
     this.abortPendingTimelineRequest();
+    this.player.abort();
+  }
+
+  handleAuthReset() {
+    this.handleTabLeave();
   }
 
   abortPendingTimelineRequest() {
@@ -247,6 +323,8 @@ export class RecordingsComponent {
 
     this.timeline.setViewport(bounds.viewStartMs, bounds.viewEndMs);
     this.hideTimelineError();
+    this.player.stop();
+    this.player.setCamera(cameraId, []);
 
     if (!cameraId) {
       this.segments = [];
@@ -272,6 +350,7 @@ export class RecordingsComponent {
       if (seq !== this.requestSeq) return;
       this.segments = Array.isArray(segments) ? segments : [];
       this.timeline.setSegments(this.segments);
+      this.player.setSegments(this.segments);
       this.renderTable(this.segments, cameraId, dateVal, parseInt(this.clipInput?.value, 10) || 30);
       this.fetchSummary(false);
     } catch (err) {
@@ -281,6 +360,7 @@ export class RecordingsComponent {
       console.error('Failed to load recording timeline:', err);
       this.segments = [];
       this.timeline.setSegments([]);
+      this.player.setSegments([]);
       this.showTimelineError(err.message || 'Failed to load recording timeline.');
     } finally {
       if (seq === this.requestSeq) {
@@ -296,6 +376,79 @@ export class RecordingsComponent {
     if (!segment) return;
     if (this.timeInput) {
       this.timeInput.value = formatLocalTimeHMS(timestampMs);
+    }
+    this.player.seekTo(timestampMs, segment, { autoplay: true });
+  }
+
+  renderPlayerClock(timestampMs) {
+    if (!this.currentTimeEl) return;
+    this.currentTimeEl.textContent =
+      timestampMs !== null && Number.isFinite(timestampMs)
+        ? formatLocalTimeHMS(timestampMs)
+        : '--:--:--';
+  }
+
+  syncVolumeSliderVisual(volume, muted) {
+    if (!this.volumeSlider) return;
+    const effective = muted ? 0 : volume;
+    this.volumeSlider.value = String(effective);
+    this.volumeSlider.style.setProperty('--attr-min', this.volumeSlider.min || '0');
+    this.volumeSlider.style.setProperty('--attr-max', this.volumeSlider.max || '1');
+    this.volumeSlider.style.setProperty('--control-value', String(effective));
+    this.volumeSlider.setAttribute(
+      'aria-valuetext',
+      muted || effective === 0 ? 'Muted' : `${Math.round(effective * 100)}%`,
+    );
+  }
+
+  renderPlayerState(playerState) {
+    if (!playerState) return;
+    const hasWindow = Boolean(playerState.activeWindow);
+    const isIdle = playerState.state === 'idle';
+    const isLoading = playerState.state === 'loading';
+    const isPlaying = playerState.state === 'playing';
+    const isError = playerState.state === 'error';
+
+    this.playerEmptyEl?.classList.toggle('hidden', hasWindow || isError);
+    this.playerLoadingEl?.classList.toggle('hidden', !isLoading);
+    this.playerErrorEl?.classList.toggle('hidden', !isError);
+    if (isError && this.playerErrorMsgEl) {
+      this.playerErrorMsgEl.textContent =
+        playerState.errorMessage || 'Failed to play recording window.';
+    }
+
+    if (this.playPauseBtn) {
+      this.playPauseBtn.disabled = !hasWindow;
+      this.playPauseBtn.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+    }
+    if (this.playPauseLabelEl) {
+      this.playPauseLabelEl.textContent = isPlaying ? 'Pause' : 'Play';
+    }
+    if (this.stopBtn) {
+      this.stopBtn.disabled = isIdle;
+    }
+    if (this.seekBackBtn) {
+      this.seekBackBtn.disabled = !hasWindow;
+    }
+    if (this.seekFwdBtn) {
+      this.seekFwdBtn.disabled = !hasWindow;
+    }
+    if (this.speedSelect) {
+      this.speedSelect.value = String(playerState.playbackRate || 1);
+    }
+    if (this.muteBtn) {
+      this.muteBtn.setAttribute('aria-pressed', playerState.muted ? 'true' : 'false');
+      this.muteBtn.setAttribute('aria-label', playerState.muted ? 'Unmute audio' : 'Mute audio');
+    }
+    if (this.muteLabelEl) {
+      this.muteLabelEl.textContent = playerState.muted ? 'Unmute' : 'Mute';
+    }
+    if (this.intervalBoundsEl) {
+      this.intervalBoundsEl.textContent = formatActiveIntervalLabel(playerState.activeSegment);
+    }
+    this.syncVolumeSliderVisual(playerState.volume, playerState.muted);
+    if (isIdle) {
+      this.renderPlayerClock(null);
     }
   }
 

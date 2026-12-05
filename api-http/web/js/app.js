@@ -135,6 +135,7 @@ class App {
     // Listen for auth failure events from ApiClient
     window.addEventListener('auth:required', () => {
       this.camerasComp.stopAllLive();
+      this.recordingsComp.handleAuthReset();
       loginError.classList.add('hidden');
       loginDialog.showModal();
     });
