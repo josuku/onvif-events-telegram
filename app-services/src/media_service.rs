@@ -44,6 +44,13 @@ pub struct PlaybackWindowFile {
     pub window_end: DateTime<Utc>,
 }
 
+/// Exported single-segment MP4 clip file on disk ready for download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedClip {
+    pub path: PathBuf,
+    pub filename: String,
+}
+
 pub struct MediaService {
     repository: Arc<MemoryRepository>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
@@ -426,6 +433,66 @@ impl MediaService {
         });
 
         Ok((win_start, win_end))
+    }
+
+    /// Exports a single-segment faststart H.264/AAC MP4 clip for `[start, end]`, capped at
+    /// `MAX_DOWNLOAD_SECONDS` (600 s), reusing cached raw segments from `PlaybackCache` when present.
+    pub async fn export_recording_clip(
+        &self,
+        camera_id: CameraId,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> std::result::Result<ExportedClip, MediaServiceError> {
+        if start >= end {
+            return Err(MediaServiceError::InvalidRange(
+                "`start` must be earlier than `end`".to_string(),
+            ));
+        }
+        let max_seconds = api_camera::MAX_DOWNLOAD_SECONDS;
+        if end - start > Duration::seconds(max_seconds) {
+            return Err(MediaServiceError::InvalidRange(format!(
+                "clip duration cannot exceed {max_seconds} seconds"
+            )));
+        }
+
+        if self.repository.get_camera(camera_id).await.is_none() {
+            return Err(MediaServiceError::NotFound(format!(
+                "Camera with id {camera_id} not found"
+            )));
+        }
+
+        let (_, api_client) = self.get_api_camera_client(camera_id).await?;
+        let mut candidates = api_client.get_recordings_range(start, end).await?;
+        candidates.retain(|seg| seg.end > seg.begin && seg.intersects(start, end));
+
+        if candidates.is_empty() {
+            return Err(MediaServiceError::NotFound(format!(
+                "No recording found for camera {camera_id} in [{start}, {end})"
+            )));
+        }
+
+        let segment = candidates
+            .into_iter()
+            .find(|seg| seg.begin <= start && end <= seg.end)
+            .ok_or_else(|| {
+                MediaServiceError::InvalidRange(
+                    "Clip range must lie within a single continuous recording segment".to_string(),
+                )
+            })?;
+
+        let path = self
+            .playback_cache
+            .export_clip_mp4(camera_id, &segment, start, end, &api_client)
+            .await?;
+
+        let filename = format!(
+            "camera_{}_{}_{}.mp4",
+            camera_id,
+            start.format("%Y%m%d_%H%M%S"),
+            end.format("%Y%m%d_%H%M%S")
+        );
+
+        Ok(ExportedClip { path, filename })
     }
 
     pub async fn download_recording(
@@ -1256,6 +1323,362 @@ mod tests {
         );
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
         assert_eq!(transcodes.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_recording_clip_validates_bounds_and_single_segment() {
+        use app_core::domain::{
+            camera::{RawRecordingDownload, RecordingSegment},
+            config::RecordingPlaybackConfig,
+        };
+        use chrono::TimeZone;
+
+        struct ClipValidationMockApi {
+            segments: Vec<RecordingSegment>,
+        }
+
+        #[async_trait]
+        impl ApiCameraClient for ClipValidationMockApi {
+            async fn init(&mut self, _: Option<String>, _: Option<String>, _: Option<String>) {}
+            async fn get_recordings(&self, _: DateTime<Utc>, _: Duration) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn get_recordings_range(
+                &self,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> Result<Vec<RecordingSegment>> {
+                Ok(self.segments.clone())
+            }
+            async fn get_recording_summary(
+                &self,
+                _: Option<DateTime<Utc>>,
+                _: Option<DateTime<Utc>>,
+            ) -> Result<RecordingSummary> {
+                Ok(RecordingSummary::default())
+            }
+            async fn get_recording_list(
+                &self,
+                _: DateTime<Utc>,
+                _: Duration,
+            ) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn download_recording(
+                &self,
+                _: &[Recording],
+                _: DateTime<Utc>,
+                _: Duration,
+                _: String,
+            ) -> Result<String> {
+                Err(anyhow!("unused"))
+            }
+            async fn download_recording_segment_raw(
+                &self,
+                _: &RecordingSegment,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+                _: &str,
+            ) -> Result<RawRecordingDownload> {
+                Err(anyhow!("should not download on invalid range"))
+            }
+            async fn set_optical_zoom(&self, _: u8) -> Result<()> {
+                Ok(())
+            }
+            async fn reboot(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct NoopTranscoder;
+        #[async_trait]
+        impl crate::playback_cache::MediaTranscoder for NoopTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                _: &std::path::Path,
+                _: &std::path::Path,
+                _: Option<&str>,
+                _: f64,
+                _: f64,
+            ) -> Result<()> {
+                Err(anyhow!("should not transcode on invalid range"))
+            }
+        }
+
+        let (_store, repo, _client, _base) = setup_media_service(true, true).await;
+        let seg1 = RecordingSegment::new(
+            "/mnt/sd/seg1.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 5, 0).unwrap(),
+            10.0,
+        );
+        let seg2 = RecordingSegment::new(
+            "/mnt/sd/seg2.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 6, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 15, 0).unwrap(),
+            15.0,
+        );
+        repo.set_api_camera_client(
+            1,
+            None,
+            Some(Arc::new(ClipValidationMockApi {
+                segments: vec![seg1.clone(), seg2.clone()],
+            })),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oet_ms_clip_val_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = RecordingPlaybackConfig {
+            cache_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = Arc::new(PlaybackCache::with_transcoder(cfg, Arc::new(NoopTranscoder)));
+        let service = MediaService::with_playback_cache(
+            repo,
+            Arc::new(Mutex::new(DummyObjectDetector)),
+            cache,
+        );
+
+        // start >= end -> InvalidRange
+        assert!(matches!(
+            service.export_recording_clip(1, seg1.end, seg1.begin).await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+        assert!(matches!(
+            service.export_recording_clip(1, seg1.begin, seg1.begin).await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+
+        // > 600s -> InvalidRange
+        assert!(matches!(
+            service
+                .export_recording_clip(1, seg1.begin, seg1.begin + Duration::seconds(601))
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+
+        // Missing camera -> NotFound
+        assert!(matches!(
+            service
+                .export_recording_clip(999, seg1.begin, seg1.begin + Duration::seconds(30))
+                .await,
+            Err(MediaServiceError::NotFound(_))
+        ));
+
+        // Completely outside any segment (gap) -> NotFound
+        assert!(matches!(
+            service
+                .export_recording_clip(
+                    1,
+                    Utc.with_ymd_and_hms(2026, 12, 4, 10, 5, 10).unwrap(),
+                    Utc.with_ymd_and_hms(2026, 12, 4, 10, 5, 50).unwrap(),
+                )
+                .await,
+            Err(MediaServiceError::NotFound(_))
+        ));
+
+        // Partial overlap across segment boundary / gap -> InvalidRange
+        assert!(matches!(
+            service
+                .export_recording_clip(
+                    1,
+                    Utc.with_ymd_and_hms(2026, 12, 4, 10, 4, 0).unwrap(),
+                    Utc.with_ymd_and_hms(2026, 12, 4, 10, 5, 30).unwrap(),
+                )
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+
+        // Cross-segment span -> InvalidRange
+        assert!(matches!(
+            service
+                .export_recording_clip(
+                    1,
+                    Utc.with_ymd_and_hms(2026, 12, 4, 10, 4, 0).unwrap(),
+                    Utc.with_ymd_and_hms(2026, 12, 4, 10, 7, 0).unwrap(),
+                )
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_recording_clip_reuses_cached_raw_segment_and_slices_accurately() {
+        use app_core::domain::{
+            camera::{RawRecordingDownload, RecordingSegment},
+            config::RecordingPlaybackConfig,
+        };
+        use chrono::TimeZone;
+
+        struct CountingApi {
+            seg: RecordingSegment,
+            raw_downloads: AtomicU32,
+        }
+
+        #[async_trait]
+        impl ApiCameraClient for CountingApi {
+            async fn init(&mut self, _: Option<String>, _: Option<String>, _: Option<String>) {}
+            async fn get_recordings(&self, _: DateTime<Utc>, _: Duration) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn get_recordings_range(
+                &self,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> Result<Vec<RecordingSegment>> {
+                Ok(vec![self.seg.clone()])
+            }
+            async fn get_recording_summary(
+                &self,
+                _: Option<DateTime<Utc>>,
+                _: Option<DateTime<Utc>>,
+            ) -> Result<RecordingSummary> {
+                Ok(RecordingSummary::default())
+            }
+            async fn get_recording_list(
+                &self,
+                _: DateTime<Utc>,
+                _: Duration,
+            ) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn download_recording(
+                &self,
+                _: &[Recording],
+                _: DateTime<Utc>,
+                _: Duration,
+                _: String,
+            ) -> Result<String> {
+                Err(anyhow!("unused"))
+            }
+            async fn download_recording_segment_raw(
+                &self,
+                _: &RecordingSegment,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+                target_stem: &str,
+            ) -> Result<RawRecordingDownload> {
+                self.raw_downloads.fetch_add(1, Ordering::SeqCst);
+                let p = format!("{target_stem}.dav");
+                if let Some(parent) = std::path::Path::new(&p).parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&p, b"RAW_BLOCK").await?;
+                Ok(RawRecordingDownload {
+                    file_path: p,
+                    covers_full_segment: true,
+                    input_format: None,
+                })
+            }
+            async fn set_optical_zoom(&self, _: u8) -> Result<()> {
+                Ok(())
+            }
+            async fn reboot(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct RecordingTranscoder {
+            calls: std::sync::Mutex<Vec<(f64, f64)>>,
+        }
+
+        #[async_trait]
+        impl crate::playback_cache::MediaTranscoder for RecordingTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                input: &std::path::Path,
+                output: &std::path::Path,
+                _: Option<&str>,
+                offset_secs: f64,
+                duration_secs: f64,
+            ) -> Result<()> {
+                let raw = tokio::fs::read(input).await?;
+                assert_eq!(raw, b"RAW_BLOCK");
+                self.calls.lock().unwrap().push((offset_secs, duration_secs));
+                tokio::fs::write(output, format!("CLIP_{offset_secs:.1}_{duration_secs:.1}")).await?;
+                Ok(())
+            }
+        }
+
+        let (_store, repo, _client, _base) = setup_media_service(true, true).await;
+        let seg = RecordingSegment::new(
+            "/mnt/sd/continuous.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 20, 0).unwrap(),
+            40.0,
+        );
+        let counting_api = Arc::new(CountingApi {
+            seg: seg.clone(),
+            raw_downloads: AtomicU32::new(0),
+        });
+        repo.set_api_camera_client(1, None, Some(counting_api.clone()))
+            .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oet_ms_clip_reuse_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = RecordingPlaybackConfig {
+            cache_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let transcoder = Arc::new(RecordingTranscoder {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let cache = Arc::new(PlaybackCache::with_transcoder(cfg, transcoder.clone()));
+        let service = MediaService::with_playback_cache(
+            repo,
+            Arc::new(Mutex::new(DummyObjectDetector)),
+            cache,
+        );
+
+        // First: prepare playback window -> downloads raw segment once and caches it in raw/
+        let _win = service
+            .prepare_playback_window(
+                1,
+                seg.begin,
+                seg.end,
+                seg.begin,
+                seg.begin + Duration::seconds(120),
+                Some(&seg.name),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counting_api.raw_downloads.load(Ordering::SeqCst), 1);
+
+        // Second: export clip [10:03:00, 10:08:00] (300s, offset 180s) -> must REUSE cached raw segment!
+        let clip_start = Utc.with_ymd_and_hms(2026, 12, 4, 10, 3, 0).unwrap();
+        let clip_end = Utc.with_ymd_and_hms(2026, 12, 4, 10, 8, 0).unwrap();
+        let exported = service
+            .export_recording_clip(1, clip_start, clip_end)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            counting_api.raw_downloads.load(Ordering::SeqCst),
+            1,
+            "export_recording_clip should reuse cached raw segment without re-downloading"
+        );
+        assert_eq!(
+            exported.filename,
+            "camera_1_20261204_100300_20261204_100800.mp4"
+        );
+        assert_eq!(
+            tokio::fs::read(&exported.path).await.unwrap(),
+            b"CLIP_180.0_300.0"
+        );
+
+        let calls = transcoder.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!((calls[1].0 - 180.0).abs() < 0.01);
+        assert!((calls[1].1 - 300.0).abs() < 0.01);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

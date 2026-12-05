@@ -2946,6 +2946,173 @@ body.fullscreen-scroll-locked {
   }
 }
 
+/* Clip Mode Selection & Handles */
+.timeline-card-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.625rem;
+}
+
+.timeline-card-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.timeline-clip-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.timeline-clip-window {
+  position: absolute;
+  top: 0.125rem;
+  bottom: 0.125rem;
+  left: var(--clip-left, 0%);
+  width: var(--clip-width, 0%);
+  background-color: rgba(245, 158, 11, 0.24);
+  border-top: 2px solid #f59e0b;
+  border-bottom: 2px solid #f59e0b;
+  pointer-events: none;
+}
+
+.timeline-clip-handle {
+  position: absolute;
+  top: 50%;
+  left: var(--handle-left, 0%);
+  transform: translate(-50%, -50%);
+  min-inline-size: 24px;
+  min-block-size: 36px;
+  padding: 0;
+  border: 2px solid #ffffff;
+  border-radius: 6px;
+  background-color: #f59e0b;
+  box-shadow: var(--shadow-md);
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.timeline-clip-handle::after {
+  content: '';
+  display: block;
+  width: 2px;
+  height: 14px;
+  margin: 0 auto;
+  background-color: #ffffff;
+  border-radius: 1px;
+}
+
+.timeline-clip-handle.dragging {
+  cursor: grabbing;
+  background-color: #d97706;
+}
+
+.timeline-clip-handle:focus-visible {
+  outline: 3px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.clip-controls-panel {
+  margin-top: 0.875rem;
+  padding-top: 0.875rem;
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.clip-controls-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.clip-segment-label {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.clip-duration-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: 0.25rem 0.625rem;
+  border-radius: 999px;
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.clip-controls-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.clip-time-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 8.5rem;
+}
+
+.clip-time-field label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.clip-time-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: max(1rem, 0.9375rem);
+  width: 9.5rem;
+}
+
+.clip-time-input:is(:user-invalid, [aria-invalid="true"]) {
+  border-color: var(--danger);
+}
+
+.clip-download-action {
+  display: flex;
+  align-items: center;
+}
+
+.clip-btn-spinner {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.clip-feedback {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.clip-feedback.tone-error {
+  color: var(--danger);
+}
+
+.clip-feedback.tone-info {
+  color: var(--primary);
+}
+
+@media (pointer: coarse) {
+  .timeline-clip-handle {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+
 /* Recordings Hybrid Fullscreen Viewer & Auto-Hiding Timeline HUD */
 .recording-player-card:focus {
   outline: none;

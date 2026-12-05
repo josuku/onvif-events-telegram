@@ -174,6 +174,12 @@ pub struct RecordingPlaybackPrefetchRequest {
 }
 
 #[derive(Deserialize, Debug, Clone)]
+pub struct RecordingClipQuery {
+    pub start: Option<String>,
+    pub end: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub struct StreamQuery {
     pub quality: Option<String>,
 }

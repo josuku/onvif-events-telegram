@@ -3,6 +3,9 @@
  * viewport math so future zoom/pan can reuse all coordinate and segment helpers.
  */
 
+export const MAX_CLIP_SECONDS = 600;
+export const MIN_CLIP_SECONDS = 1;
+
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
@@ -143,6 +146,148 @@ export function findSegmentAtTime(segments, targetMs) {
 }
 
 /**
+ * Parses a local 'HH:MM:SS' (or 'HH:MM') string on the calendar day of `viewStartMs`.
+ */
+export function parseDayTimeHMS(hmsStr, viewStartMs) {
+  if (typeof hmsStr !== 'string' || !Number.isFinite(viewStartMs)) return null;
+  const match = hmsStr.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const seconds = match[3] !== undefined ? Number(match[3]) : 0;
+  if (
+    !Number.isInteger(hours) ||
+    !Number.isInteger(minutes) ||
+    !Number.isInteger(seconds) ||
+    hours < 0 ||
+    hours > 23 ||
+    minutes < 0 ||
+    minutes > 59 ||
+    seconds < 0 ||
+    seconds > 59
+  ) {
+    return null;
+  }
+  const day = new Date(viewStartMs);
+  const resolved = new Date(
+    day.getFullYear(),
+    day.getMonth(),
+    day.getDate(),
+    hours,
+    minutes,
+    seconds,
+    0,
+  );
+  const ms = resolved.getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Formats clip duration in seconds for display.
+ */
+export function formatClipDuration(durationSecs) {
+  const secs = Math.max(0, Math.round(Number(durationSecs) || 0));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  if (m > 0) {
+    return `${m}m ${pad2(s)}s (${secs}s / ${MAX_CLIP_SECONDS}s max)`;
+  }
+  return `${s}s (${secs}s / ${MAX_CLIP_SECONDS}s max)`;
+}
+
+/**
+ * Clamps a candidate `[startMs, endMs]` clip range inside a single `RecordingSegment`
+ * and `<= maxClipSeconds`, keeping the non-moved handle anchored when possible.
+ */
+export function clampClipRangeToSegment(
+  segment,
+  startMs,
+  endMs,
+  movedEdge = 'both',
+  maxClipSeconds = MAX_CLIP_SECONDS,
+  minClipMs = MIN_CLIP_SECONDS * 1000,
+) {
+  if (!segment) return null;
+  const segStartMs = Date.parse(segment.begin);
+  const segEndMs = Date.parse(segment.end);
+  if (
+    !Number.isFinite(segStartMs) ||
+    !Number.isFinite(segEndMs) ||
+    segEndMs <= segStartMs
+  ) {
+    return null;
+  }
+
+  const effectiveMinMs = Math.min(minClipMs, segEndMs - segStartMs);
+  const maxSpanMs = Math.max(effectiveMinMs, Number(maxClipSeconds) * 1000);
+
+  let s = Number.isFinite(startMs) ? startMs : segStartMs;
+  let e = Number.isFinite(endMs) ? endMs : Math.min(segEndMs, segStartMs + maxSpanMs);
+
+  if (movedEdge === 'start') {
+    e = clampNumber(e, segStartMs + effectiveMinMs, segEndMs);
+    const minAllowedStart = Math.max(segStartMs, e - maxSpanMs);
+    const maxAllowedStart = e - effectiveMinMs;
+    s = clampNumber(s, minAllowedStart, maxAllowedStart);
+  } else if (movedEdge === 'end') {
+    s = clampNumber(s, segStartMs, segEndMs - effectiveMinMs);
+    const minAllowedEnd = s + effectiveMinMs;
+    const maxAllowedEnd = Math.min(segEndMs, s + maxSpanMs);
+    e = clampNumber(e, minAllowedEnd, maxAllowedEnd);
+  } else {
+    s = clampNumber(s, segStartMs, segEndMs - effectiveMinMs);
+    e = clampNumber(e, s + effectiveMinMs, Math.min(segEndMs, s + maxSpanMs));
+  }
+
+  return {
+    segment,
+    segStartMs,
+    segEndMs,
+    startMs: s,
+    endMs: e,
+  };
+}
+
+/**
+ * Picks an initial single-segment clip range anchored around `anchorMs` (or the first segment).
+ */
+export function computeInitialClipRange(
+  segments,
+  anchorMs = null,
+  maxClipSeconds = MAX_CLIP_SECONDS,
+  defaultSpanSeconds = 60,
+) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+
+  let targetSeg = Number.isFinite(anchorMs) ? findSegmentAtTime(segments, anchorMs) : null;
+  if (!targetSeg) {
+    targetSeg = segments.find((seg) => {
+      if (!seg) return false;
+      const b = Date.parse(seg.begin);
+      const e = Date.parse(seg.end);
+      return Number.isFinite(b) && Number.isFinite(e) && e > b;
+    });
+  }
+  if (!targetSeg) return null;
+
+  const segStartMs = Date.parse(targetSeg.begin);
+  const segEndMs = Date.parse(targetSeg.end);
+  const spanMs = Math.min(
+    Math.max(1000, defaultSpanSeconds * 1000),
+    maxClipSeconds * 1000,
+    segEndMs - segStartMs,
+  );
+
+  let startMs = Number.isFinite(anchorMs)
+    ? clampNumber(anchorMs, segStartMs, Math.max(segStartMs, segEndMs - spanMs))
+    : segStartMs;
+  const endMs = Math.min(segEndMs, startMs + spanMs);
+  startMs = Math.max(segStartMs, endMs - spanMs);
+
+  return clampClipRangeToSegment(targetSeg, startMs, endMs, 'both', maxClipSeconds);
+}
+
+/**
  * Computes evenly spaced hour ticks for any [viewStartMs, viewEndMs] viewport.
  */
 export function buildHourTicks(viewStartMs, viewEndMs, stepHours = 3) {
@@ -184,6 +329,7 @@ export class RecordingTimeline {
     this.containerEl = containerEl;
     this.onSeekAttempt = options.onSeekAttempt || null;
     this.onGapClick = options.onGapClick || null;
+    this.onClipChange = options.onClipChange || null;
     this.isRotated = options.isRotated || null;
 
     const today = new Date();
@@ -195,6 +341,10 @@ export class RecordingTimeline {
     this.playheadMs = null;
     this.feedbackText = '';
     this.feedbackTone = 'neutral';
+    this.clipMode = false;
+    this.clipRange = null;
+    this.activeDragEdge = null;
+    this.activePointerId = null;
 
     this.buildDom();
   }
@@ -214,6 +364,21 @@ export class RecordingTimeline {
       <div class="timeline-viewport" role="group" aria-label="24-hour recording timeline">
         <div class="timeline-track" tabindex="0" aria-label="Recording timeline track. Click a recorded interval to select a time.">
           <div class="timeline-segments-layer"></div>
+          <div class="timeline-clip-overlay hidden">
+            <div class="timeline-clip-window" aria-hidden="true"></div>
+            <button
+              type="button"
+              class="timeline-clip-handle timeline-clip-handle-start"
+              role="slider"
+              aria-label="Clip start time. Use left and right arrow keys to adjust."
+            ></button>
+            <button
+              type="button"
+              class="timeline-clip-handle timeline-clip-handle-end"
+              role="slider"
+              aria-label="Clip end time. Use left and right arrow keys to adjust."
+            ></button>
+          </div>
           <div class="timeline-playhead hidden" aria-hidden="true"></div>
           <div class="timeline-hover-line hidden" aria-hidden="true"></div>
         </div>
@@ -227,6 +392,10 @@ export class RecordingTimeline {
     this.viewportEl = this.containerEl.querySelector('.timeline-viewport');
     this.trackEl = this.containerEl.querySelector('.timeline-track');
     this.segmentsLayerEl = this.containerEl.querySelector('.timeline-segments-layer');
+    this.clipOverlayEl = this.containerEl.querySelector('.timeline-clip-overlay');
+    this.clipWindowEl = this.containerEl.querySelector('.timeline-clip-window');
+    this.clipStartHandleEl = this.containerEl.querySelector('.timeline-clip-handle-start');
+    this.clipEndHandleEl = this.containerEl.querySelector('.timeline-clip-handle-end');
     this.playheadEl = this.containerEl.querySelector('.timeline-playhead');
     this.hoverLineEl = this.containerEl.querySelector('.timeline-hover-line');
     this.tooltipEl = this.containerEl.querySelector('.timeline-tooltip');
@@ -240,22 +409,30 @@ export class RecordingTimeline {
     if (!this.trackEl) return;
 
     this.trackEl.addEventListener('pointermove', (e) => {
+      if (this.activeDragEdge) return;
       const info = this.resolvePointer(e);
       if (!info) return;
       this.showTooltip(info);
     });
 
     this.trackEl.addEventListener('pointerleave', () => {
-      this.hideTooltip();
+      if (!this.activeDragEdge) {
+        this.hideTooltip();
+      }
     });
 
     this.trackEl.addEventListener('click', (e) => {
+      if (e.target.closest('.timeline-clip-handle')) return;
       const info = this.resolvePointer(e);
       if (!info) return;
       this.handleTrackSelect(info);
     });
 
+    this.bindClipHandleEvents(this.clipStartHandleEl, 'start');
+    this.bindClipHandleEvents(this.clipEndHandleEl, 'end');
+
     this.trackEl.addEventListener('keydown', (e) => {
+      if (e.target.closest('.timeline-clip-handle')) return;
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Enter') return;
       if (this.segments.length === 0) {
         this.setFeedback(`No recording at ${formatLocalTimeHMS(this.viewStartMs)}`, 'warning');
@@ -276,6 +453,96 @@ export class RecordingTimeline {
         segment: seg,
         ratio: timeToRatio(targetMs, this.viewStartMs, this.viewEndMs),
       });
+    });
+  }
+
+  bindClipHandleEvents(handleEl, edge) {
+    if (!handleEl) return;
+
+    handleEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    handleEl.addEventListener('pointerdown', (e) => {
+      if ((e.pointerType === 'mouse' && e.button !== 0) || !this.clipMode || !this.clipRange) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      this.activeDragEdge = edge;
+      this.activePointerId = e.pointerId;
+      handleEl.classList.add('dragging');
+      try {
+        handleEl.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    });
+
+    handleEl.addEventListener('pointermove', (e) => {
+      if (this.activeDragEdge !== edge || e.pointerId !== this.activePointerId || !this.clipRange) {
+        return;
+      }
+      e.stopPropagation();
+      const info = this.resolvePointer(e);
+      if (!info) return;
+      const nextStart = edge === 'start' ? info.timestampMs : this.clipRange.startMs;
+      const nextEnd = edge === 'end' ? info.timestampMs : this.clipRange.endMs;
+      const clamped = clampClipRangeToSegment(
+        this.clipRange.segment,
+        nextStart,
+        nextEnd,
+        edge,
+        MAX_CLIP_SECONDS,
+      );
+      if (clamped) {
+        this.clipRange = clamped;
+        this.renderClipSelection();
+        this.showTooltip({
+          ratio: timeToRatio(
+            edge === 'start' ? clamped.startMs : clamped.endMs,
+            this.viewStartMs,
+            this.viewEndMs,
+          ),
+          timestampMs: edge === 'start' ? clamped.startMs : clamped.endMs,
+          segment: clamped.segment,
+        });
+        this.onClipChange?.(this.clipRange, { source: 'drag', edge });
+      }
+    });
+
+    const endDrag = () => {
+      if (this.activeDragEdge === edge) {
+        this.activeDragEdge = null;
+        this.activePointerId = null;
+        handleEl.classList.remove('dragging');
+        this.hideTooltip();
+      }
+    };
+
+    handleEl.addEventListener('pointerup', endDrag);
+    handleEl.addEventListener('pointercancel', endDrag);
+    handleEl.addEventListener('lostpointercapture', endDrag);
+
+    handleEl.addEventListener('keydown', (e) => {
+      if (!this.clipMode || !this.clipRange) return;
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const stepMs = e.ctrlKey || e.metaKey ? 60_000 : e.shiftKey ? 10_000 : 1_000;
+      const delta = e.key === 'ArrowLeft' ? -stepMs : stepMs;
+      const nextStart = edge === 'start' ? this.clipRange.startMs + delta : this.clipRange.startMs;
+      const nextEnd = edge === 'end' ? this.clipRange.endMs + delta : this.clipRange.endMs;
+      const clamped = clampClipRangeToSegment(
+        this.clipRange.segment,
+        nextStart,
+        nextEnd,
+        edge,
+        MAX_CLIP_SECONDS,
+      );
+      if (clamped) {
+        this.clipRange = clamped;
+        this.renderClipSelection();
+        this.onClipChange?.(this.clipRange, { source: 'keyboard', edge });
+      }
     });
   }
 
@@ -305,6 +572,16 @@ export class RecordingTimeline {
       `Selected ${timeLabel} (${formatLocalTimeHMS(Date.parse(segment.begin))} – ${formatLocalTimeHMS(Date.parse(segment.end))})`,
       'info',
     );
+    if (
+      this.clipMode &&
+      (!this.clipRange ||
+        this.clipRange.segment.begin !== segment.begin ||
+        this.clipRange.segment.end !== segment.end)
+    ) {
+      this.clipRange = computeInitialClipRange(this.segments, timestampMs);
+      this.renderClipSelection();
+      this.onClipChange?.(this.clipRange, { source: 'segment-switch' });
+    }
     this.onSeekAttempt?.({ timestampMs, segment });
   }
 
@@ -341,8 +618,48 @@ export class RecordingTimeline {
   setSegments(segments) {
     this.segments = Array.isArray(segments) ? segments : [];
     this.playheadMs = null;
+    this.clipRange = this.clipMode ? computeInitialClipRange(this.segments, null) : null;
     this.setFeedback('', 'neutral');
     this.render();
+    if (this.clipMode) {
+      this.onClipChange?.(this.clipRange, { source: 'segments-reset' });
+    }
+  }
+
+  setClipMode(enabled, anchorMs = null) {
+    this.clipMode = Boolean(enabled);
+    if (this.clipMode) {
+      this.clipRange = computeInitialClipRange(
+        this.segments,
+        Number.isFinite(anchorMs) ? anchorMs : this.playheadMs,
+      );
+    } else {
+      this.clipRange = null;
+    }
+    this.renderClipSelection();
+    this.onClipChange?.(this.clipRange, { source: 'mode-toggle' });
+    return this.clipRange;
+  }
+
+  setClipRange(nextRange) {
+    if (!nextRange || !nextRange.segment) {
+      this.clipRange = null;
+      this.renderClipSelection();
+      return null;
+    }
+    this.clipRange = clampClipRangeToSegment(
+      nextRange.segment,
+      nextRange.startMs,
+      nextRange.endMs,
+      'both',
+      MAX_CLIP_SECONDS,
+    );
+    this.renderClipSelection();
+    return this.clipRange;
+  }
+
+  getClipRange() {
+    return this.clipRange;
   }
 
   setPlayhead(timestampMs) {
@@ -360,9 +677,57 @@ export class RecordingTimeline {
 
   render() {
     this.renderSegments();
+    this.renderClipSelection();
     this.renderTicks();
     this.renderPlayhead();
     this.renderSummary();
+  }
+
+  renderClipSelection() {
+    if (!this.clipOverlayEl || !this.clipWindowEl || !this.clipStartHandleEl || !this.clipEndHandleEl) {
+      return;
+    }
+    if (!this.clipMode || !this.clipRange) {
+      this.clipOverlayEl.classList.add('hidden');
+      return;
+    }
+
+    const { segStartMs, segEndMs, startMs, endMs } = this.clipRange;
+    const clampedStart = clampNumber(startMs, this.viewStartMs, this.viewEndMs);
+    const clampedEnd = clampNumber(endMs, this.viewStartMs, this.viewEndMs);
+    if (clampedEnd <= clampedStart) {
+      this.clipOverlayEl.classList.add('hidden');
+      return;
+    }
+
+    const startPct = clampNumber(
+      timeToRatio(clampedStart, this.viewStartMs, this.viewEndMs) * 100,
+      0,
+      100,
+    );
+    const endPct = clampNumber(
+      timeToRatio(clampedEnd, this.viewStartMs, this.viewEndMs) * 100,
+      0,
+      100,
+    );
+
+    this.clipOverlayEl.classList.remove('hidden');
+    this.clipWindowEl.style.setProperty('--clip-left', `${startPct.toFixed(4)}%`);
+    this.clipWindowEl.style.setProperty('--clip-width', `${Math.max(0.25, endPct - startPct).toFixed(4)}%`);
+    this.clipStartHandleEl.style.setProperty('--handle-left', `${startPct.toFixed(4)}%`);
+    this.clipEndHandleEl.style.setProperty('--handle-left', `${endPct.toFixed(4)}%`);
+
+    const minVal = Math.floor(segStartMs / 1000);
+    const maxVal = Math.floor(segEndMs / 1000);
+    this.clipStartHandleEl.setAttribute('aria-valuemin', String(minVal));
+    this.clipStartHandleEl.setAttribute('aria-valuemax', String(Math.floor(endMs / 1000) - 1));
+    this.clipStartHandleEl.setAttribute('aria-valuenow', String(Math.floor(startMs / 1000)));
+    this.clipStartHandleEl.setAttribute('aria-valuetext', formatLocalTimeHMS(startMs));
+
+    this.clipEndHandleEl.setAttribute('aria-valuemin', String(Math.floor(startMs / 1000) + 1));
+    this.clipEndHandleEl.setAttribute('aria-valuemax', String(maxVal));
+    this.clipEndHandleEl.setAttribute('aria-valuenow', String(Math.floor(endMs / 1000)));
+    this.clipEndHandleEl.setAttribute('aria-valuetext', formatLocalTimeHMS(endMs));
   }
 
   renderSummary() {
