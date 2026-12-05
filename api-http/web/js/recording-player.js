@@ -6,6 +6,17 @@ import {
 } from './recording-timeline.js';
 
 export const DEFAULT_WINDOW_SECONDS = 120;
+export const DEFAULT_PREFETCH_LEAD_SECONDS = 20;
+
+function segmentMatches(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return (
+    a.begin === b.begin &&
+    a.end === b.end &&
+    (a.name || '') === (b.name || '')
+  );
+}
 
 /**
  * Computes a bounded playback window `[windowStartMs, windowEndMs]` inside `segment`
@@ -66,6 +77,131 @@ export function resolvePlaybackWallClockMs(win, videoCurrentTimeSecs) {
 }
 
 /**
+ * Resolves the next playback window inside `activeSegment`, or the start of the
+ * next `RecordingSegment` of the day when `activeSegment` finishes, or `null` at day end.
+ */
+export function computeNextPlaybackTarget(
+  segments,
+  activeSegment,
+  activeWindow,
+  windowSeconds = DEFAULT_WINDOW_SECONDS,
+) {
+  if (!activeSegment || !activeWindow) return null;
+  const remainingInSegmentMs = activeWindow.segmentEndMs - activeWindow.windowEndMs;
+  if (remainingInSegmentMs >= 1000) {
+    const win = computePlaybackWindow(
+      activeSegment,
+      activeWindow.windowEndMs,
+      windowSeconds,
+    );
+    if (win) {
+      return {
+        segment: activeSegment,
+        targetMs: win.windowStartMs,
+        window: win,
+        isSegmentTransition: false,
+      };
+    }
+  }
+
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+  let idx = segments.findIndex((seg) => segmentMatches(seg, activeSegment));
+  if (idx === -1) {
+    idx = segments.findIndex(
+      (seg) => seg && seg.begin === activeSegment.begin && seg.end === activeSegment.end,
+    );
+  }
+
+  let nextSegment = null;
+  if (idx >= 0) {
+    for (let i = idx + 1; i < segments.length; i += 1) {
+      const candidate = segments[i];
+      if (!candidate) continue;
+      const b = Date.parse(candidate.begin);
+      const e = Date.parse(candidate.end);
+      if (Number.isFinite(b) && Number.isFinite(e) && e > b) {
+        nextSegment = candidate;
+        break;
+      }
+    }
+  } else {
+    for (const candidate of segments) {
+      if (!candidate) continue;
+      const b = Date.parse(candidate.begin);
+      const e = Date.parse(candidate.end);
+      if (
+        Number.isFinite(b) &&
+        Number.isFinite(e) &&
+        e > b &&
+        b >= activeWindow.segmentEndMs
+      ) {
+        nextSegment = candidate;
+        break;
+      }
+    }
+  }
+
+  if (!nextSegment) return null;
+  const beginMs = Date.parse(nextSegment.begin);
+  const win = computePlaybackWindow(nextSegment, beginMs, windowSeconds);
+  if (!win) return null;
+  return {
+    segment: nextSegment,
+    targetMs: win.windowStartMs,
+    window: win,
+    isSegmentTransition: true,
+  };
+}
+
+/**
+ * Returns true when lookahead prefetch should be scheduled for the next window/interval.
+ */
+export function shouldTriggerPrefetch({
+  state,
+  remainingWindowSecs,
+  prefetchLeadSeconds = DEFAULT_PREFETCH_LEAD_SECONDS,
+  alreadyPrefetched = false,
+  nextTarget = null,
+} = {}) {
+  if (state !== 'playing' || alreadyPrefetched || !nextTarget) {
+    return false;
+  }
+  const lead = Math.max(1, Number(prefetchLeadSeconds) || DEFAULT_PREFETCH_LEAD_SECONDS);
+  return Number.isFinite(remainingWindowSecs) && remainingWindowSecs <= lead;
+}
+
+/**
+ * Resolves the target timestamp (`event_timestamp - leadSeconds`, clamped to the matching
+ * segment start) for `#events` deep-link playback.
+ */
+export function resolveEventPlaybackTarget(segments, eventTimestamp, leadSeconds = 5) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+  const eventMs =
+    typeof eventTimestamp === 'number' ? eventTimestamp : Date.parse(eventTimestamp);
+  if (!Number.isFinite(eventMs)) return null;
+
+  const safeLeadMs = Math.max(0, Number(leadSeconds) || 0) * 1000;
+  const desiredMs = eventMs - safeLeadMs;
+  const seg =
+    findSegmentAtTime(segments, eventMs) || findSegmentAtTime(segments, desiredMs);
+  if (!seg) return null;
+
+  const segBeginMs = Date.parse(seg.begin);
+  const segEndMs = Date.parse(seg.end);
+  if (!Number.isFinite(segBeginMs) || !Number.isFinite(segEndMs) || segEndMs <= segBeginMs) {
+    return null;
+  }
+
+  const maxSeekMs = Math.max(segBeginMs, segEndMs - 1000);
+  const targetMs = clampNumber(desiredMs, segBeginMs, maxSeekMs);
+  return {
+    segment: seg,
+    targetMs,
+    eventMs,
+  };
+}
+
+/**
  * Per-camera HTML5 `<video>` recording player managing bounded playback windows,
  * in-window seeking, playback rate/volume controls, and lifecycle abort hooks.
  */
@@ -75,8 +211,13 @@ export class RecordingPlayer {
     this.cameraId = options.cameraId ?? null;
     this.segments = Array.isArray(options.segments) ? options.segments : [];
     this.windowSeconds = options.windowSeconds ?? DEFAULT_WINDOW_SECONDS;
+    this.prefetchLeadSeconds = options.prefetchLeadSeconds ?? DEFAULT_PREFETCH_LEAD_SECONDS;
+    this.autoAdvance = options.autoAdvance ?? true;
     this.buildPlaybackUrl =
       options.buildPlaybackUrl || ((camId, params) => api.getRecordingPlaybackUrl(camId, params));
+    this.prefetchWindow =
+      options.prefetchWindow ||
+      ((camId, params, reqOpts) => api.prefetchRecordingPlayback(camId, params, reqOpts));
 
     this.onStateChange = options.onStateChange || null;
     this.onTimeUpdate = options.onTimeUpdate || null;
@@ -93,6 +234,8 @@ export class RecordingPlayer {
     this.errorMessage = '';
     this.requestSeq = 0;
     this.lastSeekRequest = null;
+    this.activeWindowPrefetched = false;
+    this.prefetchAbortController = null;
 
     this.eventAbort = new AbortController();
     this.bindVideoEvents();
@@ -178,6 +321,7 @@ export class RecordingPlayer {
             segment: this.activeSegment,
             window: this.activeWindow,
           });
+          this.maybeSchedulePrefetch(remainingWindowSecs);
         }
       },
       { signal },
@@ -188,11 +332,32 @@ export class RecordingPlayer {
       () => {
         if (!this.activeWindow || this.state === 'idle') return;
         const seqBefore = this.requestSeq;
+        const nextTarget = this.autoAdvance
+          ? computeNextPlaybackTarget(
+              this.segments,
+              this.activeSegment,
+              this.activeWindow,
+              this.windowSeconds,
+            )
+          : null;
+        const reachedDayEnd = nextTarget === null;
+
         this.onWindowEnded?.({
           cameraId: this.cameraId,
           segment: this.activeSegment,
           window: this.activeWindow,
+          nextTarget,
+          reachedDayEnd,
         });
+
+        if (nextTarget && seqBefore === this.requestSeq) {
+          this.seekTo(nextTarget.targetMs, nextTarget.segment, {
+            autoplay: true,
+            forceReload: true,
+          });
+          return;
+        }
+
         if (seqBefore === this.requestSeq && this.state !== 'idle') {
           this.setState('paused');
           this.emitTimeUpdate();
@@ -298,6 +463,8 @@ export class RecordingPlayer {
     if (!win) return false;
 
     const seq = ++this.requestSeq;
+    this.activeWindowPrefetched = false;
+    this.abortPendingPrefetch();
     const url = this.buildPlaybackUrl(this.cameraId, {
       segmentBegin: targetSeg.begin,
       segmentEnd: targetSeg.end,
@@ -429,8 +596,59 @@ export class RecordingPlayer {
     this.setMuted(!this.muted);
   }
 
+  abortPendingPrefetch() {
+    if (this.prefetchAbortController) {
+      this.prefetchAbortController.abort();
+      this.prefetchAbortController = null;
+    }
+  }
+
+  maybeSchedulePrefetch(remainingWindowSecs) {
+    if (!this.cameraId || !this.activeSegment || !this.activeWindow) return;
+    const nextTarget = computeNextPlaybackTarget(
+      this.segments,
+      this.activeSegment,
+      this.activeWindow,
+      this.windowSeconds,
+    );
+    if (
+      !shouldTriggerPrefetch({
+        state: this.state,
+        remainingWindowSecs,
+        prefetchLeadSeconds: this.prefetchLeadSeconds,
+        alreadyPrefetched: this.activeWindowPrefetched,
+        nextTarget,
+      })
+    ) {
+      return;
+    }
+
+    this.activeWindowPrefetched = true;
+    this.abortPendingPrefetch();
+    const controller = new AbortController();
+    this.prefetchAbortController = controller;
+
+    Promise.resolve(
+      this.prefetchWindow(
+        this.cameraId,
+        {
+          segmentBegin: nextTarget.segment.begin,
+          segmentEnd: nextTarget.segment.end,
+          start: new Date(nextTarget.window.windowStartMs).toISOString(),
+          end: new Date(nextTarget.window.windowEndMs).toISOString(),
+          segmentName: nextTarget.segment.name,
+        },
+        { signal: controller.signal },
+      ),
+    ).catch(() => {
+      // Background prefetch failures must never disrupt active playback
+    });
+  }
+
   stop() {
     this.requestSeq += 1;
+    this.activeWindowPrefetched = false;
+    this.abortPendingPrefetch();
     this.activeSegment = null;
     this.activeWindow = null;
     this.errorMessage = '';

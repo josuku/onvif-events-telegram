@@ -1,7 +1,8 @@
 use crate::{
     dto::{
         DetectedObjectResponse, DetectionResponse, GenericMessageResponse, RecordingListQuery,
-        RecordingPlaybackQuery, RecordingSummaryQuery, RecordingTimelineQuery,
+        RecordingPlaybackPrefetchRequest, RecordingPlaybackQuery, RecordingSummaryQuery,
+        RecordingTimelineQuery,
     },
     state::AppState,
 };
@@ -400,6 +401,68 @@ async fn serve_mp4_with_range(
     }
 }
 
+type ApiErrorResponse = (StatusCode, Json<GenericMessageResponse>);
+
+struct ParsedPlaybackBounds {
+    segment_begin: DateTime<Utc>,
+    segment_end: DateTime<Utc>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+fn playback_bad_request(message: String) -> ApiErrorResponse {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(GenericMessageResponse {
+            success: false,
+            message,
+        }),
+    )
+}
+
+fn parse_playback_bounds(
+    segment_begin: Option<&str>,
+    segment_end: Option<&str>,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<ParsedPlaybackBounds, ApiErrorResponse> {
+    Ok(ParsedPlaybackBounds {
+        segment_begin: parse_required_rfc3339(segment_begin, "segment_begin")
+            .map_err(playback_bad_request)?,
+        segment_end: parse_required_rfc3339(segment_end, "segment_end")
+            .map_err(playback_bad_request)?,
+        start: parse_required_rfc3339(start, "start").map_err(playback_bad_request)?,
+        end: parse_required_rfc3339(end, "end").map_err(playback_bad_request)?,
+    })
+}
+
+fn map_media_service_error(
+    id: i64,
+    action: &str,
+    err: MediaServiceError,
+) -> ApiErrorResponse {
+    match err {
+        MediaServiceError::InvalidRange(msg) => playback_bad_request(msg),
+        MediaServiceError::NotFound(msg) => (
+            StatusCode::NOT_FOUND,
+            Json(GenericMessageResponse {
+                success: false,
+                message: msg,
+            }),
+        ),
+        MediaServiceError::Internal(err) => {
+            error!("Error {action} for camera {id}: {err}");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: err.to_string(),
+                }),
+            )
+        }
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/cameras/{id}/recordings/playback",
@@ -426,57 +489,25 @@ pub async fn get_recording_playback(
     Query(query): Query<RecordingPlaybackQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<GenericMessageResponse>)> {
-    let bad_request = |message: String| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(GenericMessageResponse {
-                success: false,
-                message,
-            }),
-        )
-    };
-
-    let segment_begin = parse_required_rfc3339(query.segment_begin.as_deref(), "segment_begin")
-        .map_err(bad_request)?;
-    let segment_end =
-        parse_required_rfc3339(query.segment_end.as_deref(), "segment_end").map_err(bad_request)?;
-    let start = parse_required_rfc3339(query.start.as_deref(), "start").map_err(bad_request)?;
-    let end = parse_required_rfc3339(query.end.as_deref(), "end").map_err(bad_request)?;
+    let bounds = parse_playback_bounds(
+        query.segment_begin.as_deref(),
+        query.segment_end.as_deref(),
+        query.start.as_deref(),
+        query.end.as_deref(),
+    )?;
 
     let prepared = state
         .media_service
         .prepare_playback_window(
             id,
-            segment_begin,
-            segment_end,
-            start,
-            end,
+            bounds.segment_begin,
+            bounds.segment_end,
+            bounds.start,
+            bounds.end,
             query.segment_name.as_deref(),
         )
         .await
-        .map_err(|err| match err {
-            MediaServiceError::InvalidRange(msg) => bad_request(msg),
-            MediaServiceError::NotFound(msg) => (
-                StatusCode::NOT_FOUND,
-                Json(GenericMessageResponse {
-                    success: false,
-                    message: msg,
-                }),
-            ),
-            MediaServiceError::Internal(err) => {
-                error!(
-                    "Error preparing playback window for camera {}: {}",
-                    id, err
-                );
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(GenericMessageResponse {
-                        success: false,
-                        message: err.to_string(),
-                    }),
-                )
-            }
-        })?;
+        .map_err(|err| map_media_service_error(id, "preparing playback window", err))?;
 
     let range_header = req_headers
         .get(header::RANGE)
@@ -497,6 +528,54 @@ pub async fn get_recording_playback(
                 }),
             )
         })
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/cameras/{id}/recordings/playback/prefetch",
+    tag = "Media",
+    params(
+        ("id" = i64, Path, description = "Camera ID")
+    ),
+    request_body = RecordingPlaybackPrefetchRequest,
+    responses(
+        (status = 202, description = "Background playback window prefetch scheduled", body = GenericMessageResponse),
+        (status = 400, description = "Invalid timestamps or empty window", body = GenericMessageResponse),
+        (status = 404, description = "Camera not found", body = GenericMessageResponse)
+    )
+)]
+pub async fn post_recording_playback_prefetch(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<RecordingPlaybackPrefetchRequest>,
+) -> Result<(StatusCode, Json<GenericMessageResponse>), (StatusCode, Json<GenericMessageResponse>)> {
+    let bounds = parse_playback_bounds(
+        Some(body.segment_begin.as_str()),
+        Some(body.segment_end.as_str()),
+        Some(body.start.as_str()),
+        Some(body.end.as_str()),
+    )?;
+
+    state
+        .media_service
+        .prefetch_playback_window(
+            id,
+            bounds.segment_begin,
+            bounds.segment_end,
+            bounds.start,
+            bounds.end,
+            body.segment_name.as_deref(),
+        )
+        .await
+        .map_err(|err| map_media_service_error(id, "scheduling playback prefetch", err))?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(GenericMessageResponse {
+            success: true,
+            message: "Playback prefetch scheduled".to_string(),
+        }),
+    ))
 }
 
 #[utoipa::path(
@@ -736,6 +815,15 @@ mod tests {
         segments: Vec<RecordingSegment>,
         playback_cache: Option<std::sync::Arc<app_services::PlaybackCache>>,
     ) -> (AppState, String) {
+        let mock_api: std::sync::Arc<dyn app_core::traits::api_camera_client::ApiCameraClient> =
+            std::sync::Arc::new(MockApiClient { segments });
+        build_media_test_state_with_api(mock_api, playback_cache).await
+    }
+
+    async fn build_media_test_state_with_api(
+        mock_api: std::sync::Arc<dyn app_core::traits::api_camera_client::ApiCameraClient>,
+        playback_cache: Option<std::sync::Arc<app_services::PlaybackCache>>,
+    ) -> (AppState, String) {
         use app_core::domain::{
             camera::{CameraData, CameraStatus, SnapshotMethod},
             config::{AuthConfig, BotConfig, DetectorConfig, StreamingConfig},
@@ -765,8 +853,6 @@ mod tests {
             },
             store.clone(),
         ));
-        let mock_api: Arc<dyn app_core::traits::api_camera_client::ApiCameraClient> =
-            Arc::new(MockApiClient { segments });
         repo.add_camera(CameraData {
             id: 0,
             name: "FrontCam".to_string(),
@@ -1207,6 +1293,265 @@ mod tests {
                 .paths
                 .paths
                 .contains_key("/api/v1/cameras/{id}/recordings/playback")
+        );
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+    }
+
+    #[tokio::test]
+    async fn playback_prefetch_endpoint_returns_202_validates_and_deduplicates() {
+        use app_core::domain::camera::RawRecordingDownload;
+        use axum::http::Request;
+        use chrono::TimeZone;
+        use http_body_util::BodyExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+        use utoipa::OpenApi;
+
+        struct CountingPrefetchApi {
+            seg: RecordingSegment,
+            downloads: std::sync::Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl app_core::traits::api_camera_client::ApiCameraClient for CountingPrefetchApi {
+            async fn init(&mut self, _: Option<String>, _: Option<String>, _: Option<String>) {}
+            async fn get_recordings(
+                &self,
+                _: chrono::DateTime<Utc>,
+                _: chrono::Duration,
+            ) -> anyhow::Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn get_recordings_range(
+                &self,
+                _: chrono::DateTime<Utc>,
+                _: chrono::DateTime<Utc>,
+            ) -> anyhow::Result<Vec<RecordingSegment>> {
+                Ok(vec![self.seg.clone()])
+            }
+            async fn get_recording_summary(
+                &self,
+                _: Option<chrono::DateTime<Utc>>,
+                _: Option<chrono::DateTime<Utc>>,
+            ) -> anyhow::Result<RecordingSummary> {
+                Ok(RecordingSummary::default())
+            }
+            async fn get_recording_list(
+                &self,
+                _: chrono::DateTime<Utc>,
+                _: chrono::Duration,
+            ) -> anyhow::Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn download_recording(
+                &self,
+                _: &[Recording],
+                _: chrono::DateTime<Utc>,
+                _: chrono::Duration,
+                _: String,
+            ) -> anyhow::Result<String> {
+                Err(anyhow::anyhow!("unused"))
+            }
+            async fn download_recording_segment_raw(
+                &self,
+                _: &RecordingSegment,
+                _: chrono::DateTime<Utc>,
+                _: chrono::DateTime<Utc>,
+                target_stem: &str,
+            ) -> anyhow::Result<RawRecordingDownload> {
+                self.downloads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                let p = format!("{target_stem}.dav");
+                if let Some(parent) = std::path::Path::new(&p).parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&p, b"RAW").await?;
+                Ok(RawRecordingDownload {
+                    file_path: p,
+                    covers_full_segment: true,
+                    input_format: None,
+                })
+            }
+            async fn set_optical_zoom(&self, _: u8) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn reboot(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CountingPrefetchTranscoder {
+            transcodes: std::sync::Arc<AtomicUsize>,
+            bytes: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl app_services::MediaTranscoder for CountingPrefetchTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                _: &std::path::Path,
+                output: &std::path::Path,
+                _: Option<&str>,
+                _: f64,
+                _: f64,
+            ) -> anyhow::Result<()> {
+                self.transcodes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                tokio::fs::write(output, &self.bytes).await?;
+                Ok(())
+            }
+        }
+
+        let seg = RecordingSegment::new(
+            "/mnt/sd/prefetch.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 10, 0).unwrap(),
+            10.0,
+        );
+        let downloads = std::sync::Arc::new(AtomicUsize::new(0));
+        let transcodes = std::sync::Arc::new(AtomicUsize::new(0));
+        let payload = b"PREFETCH_MP4_BYTES".to_vec();
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "oet_http_prefetch_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = app_core::domain::config::RecordingPlaybackConfig {
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = std::sync::Arc::new(app_services::PlaybackCache::with_transcoder(
+            cfg,
+            std::sync::Arc::new(CountingPrefetchTranscoder {
+                transcodes: transcodes.clone(),
+                bytes: payload.clone(),
+            }),
+        ));
+
+        let (state, custom_token) = build_media_test_state_with_api(
+            std::sync::Arc::new(CountingPrefetchApi {
+                seg: seg.clone(),
+                downloads: downloads.clone(),
+            }),
+            Some(cache),
+        )
+        .await;
+        let app = crate::create_router(state);
+
+        let valid_body = serde_json::json!({
+            "segment_begin": "2026-12-04T10:00:00Z",
+            "segment_end": "2026-12-04T10:10:00Z",
+            "start": "2026-12-04T10:02:00Z",
+            "end": "2026-12-04T10:04:00Z",
+            "segment_name": "/mnt/sd/prefetch.dav"
+        })
+        .to_string();
+
+        // Unauthorized without token
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/cameras/1/recordings/playback/prefetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid range -> 400
+        let bad_body = serde_json::json!({
+            "segment_begin": "2026-12-04T10:00:00Z",
+            "segment_end": "2026-12-04T10:10:00Z",
+            "start": "2026-12-04T10:10:00Z",
+            "end": "2026-12-04T10:12:00Z"
+        })
+        .to_string();
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/cameras/1/recordings/playback/prefetch")
+                    .header(header::AUTHORIZATION, format!("Bearer {custom_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Missing camera -> 404
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/cameras/999/recordings/playback/prefetch")
+                    .header(header::AUTHORIZATION, format!("Bearer {custom_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Two concurrent 202 prefetch requests + GET /playback share single-flight
+        let (p1, p2) = tokio::join!(
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/cameras/1/recordings/playback/prefetch")
+                    .header(header::AUTHORIZATION, format!("Bearer {custom_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_body.clone()))
+                    .unwrap(),
+            ),
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/cameras/1/recordings/playback/prefetch")
+                    .header(header::AUTHORIZATION, format!("Bearer {custom_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(valid_body))
+                    .unwrap(),
+            ),
+        );
+        let p1 = p1.unwrap();
+        let p2 = p2.unwrap();
+        assert_eq!(p1.status(), StatusCode::ACCEPTED);
+        assert_eq!(p2.status(), StatusCode::ACCEPTED);
+        let msg: GenericMessageResponse =
+            serde_json::from_slice(&p1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(msg.success);
+
+        let playback = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/1/recordings/playback?segment_begin=2026-12-04T10:00:00Z&segment_end=2026-12-04T10:10:00Z&start=2026-12-04T10:02:00Z&end=2026-12-04T10:04:00Z&segment_name=%2Fmnt%2Fsd%2Fprefetch.dav")
+                    .header(header::AUTHORIZATION, format!("Bearer {custom_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(playback.status(), StatusCode::OK);
+        assert_eq!(
+            playback.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(transcodes.load(Ordering::SeqCst), 1);
+
+        let openapi = crate::ApiDoc::openapi();
+        assert!(
+            openapi
+                .paths
+                .paths
+                .contains_key("/api/v1/cameras/{id}/recordings/playback/prefetch")
         );
         let _ = tokio::fs::remove_dir_all(&cache_dir).await;
     }

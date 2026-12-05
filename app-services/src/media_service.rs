@@ -376,6 +376,58 @@ impl MediaService {
         })
     }
 
+    /// Validates playback window bounds synchronously and spawns a deduplicated background
+    /// warm-up task in [`PlaybackCache`].
+    pub async fn prefetch_playback_window(
+        self: &Arc<Self>,
+        camera_id: CameraId,
+        segment_begin: DateTime<Utc>,
+        segment_end: DateTime<Utc>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        segment_name: Option<&str>,
+    ) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), MediaServiceError> {
+        let (win_start, win_end) = clamp_playback_window(
+            segment_begin,
+            segment_end,
+            start,
+            end,
+            self.playback_cache.config().window_seconds,
+        )?;
+
+        if self.repository.get_camera(camera_id).await.is_none() {
+            return Err(MediaServiceError::NotFound(format!(
+                "Camera with id {camera_id} not found"
+            )));
+        }
+
+        let service = Arc::clone(self);
+        let seg_name = segment_name.map(str::to_string);
+        tokio::spawn(async move {
+            if let Err(err) = service
+                .prepare_playback_window(
+                    camera_id,
+                    segment_begin,
+                    segment_end,
+                    win_start,
+                    win_end,
+                    seg_name.as_deref(),
+                )
+                .await
+            {
+                tracing::debug!(
+                    "Playback prefetch failed for camera {} [{}, {}): {}",
+                    camera_id,
+                    win_start,
+                    win_end,
+                    err
+                );
+            }
+        });
+
+        Ok((win_start, win_end))
+    }
+
     pub async fn download_recording(
         &self,
         camera_id: CameraId,
@@ -993,6 +1045,217 @@ mod tests {
         assert_eq!(prepared.window_start, seg.begin);
         assert_eq!(prepared.window_end, seg.begin + Duration::seconds(120));
         assert_eq!(tokio::fs::read(&prepared.path).await.unwrap(), b"FAKE_MP4");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefetch_playback_window_validates_bounds_and_deduplicates_concurrent_tasks() {
+        use app_core::domain::{
+            camera::{RawRecordingDownload, RecordingSegment},
+            config::RecordingPlaybackConfig,
+        };
+        use chrono::TimeZone;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingPlaybackMockApi {
+            seg: RecordingSegment,
+            downloads: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl ApiCameraClient for CountingPlaybackMockApi {
+            async fn init(&mut self, _: Option<String>, _: Option<String>, _: Option<String>) {}
+            async fn get_recordings(&self, _: DateTime<Utc>, _: Duration) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn get_recordings_range(
+                &self,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+            ) -> Result<Vec<RecordingSegment>> {
+                Ok(vec![self.seg.clone()])
+            }
+            async fn get_recording_summary(
+                &self,
+                _: Option<DateTime<Utc>>,
+                _: Option<DateTime<Utc>>,
+            ) -> Result<RecordingSummary> {
+                Ok(RecordingSummary::default())
+            }
+            async fn get_recording_list(
+                &self,
+                _: DateTime<Utc>,
+                _: Duration,
+            ) -> Result<Vec<Recording>> {
+                Ok(vec![])
+            }
+            async fn download_recording(
+                &self,
+                _: &[Recording],
+                _: DateTime<Utc>,
+                _: Duration,
+                _: String,
+            ) -> Result<String> {
+                Err(anyhow!("unused"))
+            }
+            async fn download_recording_segment_raw(
+                &self,
+                _: &RecordingSegment,
+                _: DateTime<Utc>,
+                _: DateTime<Utc>,
+                target_stem: &str,
+            ) -> Result<RawRecordingDownload> {
+                self.downloads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                let p = format!("{target_stem}.dav");
+                if let Some(parent) = std::path::Path::new(&p).parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&p, b"RAW").await?;
+                Ok(RawRecordingDownload {
+                    file_path: p,
+                    covers_full_segment: true,
+                    input_format: None,
+                })
+            }
+            async fn set_optical_zoom(&self, _: u8) -> Result<()> {
+                Ok(())
+            }
+            async fn reboot(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CountingTranscoder {
+            transcodes: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl crate::playback_cache::MediaTranscoder for CountingTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                _: &std::path::Path,
+                output: &std::path::Path,
+                _: Option<&str>,
+                _: f64,
+                _: f64,
+            ) -> Result<()> {
+                self.transcodes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                tokio::fs::write(output, b"PREFETCHED_MP4").await?;
+                Ok(())
+            }
+        }
+
+        let (_store, repo, _client, _base_service) = setup_media_service(true, true).await;
+        let seg = RecordingSegment::new(
+            "/mnt/sd/seg.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 20, 0).unwrap(),
+            20.0,
+        );
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let transcodes = Arc::new(AtomicUsize::new(0));
+        repo.set_api_camera_client(
+            1,
+            None,
+            Some(Arc::new(CountingPlaybackMockApi {
+                seg: seg.clone(),
+                downloads: downloads.clone(),
+            })),
+        )
+        .await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "oet_ms_prefetch_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = RecordingPlaybackConfig {
+            window_seconds: 120,
+            cache_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = Arc::new(PlaybackCache::with_transcoder(
+            cfg,
+            Arc::new(CountingTranscoder {
+                transcodes: transcodes.clone(),
+            }),
+        ));
+        let service = Arc::new(MediaService::with_playback_cache(
+            repo,
+            Arc::new(Mutex::new(DummyObjectDetector)),
+            cache,
+        ));
+
+        // Invalid range rejected synchronously
+        assert!(matches!(
+            service
+                .prefetch_playback_window(
+                    1,
+                    seg.begin,
+                    seg.end,
+                    seg.end,
+                    seg.end + Duration::seconds(10),
+                    None,
+                )
+                .await,
+            Err(MediaServiceError::InvalidRange(_))
+        ));
+        // Unknown camera rejected synchronously
+        assert!(matches!(
+            service
+                .prefetch_playback_window(
+                    999,
+                    seg.begin,
+                    seg.end,
+                    seg.begin,
+                    seg.begin + Duration::seconds(120),
+                    None,
+                )
+                .await,
+            Err(MediaServiceError::NotFound(_))
+        ));
+
+        let win_start = seg.begin + Duration::seconds(120);
+        let win_end = win_start + Duration::seconds(120);
+        let (r1, r2) = tokio::join!(
+            service.prefetch_playback_window(
+                1,
+                seg.begin,
+                seg.end,
+                win_start,
+                win_end,
+                Some("/mnt/sd/seg.dav"),
+            ),
+            service.prefetch_playback_window(
+                1,
+                seg.begin,
+                seg.end,
+                win_start,
+                win_end,
+                Some("/mnt/sd/seg.dav"),
+            ),
+        );
+        assert_eq!(r1.unwrap(), (win_start, win_end));
+        assert_eq!(r2.unwrap(), (win_start, win_end));
+
+        let prepared = service
+            .prepare_playback_window(
+                1,
+                seg.begin,
+                seg.end,
+                win_start,
+                win_end,
+                Some("/mnt/sd/seg.dav"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(&prepared.path).await.unwrap(),
+            b"PREFETCHED_MP4"
+        );
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(transcodes.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -192,6 +192,24 @@ class ApiClient {
     return `/api/v1/cameras/${id}/recordings/playback?${params.toString()}`;
   }
 
+  async prefetchRecordingPlayback(
+    id,
+    { segmentBegin, segmentEnd, start, end, segmentName } = {},
+    options = {},
+  ) {
+    return await this.request(`/api/v1/cameras/${id}/recordings/playback/prefetch`, {
+      method: 'POST',
+      body: {
+        segment_begin: segmentBegin,
+        segment_end: segmentEnd,
+        start,
+        end,
+        ...(segmentName ? { segment_name: segmentName } : {}),
+      },
+      ...options,
+    });
+  }
+
   // --- Events APIs ---
   async getEvents(page = 1, limit = 24, filters = {}) {
     const params = new URLSearchParams({
