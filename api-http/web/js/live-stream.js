@@ -797,6 +797,7 @@ export class FullscreenViewerController {
     this.mode = 'none';
     this.rotated = false;
     this.hudVisible = true;
+    this.scrubbing = false;
     this.origin = 'modal';
     this.liveState = 'snapshot';
     this.#hudTimer = null;
@@ -830,6 +831,7 @@ export class FullscreenViewerController {
 
     this.active = true;
     this.hudVisible = true;
+    this.scrubbing = false;
 
     if (enteredNative) {
       this.mode = 'native';
@@ -866,6 +868,7 @@ export class FullscreenViewerController {
     this.mode = 'none';
     this.rotated = false;
     this.hudVisible = true;
+    this.scrubbing = false;
 
     if (prevMode === 'native') {
       try {
@@ -921,6 +924,23 @@ export class FullscreenViewerController {
     }
   }
 
+  setScrubbing(scrubbing) {
+    const next = Boolean(scrubbing);
+    if (this.scrubbing === next) return;
+    this.scrubbing = next;
+    if (!this.active) return;
+
+    if (next) {
+      this.#cancelHudTimer();
+      if (!this.hudVisible) {
+        this.hudVisible = true;
+        this.onStateChange(this.getState());
+      }
+    } else {
+      this.#syncHudTimer();
+    }
+  }
+
   notifyHudInteraction() {
     if (!this.active) return;
     let changed = false;
@@ -936,10 +956,10 @@ export class FullscreenViewerController {
 
   #syncHudTimer() {
     this.#cancelHudTimer();
-    if (this.active && this.liveState === 'live' && this.hudVisible) {
+    if (this.active && this.liveState === 'live' && !this.scrubbing && this.hudVisible) {
       this.#hudTimer = this.setTimer(() => {
         this.#hudTimer = null;
-        if (this.active && this.liveState === 'live' && this.hudVisible) {
+        if (this.active && this.liveState === 'live' && !this.scrubbing && this.hudVisible) {
           this.hudVisible = false;
           this.onStateChange(this.getState());
         }

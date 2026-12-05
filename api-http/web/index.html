@@ -333,7 +333,23 @@
       </div>
 
       <!-- Recording Playback Video Stage -->
-      <div id="recording-player-stage" class="recording-player-card">
+      <div id="recording-player-stage" class="recording-player-card" tabindex="-1">
+        <!-- Floating Top HUD (visible in fullscreen) -->
+        <div id="recording-fullscreen-hud-top" class="recording-hud-bar recording-hud-top">
+          <div class="fullscreen-hud-title-group">
+            <span id="recording-fullscreen-camera-title" class="fullscreen-camera-title">Recording</span>
+            <span id="recording-fullscreen-date-label" class="recording-fullscreen-date"></span>
+            <span id="recording-fullscreen-status-badge" class="camera-live-badge state-snapshot" aria-live="polite">
+              <span class="camera-live-dot"></span>
+              <span id="recording-fullscreen-status-text" class="camera-live-badge-text">Ready</span>
+            </span>
+          </div>
+          <button type="button" id="recording-fullscreen-exit-btn" class="btn btn-secondary btn-sm fullscreen-hud-btn" aria-label="Exit fullscreen" title="Exit fullscreen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></svg>
+            <span>Exit</span>
+          </button>
+        </div>
+
         <div class="recording-video-viewport">
           <video id="recording-player-video" class="recording-player-video" playsinline preload="metadata"></video>
           <div id="recording-player-empty" class="recording-player-empty">
@@ -352,38 +368,47 @@
           </div>
         </div>
 
-        <div class="recording-player-controls" role="toolbar" aria-label="Recording playback controls">
-          <div class="recording-controls-group">
-            <button type="button" id="recording-play-pause-btn" class="btn btn-primary btn-sm" aria-label="Play" title="Play / Pause" disabled>
-              <span id="recording-play-pause-label">Play</span>
-            </button>
-            <button type="button" id="recording-stop-btn" class="btn btn-secondary btn-sm" aria-label="Stop playback" title="Stop" disabled>
-              <span>Stop</span>
-            </button>
-            <button type="button" id="recording-seek-back-btn" class="btn btn-secondary btn-sm" aria-label="Seek back 10 seconds" title="Back 10s" disabled>-10s</button>
-            <button type="button" id="recording-seek-fwd-btn" class="btn btn-secondary btn-sm" aria-label="Seek forward 10 seconds" title="Forward 10s" disabled>+10s</button>
-          </div>
+        <!-- Inline Controls / Fullscreen Bottom HUD Dock -->
+        <div id="recording-fullscreen-hud-bottom" class="recording-hud-bottom">
+          <div id="recording-fullscreen-timeline-slot" class="recording-fullscreen-timeline-slot"></div>
+          <div class="recording-player-controls" role="toolbar" aria-label="Recording playback controls">
+            <div class="recording-controls-group">
+              <button type="button" id="recording-play-pause-btn" class="btn btn-primary btn-sm" aria-label="Play" title="Play / Pause" disabled>
+                <span id="recording-play-pause-label">Play</span>
+              </button>
+              <button type="button" id="recording-stop-btn" class="btn btn-secondary btn-sm" aria-label="Stop playback" title="Stop" disabled>
+                <span>Stop</span>
+              </button>
+              <button type="button" id="recording-seek-back-btn" class="btn btn-secondary btn-sm" aria-label="Seek back 10 seconds" title="Back 10s" disabled>-10s</button>
+              <button type="button" id="recording-seek-fwd-btn" class="btn btn-secondary btn-sm" aria-label="Seek forward 10 seconds" title="Forward 10s" disabled>+10s</button>
+            </div>
 
-          <div class="recording-time-readout" aria-live="off">
-            <span id="recording-current-time" class="recording-current-time">--:--:--</span>
-            <span id="recording-interval-bounds" class="recording-interval-bounds">No interval active</span>
-          </div>
+            <div class="recording-time-readout" aria-live="off">
+              <span id="recording-current-time" class="recording-current-time">--:--:--</span>
+              <span id="recording-interval-bounds" class="recording-interval-bounds">No interval active</span>
+            </div>
 
-          <div class="recording-controls-group recording-controls-right">
-            <label for="recording-speed-select" class="visually-hidden">Playback speed</label>
-            <select id="recording-speed-select" class="form-select recording-speed-select" aria-label="Playback speed" title="Playback speed">
-              <option value="0.5">0.5x</option>
-              <option value="1" selected>1x</option>
-              <option value="2">2x</option>
-              <option value="4">4x</option>
-            </select>
+            <div class="recording-controls-group recording-controls-right">
+              <label for="recording-speed-select" class="visually-hidden">Playback speed</label>
+              <select id="recording-speed-select" class="form-select recording-speed-select" aria-label="Playback speed" title="Playback speed">
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+              </select>
 
-            <button type="button" id="recording-mute-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-label="Mute audio" title="Mute / Unmute">
-              <span id="recording-mute-label">Mute</span>
-            </button>
+              <button type="button" id="recording-mute-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-label="Mute audio" title="Mute / Unmute">
+                <span id="recording-mute-label">Mute</span>
+              </button>
 
-            <label for="recording-volume-slider" class="visually-hidden">Volume</label>
-            <input type="range" id="recording-volume-slider" class="recording-volume-slider" min="0" max="1" step="0.05" value="1" aria-label="Volume" aria-valuetext="100%">
+              <label for="recording-volume-slider" class="visually-hidden">Volume</label>
+              <input type="range" id="recording-volume-slider" class="recording-volume-slider" min="0" max="1" step="0.05" value="1" aria-label="Volume" aria-valuetext="100%">
+
+              <button type="button" id="recording-fullscreen-btn" class="btn btn-secondary btn-sm" aria-label="Enter fullscreen" title="Fullscreen">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+                <span>Fullscreen</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

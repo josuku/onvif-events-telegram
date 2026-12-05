@@ -4,6 +4,7 @@ import {
   toLocalDateKey,
   toLocalTimeString,
 } from '../event-helpers.js';
+import { FullscreenViewerController } from '../live-stream.js';
 import {
   RecordingTimeline,
   findSegmentAtTime,
@@ -16,6 +17,12 @@ import {
   formatActiveIntervalLabel,
   resolveEventPlaybackTarget,
 } from '../recording-player.js';
+import {
+  dockElementToSlot,
+  formatRecordingFullscreenMeta,
+  mapPlayerStateToFullscreenLiveState,
+  restoreDockedElement,
+} from '../recording-fullscreen.js';
 
 /**
  * Pure coordination helper for the `#events` -> `#recordings` deep-link flow:
@@ -100,6 +107,28 @@ export class RecordingsComponent {
     this.volumeSlider = document.getElementById('recording-volume-slider');
     this.currentTimeEl = document.getElementById('recording-current-time');
     this.intervalBoundsEl = document.getElementById('recording-interval-bounds');
+    this.fullscreenBtn = document.getElementById('recording-fullscreen-btn');
+    this.fullscreenExitBtn = document.getElementById('recording-fullscreen-exit-btn');
+    this.fullscreenCameraTitleEl = document.getElementById('recording-fullscreen-camera-title');
+    this.fullscreenDateLabelEl = document.getElementById('recording-fullscreen-date-label');
+    this.fullscreenStatusBadgeEl = document.getElementById('recording-fullscreen-status-badge');
+    this.fullscreenStatusTextEl = document.getElementById('recording-fullscreen-status-text');
+    this.fullscreenTimelineSlotEl = document.getElementById('recording-fullscreen-timeline-slot');
+    this.timelineDockRecord = null;
+    this.savedScrollPos = null;
+
+    this.fullscreen = new FullscreenViewerController({
+      setScrollLock: (locked) => {
+        if (typeof document !== 'undefined') {
+          document.documentElement.classList.toggle('fullscreen-scroll-locked', locked);
+          document.body.classList.toggle('fullscreen-scroll-locked', locked);
+        }
+      },
+      onStateChange: (fsState) => this.applyFullscreenState(fsState),
+      onExternalExit: () => {
+        this.restoreScrollAfterFullscreen();
+      },
+    });
 
     this.timeInput = document.getElementById('recording-time-input');
     this.clipInput = document.getElementById('recording-clip-input');
@@ -117,6 +146,8 @@ export class RecordingsComponent {
         this.handleTimelineSeekAttempt(timestampMs, segment);
       },
       onGapClick: () => {},
+      isRotated: () =>
+        Boolean(this.fullscreen?.active && this.fullscreen?.mode === 'css' && this.fullscreen?.rotated),
     });
 
     this.player = new RecordingPlayer({
@@ -234,6 +265,70 @@ export class RecordingsComponent {
     this.playerRetryBtn?.addEventListener('click', () => {
       this.player.retry();
     });
+
+    this.fullscreenBtn?.addEventListener('click', () => {
+      this.enterFullscreen();
+    });
+
+    this.fullscreenExitBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.exitFullscreen();
+    });
+
+    const beginScrub = () => {
+      if (this.fullscreen.active) {
+        this.fullscreen.setScrubbing(true);
+      }
+    };
+    const endScrub = () => {
+      if (this.fullscreen.scrubbing) {
+        this.fullscreen.setScrubbing(false);
+        this.fullscreen.notifyHudInteraction();
+      }
+    };
+
+    this.timelineContainer?.addEventListener('pointerdown', beginScrub);
+    this.volumeSlider?.addEventListener('pointerdown', beginScrub);
+
+    ['pointerdown', 'pointermove', 'focusin', 'keydown'].forEach((evt) => {
+      this.playerStageEl?.addEventListener(evt, (e) => {
+        if (!this.fullscreen.active) return;
+        if (evt === 'keydown' && e.key === 'Escape' && this.fullscreen.mode === 'css') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.exitFullscreen();
+          return;
+        }
+        if (
+          evt === 'keydown' &&
+          e.key === ' ' &&
+          (e.target === this.playerStageEl || e.target === this.videoEl)
+        ) {
+          e.preventDefault();
+          this.player.togglePlay();
+        }
+        this.fullscreen.notifyHudInteraction();
+      });
+    });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', () => {
+        this.fullscreen.handleFullscreenChange();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this.fullscreen.active && this.fullscreen.mode === 'css') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.exitFullscreen();
+        }
+      });
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerup', endScrub);
+      window.addEventListener('pointercancel', endScrub);
+      window.addEventListener('resize', () => this.fullscreen.handleViewportResize());
+      window.addEventListener('orientationchange', () => this.fullscreen.handleViewportResize());
+    }
   }
 
   clampDateToToday() {
@@ -296,6 +391,9 @@ export class RecordingsComponent {
   handleTabLeave() {
     this.abortPendingTimelineRequest();
     this.player.abort();
+    if (this.fullscreen.active) {
+      this.exitFullscreen({ restoreFocus: false, restoreScroll: false });
+    }
   }
 
   handleAuthReset() {
@@ -521,6 +619,91 @@ export class RecordingsComponent {
     this.syncVolumeSliderVisual(playerState.volume, playerState.muted);
     if (isIdle) {
       this.renderPlayerClock(null);
+    }
+    this.syncFullscreenHudMeta(playerState.state);
+    this.fullscreen.setLiveState(mapPlayerStateToFullscreenLiveState(playerState.state));
+  }
+
+  syncFullscreenHudMeta(playerState = this.player.getState().state) {
+    const meta = formatRecordingFullscreenMeta({
+      cameras: this.cameras,
+      cameraId: this.cameraSelect?.value || '',
+      dateKey: this.dateInput?.value || this.getTodayKey(),
+      playerState,
+    });
+    if (this.fullscreenCameraTitleEl) {
+      this.fullscreenCameraTitleEl.textContent = meta.cameraName;
+    }
+    if (this.fullscreenDateLabelEl) {
+      this.fullscreenDateLabelEl.textContent = meta.dateLabel;
+    }
+    if (this.fullscreenStatusBadgeEl && this.fullscreenStatusTextEl) {
+      this.fullscreenStatusBadgeEl.className = `camera-live-badge state-${meta.badgeState}`;
+      this.fullscreenStatusTextEl.textContent = meta.badgeText;
+    }
+  }
+
+  applyFullscreenState(fsState) {
+    const stage = this.playerStageEl;
+    if (!stage) return;
+
+    if (!fsState.active && this.timelineDockRecord) {
+      restoreDockedElement(this.timelineDockRecord);
+      this.timelineDockRecord = null;
+    }
+
+    stage.classList.toggle('is-fullscreen', fsState.active);
+    stage.classList.toggle('is-fullscreen-native', fsState.active && fsState.mode === 'native');
+    stage.classList.toggle('is-fullscreen-css', fsState.active && fsState.mode === 'css');
+    stage.classList.toggle(
+      'is-rotated-portrait',
+      fsState.active && fsState.mode === 'css' && fsState.rotated,
+    );
+    stage.classList.toggle('is-hud-hidden', fsState.active && !fsState.hudVisible);
+  }
+
+  restoreScrollAfterFullscreen() {
+    if (!this.savedScrollPos || typeof window === 'undefined') {
+      this.savedScrollPos = null;
+      return;
+    }
+    const pos = this.savedScrollPos;
+    this.savedScrollPos = null;
+    if (!this.app?.currentTab || this.app.currentTab === 'recordings') {
+      window.scrollTo(pos.x, pos.y);
+    }
+  }
+
+  async enterFullscreen() {
+    if (!this.playerStageEl) return;
+    if (typeof window !== 'undefined') {
+      this.savedScrollPos = { x: window.scrollX || 0, y: window.scrollY || 0 };
+    }
+    this.timelineDockRecord = dockElementToSlot(
+      this.timelineContainer,
+      this.fullscreenTimelineSlotEl,
+      this.timelineDockRecord,
+    );
+    const playerState = this.player.getState().state;
+    this.syncFullscreenHudMeta(playerState);
+    await this.fullscreen.enter({
+      element: this.playerStageEl,
+      origin: 'recordings',
+      liveState: mapPlayerStateToFullscreenLiveState(playerState),
+    });
+    this.playerStageEl.focus?.({ preventScroll: true });
+  }
+
+  async exitFullscreen({ restoreFocus = true, restoreScroll = true } = {}) {
+    const { exited } = await this.fullscreen.exit();
+    if (!exited) return;
+    if (restoreScroll) {
+      this.restoreScrollAfterFullscreen();
+    } else {
+      this.savedScrollPos = null;
+    }
+    if (restoreFocus && (!this.app?.currentTab || this.app.currentTab === 'recordings')) {
+      this.fullscreenBtn?.focus?.({ preventScroll: true });
     }
   }
 
