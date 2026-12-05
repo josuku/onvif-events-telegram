@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use app_core::{
-    domain::camera::{Recording, RecordingSegment, RecordingSummary},
+    domain::camera::{RawRecordingDownload, Recording, RecordingSegment, RecordingSummary},
     traits::api_camera_client::ApiCameraClient,
 };
 use async_trait::async_trait;
@@ -312,6 +312,70 @@ impl ApiCameraClient for DvrIpXmeyeApiCameraClient {
         }
     }
 
+    async fn download_recording_segment_raw(
+        &self,
+        segment: &RecordingSegment,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        target_stem: &str,
+    ) -> anyhow::Result<RawRecordingDownload> {
+        let (clamp_begin, clamp_end) =
+            compute_xmeye_bounded_window(segment.begin, segment.end, window_start, window_end)?;
+        let clamp_begin_local = DateTime::<Local>::from(clamp_begin);
+        let clamp_end_local = DateTime::<Local>::from(clamp_end);
+
+        let final_path = format!("{target_stem}.h265x");
+        let tmp_path = format!("{final_path}.tmp");
+        if let Some(parent) = Path::new(&final_path).parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let mut cam = self.connect_and_login().await?;
+        let download_res = tokio::time::timeout(
+            SEGMENT_TIMEOUT,
+            cam.download_file_by_time(clamp_begin_local, clamp_end_local, CHANNEL, &tmp_path),
+        )
+        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), cam.close()).await;
+
+        let got_bytes = match download_res {
+            Ok(Ok(())) => tokio::fs::metadata(&tmp_path)
+                .await
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "XMeye download_recording_segment_raw error ({clamp_begin} - {clamp_end}): {e}"
+                );
+                tokio::fs::metadata(&tmp_path)
+                    .await
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    "XMeye download_recording_segment_raw timeout ({SEGMENT_TIMEOUT:?}) for {clamp_begin} - {clamp_end}"
+                );
+                tokio::fs::metadata(&tmp_path)
+                    .await
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            }
+        };
+
+        if !got_bytes {
+            tokio::fs::remove_file(&tmp_path).await.ok();
+            anyhow::bail!("XMeye bounded window download produced no data");
+        }
+
+        tokio::fs::rename(&tmp_path, &final_path).await?;
+        Ok(RawRecordingDownload {
+            file_path: final_path,
+            covers_full_segment: false,
+            input_format: Some("hevc".to_string()),
+        })
+    }
+
     async fn set_optical_zoom(&self, _zoom: u8) -> anyhow::Result<()> {
         anyhow::bail!("not implemented");
     }
@@ -493,6 +557,28 @@ impl DvrIpXmeyeApiCameraClient {
     }
 }
 
+/// Computes the clamped `[begin, end]` download range for XMeye `download_file_by_time`,
+/// applying the `clamp_end - 1s` workaround whenever the window reaches `seg_end` so
+/// DVRIP cameras do not enter continuous live-streaming mode.
+pub fn compute_xmeye_bounded_window(
+    seg_begin: DateTime<Utc>,
+    seg_end: DateTime<Utc>,
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+) -> anyhow::Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let clamp_begin = seg_begin.max(window_start);
+    let mut clamp_end = seg_end.min(window_end);
+    if clamp_end >= seg_end {
+        clamp_end -= Duration::seconds(1);
+    }
+    if clamp_begin >= clamp_end {
+        anyhow::bail!(
+            "XMeye bounded window is empty after clamp_end - 1s (begin={clamp_begin}, end={clamp_end})"
+        );
+    }
+    Ok((clamp_begin, clamp_end))
+}
+
 fn parse_xmeye_local_time(raw: &str, local_offset: Option<FixedOffset>) -> Option<DateTime<Utc>> {
     let naive = NaiveDateTime::parse_from_str(raw, CAMERA_TIME_FORMAT).ok()?;
     let dt = match local_offset {
@@ -615,5 +701,44 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].name, "inside.h264");
         assert!((segments[0].size_mb - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_xmeye_bounded_window_applies_clamp_end_minus_1s_at_segment_end() {
+        let seg_begin = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+        let seg_end = Utc.with_ymd_and_hms(2026, 12, 4, 10, 10, 0).unwrap();
+
+        // When window ends at segment end, clamp_end - 1s is applied
+        let (b1, e1) = compute_xmeye_bounded_window(
+            seg_begin,
+            seg_end,
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 8, 0).unwrap(),
+            seg_end,
+        )
+        .unwrap();
+        assert_eq!(b1, Utc.with_ymd_and_hms(2026, 12, 4, 10, 8, 0).unwrap());
+        assert_eq!(e1, Utc.with_ymd_and_hms(2026, 12, 4, 10, 9, 59).unwrap());
+
+        // When window ends strictly before segment end, no -1s adjustment
+        let (b2, e2) = compute_xmeye_bounded_window(
+            seg_begin,
+            seg_end,
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 2, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 4, 0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(b2, Utc.with_ymd_and_hms(2026, 12, 4, 10, 2, 0).unwrap());
+        assert_eq!(e2, Utc.with_ymd_and_hms(2026, 12, 4, 10, 4, 0).unwrap());
+
+        // Empty or 1s-exhausted window fails cleanly
+        assert!(
+            compute_xmeye_bounded_window(
+                seg_begin,
+                seg_end,
+                Utc.with_ymd_and_hms(2026, 12, 4, 10, 9, 59).unwrap(),
+                seg_end,
+            )
+            .is_err()
+        );
     }
 }

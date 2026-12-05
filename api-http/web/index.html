@@ -332,6 +332,62 @@
         </div>
       </div>
 
+      <!-- Recording Playback Video Stage -->
+      <div id="recording-player-stage" class="recording-player-card">
+        <div class="recording-video-viewport">
+          <video id="recording-player-video" class="recording-player-video" playsinline preload="metadata"></video>
+          <div id="recording-player-empty" class="recording-player-empty">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>Click any recorded interval on the timeline below to play.</span>
+          </div>
+          <div id="recording-player-loading" class="media-spinner-overlay hidden" role="status" aria-live="polite">
+            <div class="spinner" aria-hidden="true"></div>
+            <span id="recording-player-loading-text">Preparing playback window...</span>
+          </div>
+          <div id="recording-player-error" class="camera-live-error hidden" role="alert">
+            <p id="recording-player-error-msg" class="camera-live-error-msg"></p>
+            <div class="camera-live-error-actions">
+              <button type="button" id="recording-player-retry-btn" class="btn btn-primary btn-sm">Retry</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="recording-player-controls" role="toolbar" aria-label="Recording playback controls">
+          <div class="recording-controls-group">
+            <button type="button" id="recording-play-pause-btn" class="btn btn-primary btn-sm" aria-label="Play" title="Play / Pause" disabled>
+              <span id="recording-play-pause-label">Play</span>
+            </button>
+            <button type="button" id="recording-stop-btn" class="btn btn-secondary btn-sm" aria-label="Stop playback" title="Stop" disabled>
+              <span>Stop</span>
+            </button>
+            <button type="button" id="recording-seek-back-btn" class="btn btn-secondary btn-sm" aria-label="Seek back 10 seconds" title="Back 10s" disabled>-10s</button>
+            <button type="button" id="recording-seek-fwd-btn" class="btn btn-secondary btn-sm" aria-label="Seek forward 10 seconds" title="Forward 10s" disabled>+10s</button>
+          </div>
+
+          <div class="recording-time-readout" aria-live="off">
+            <span id="recording-current-time" class="recording-current-time">--:--:--</span>
+            <span id="recording-interval-bounds" class="recording-interval-bounds">No interval active</span>
+          </div>
+
+          <div class="recording-controls-group recording-controls-right">
+            <label for="recording-speed-select" class="visually-hidden">Playback speed</label>
+            <select id="recording-speed-select" class="form-select recording-speed-select" aria-label="Playback speed" title="Playback speed">
+              <option value="0.5">0.5x</option>
+              <option value="1" selected>1x</option>
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+            </select>
+
+            <button type="button" id="recording-mute-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-label="Mute audio" title="Mute / Unmute">
+              <span id="recording-mute-label">Mute</span>
+            </button>
+
+            <label for="recording-volume-slider" class="visually-hidden">Volume</label>
+            <input type="range" id="recording-volume-slider" class="recording-volume-slider" min="0" max="1" step="0.05" value="1" aria-label="Volume" aria-valuetext="100%">
+          </div>
+        </div>
+      </div>
+
       <!-- 24-Hour Day Timeline Card -->
       <div class="timeline-card">
         <div id="recording-timeline-loading" class="timeline-status-bar hidden" aria-live="polite">

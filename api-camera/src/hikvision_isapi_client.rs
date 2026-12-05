@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
-use app_core::domain::camera::{Recording, RecordingSegment, RecordingSummary};
+use app_core::domain::camera::{
+    RawRecordingDownload, Recording, RecordingSegment, RecordingSummary,
+};
 use app_core::traits::api_camera_client::ApiCameraClient;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, Local, Utc};
@@ -69,6 +71,34 @@ impl HikvisionIsapiApiCameraClient {
 
     fn base_url(&self) -> String {
         format!("http://{}", self.host)
+    }
+
+    async fn download_raw_to_path(&self, playback_uri: &str, dest_path: &Path) -> Result<()> {
+        let download_body = build_download_body(playback_uri);
+        let response = self
+            .download_http
+            .get(format!("{}/ISAPI/ContentMgmt/download", self.base_url()))
+            .basic_auth(&self.user, Some(&self.password))
+            .header("Content-Type", "application/xml")
+            .body(download_body)
+            .send()
+            .await
+            .context("Error starting ISAPI recording download")?;
+
+        if !response.status().is_success() {
+            bail!("ISAPI download failed (HTTP {})", response.status());
+        }
+
+        let mut file = File::create(dest_path)
+            .await
+            .with_context(|| format!("Cannot create {}", dest_path.display()))?;
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("Error reading ISAPI download stream")?;
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        Ok(())
     }
 
     async fn search_all_matches(
@@ -359,38 +389,10 @@ impl ApiCameraClient for HikvisionIsapiApiCameraClient {
         let (offset_secs, duration_secs) =
             compute_isapi_clip_window(&recording, event_time, clip_time)?;
 
-        let download_body = build_download_body(&recording.name);
-
         let raw_name = format!("./{target_name}.raw.mp4");
-
-        let response = self
-            .download_http
-            .get(format!("{}/ISAPI/ContentMgmt/download", self.base_url()))
-            .basic_auth(&self.user, Some(&self.password))
-            .header("Content-Type", "application/xml")
-            .body(download_body)
-            .send()
-            .await
-            .context("Error starting ISAPI recording download")?;
-
-        if !response.status().is_success() {
-            bail!("ISAPI download failed (HTTP {})", response.status());
-        }
-
         tracing::info!("download_recording -> downloading raw block from ISAPI");
-
-        {
-            let mut file = File::create(&raw_name)
-                .await
-                .with_context(|| format!("Cannot create {raw_name}"))?;
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.context("Error reading ISAPI download stream")?;
-                file.write_all(&chunk).await?;
-            }
-            file.flush().await?;
-        }
-
+        self.download_raw_to_path(&recording.name, Path::new(&raw_name))
+            .await?;
         tracing::info!("download_recording -> raw block {raw_name:?} downloaded from camera");
 
         let output_file = format!("./{target_name}.mp4");
@@ -415,6 +417,35 @@ impl ApiCameraClient for HikvisionIsapiApiCameraClient {
             tokio::fs::remove_file(&raw_name).await.ok();
             Ok(output_file)
         }
+    }
+
+    async fn download_recording_segment_raw(
+        &self,
+        segment: &RecordingSegment,
+        _window_start: DateTime<Utc>,
+        _window_end: DateTime<Utc>,
+        target_stem: &str,
+    ) -> anyhow::Result<RawRecordingDownload> {
+        let final_path = format!("{target_stem}.mp4");
+        let tmp_path = format!("{final_path}.tmp");
+        if let Some(parent) = Path::new(&final_path).parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        if let Err(err) = self
+            .download_raw_to_path(&segment.name, Path::new(&tmp_path))
+            .await
+        {
+            tokio::fs::remove_file(&tmp_path).await.ok();
+            return Err(err);
+        }
+
+        tokio::fs::rename(&tmp_path, &final_path).await?;
+        Ok(RawRecordingDownload {
+            file_path: final_path,
+            covers_full_segment: true,
+            input_format: None,
+        })
     }
 
     async fn set_optical_zoom(&self, _zoom: u8) -> anyhow::Result<()> {
@@ -948,5 +979,47 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].begin, Utc.with_ymd_and_hms(2026, 12, 4, 9, 30, 0).unwrap());
         assert_eq!(segments[0].end, Utc.with_ymd_and_hms(2026, 12, 4, 9, 45, 0).unwrap());
+    }
+
+    #[tokio::test]
+    async fn isapi_download_recording_segment_raw_downloads_full_mp4_and_marks_reusable() {
+        let payload = b"ISAPI_RAW_MP4_BYTES";
+        let (addr, _server) = spawn_isapi_mock_server(move |req, _| {
+            assert!(req.contains("/ISAPI/ContentMgmt/download"));
+            assert!(req.contains("rtsp://cam/101"));
+            (200, String::from_utf8_lossy(payload).to_string())
+        })
+        .await;
+
+        let client = HikvisionIsapiApiCameraClient::new(
+            addr.to_string(),
+            "admin".to_string(),
+            "pass".to_string(),
+            false,
+        );
+        let seg = RecordingSegment::new(
+            "rtsp://cam/101?starttime=20261204T100000Z&endtime=20261204T101500Z",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 15, 0).unwrap(),
+            2.0,
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("oet_isapi_raw_{}", uuid::Uuid::new_v4()));
+        let stem = tmp_dir.join("seg");
+        let downloaded = client
+            .download_recording_segment_raw(
+                &seg,
+                seg.begin,
+                seg.begin + Duration::seconds(120),
+                stem.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(downloaded.covers_full_segment);
+        assert!(downloaded.input_format.is_none());
+        assert!(downloaded.file_path.ends_with(".mp4"));
+        assert_eq!(tokio::fs::read(&downloaded.file_path).await.unwrap(), payload);
+
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 }

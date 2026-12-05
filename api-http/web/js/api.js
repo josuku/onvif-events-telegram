@@ -179,6 +179,19 @@ class ApiClient {
     return `/api/v1/cameras/${id}/recordings/download?${params.toString()}`;
   }
 
+  getRecordingPlaybackUrl(id, { segmentBegin, segmentEnd, start, end, segmentName } = {}) {
+    const token = this.getToken();
+    const params = new URLSearchParams({
+      segment_begin: segmentBegin,
+      segment_end: segmentEnd,
+      start,
+      end,
+    });
+    if (segmentName) params.set('segment_name', segmentName);
+    if (token) params.set('token', token);
+    return `/api/v1/cameras/${id}/recordings/playback?${params.toString()}`;
+  }
+
   // --- Events APIs ---
   async getEvents(page = 1, limit = 24, filters = {}) {
     const params = new URLSearchParams({

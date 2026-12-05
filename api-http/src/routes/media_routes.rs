@@ -1,7 +1,7 @@
 use crate::{
     dto::{
         DetectedObjectResponse, DetectionResponse, GenericMessageResponse, RecordingListQuery,
-        RecordingSummaryQuery, RecordingTimelineQuery,
+        RecordingPlaybackQuery, RecordingSummaryQuery, RecordingTimelineQuery,
     },
     state::AppState,
 };
@@ -17,6 +17,8 @@ use axum::{
 use base64::Engine as _;
 use super::parse_flexible_datetime;
 use chrono::{DateTime, Utc};
+use std::io::SeekFrom;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::error;
 
 fn parse_query_date(raw: Option<&str>) -> DateTime<Utc> {
@@ -242,6 +244,13 @@ pub async fn get_recording_timeline(
     {
         Ok(segments) => Ok(Json(segments)),
         Err(MediaServiceError::InvalidRange(msg)) => Err(bad_request(msg)),
+        Err(MediaServiceError::NotFound(msg)) => Err((
+            StatusCode::NOT_FOUND,
+            Json(GenericMessageResponse {
+                success: false,
+                message: msg,
+            }),
+        )),
         Err(MediaServiceError::Internal(err)) => {
             error!(
                 "Error getting recording timeline for camera {}: {}",
@@ -256,6 +265,238 @@ pub async fn get_recording_timeline(
             ))
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByteRangeDecision {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+pub(crate) fn parse_byte_range(range_header: Option<&str>, file_len: u64) -> ByteRangeDecision {
+    let Some(raw) = range_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ByteRangeDecision::Full;
+    };
+
+    let Some(spec) = raw
+        .strip_prefix("bytes=")
+        .or_else(|| raw.strip_prefix("BYTES="))
+    else {
+        return ByteRangeDecision::Full;
+    };
+
+    if spec.contains(',') {
+        return ByteRangeDecision::Full;
+    }
+
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ByteRangeDecision::Full;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if file_len == 0 {
+        return ByteRangeDecision::Unsatisfiable;
+    }
+
+    if start_str.is_empty() {
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRangeDecision::Full;
+        };
+        if suffix == 0 {
+            return ByteRangeDecision::Unsatisfiable;
+        }
+        let start = file_len.saturating_sub(suffix);
+        return ByteRangeDecision::Partial {
+            start,
+            end: file_len - 1,
+        };
+    }
+
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRangeDecision::Full;
+    };
+    if start >= file_len {
+        return ByteRangeDecision::Unsatisfiable;
+    }
+
+    let end = if end_str.is_empty() {
+        file_len - 1
+    } else {
+        let Ok(parsed_end) = end_str.parse::<u64>() else {
+            return ByteRangeDecision::Full;
+        };
+        if parsed_end < start {
+            return ByteRangeDecision::Unsatisfiable;
+        }
+        parsed_end.min(file_len - 1)
+    };
+
+    ByteRangeDecision::Partial { start, end }
+}
+
+fn stream_file_slice(file: tokio::fs::File, remaining: u64) -> Body {
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let stream = futures_util::stream::try_unfold((file, remaining), |(mut f, rem)| async move {
+        if rem == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let to_read = (rem as usize).min(CHUNK_SIZE);
+        let mut buf = vec![0u8; to_read];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.truncate(n);
+        Ok(Some((axum::body::Bytes::from(buf), (f, rem - n as u64))))
+    });
+    Body::from_stream(stream)
+}
+
+async fn serve_mp4_with_range(
+    path: &std::path::Path,
+    range_header: Option<&str>,
+) -> std::io::Result<Response> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let file_len = file.metadata().await?.len();
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+
+    match parse_byte_range(range_header, file_len) {
+        ByteRangeDecision::Full => {
+            if let Ok(len_val) = HeaderValue::from_str(&file_len.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, len_val);
+            }
+            let body = stream_file_slice(file, file_len);
+            Ok((StatusCode::OK, headers, body).into_response())
+        }
+        ByteRangeDecision::Partial { start, end } => {
+            let slice_len = end - start + 1;
+            file.seek(SeekFrom::Start(start)).await?;
+            if let Ok(len_val) = HeaderValue::from_str(&slice_len.to_string()) {
+                headers.insert(header::CONTENT_LENGTH, len_val);
+            }
+            if let Ok(range_val) =
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{file_len}"))
+            {
+                headers.insert(header::CONTENT_RANGE, range_val);
+            }
+            let body = stream_file_slice(file, slice_len);
+            Ok((StatusCode::PARTIAL_CONTENT, headers, body).into_response())
+        }
+        ByteRangeDecision::Unsatisfiable => {
+            if let Ok(range_val) = HeaderValue::from_str(&format!("bytes */{file_len}")) {
+                headers.insert(header::CONTENT_RANGE, range_val);
+            }
+            Ok((StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response())
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/cameras/{id}/recordings/playback",
+    tag = "Media",
+    params(
+        ("id" = i64, Path, description = "Camera ID"),
+        ("segment_begin" = String, Query, description = "Segment start (RFC3339 UTC)"),
+        ("segment_end" = String, Query, description = "Segment end (RFC3339 UTC)"),
+        ("start" = String, Query, description = "Requested playback window start (RFC3339 UTC)"),
+        ("end" = String, Query, description = "Requested playback window end (RFC3339 UTC)"),
+        ("segment_name" = Option<String>, Query, description = "Optional vendor segment file/URI hint")
+    ),
+    responses(
+        (status = 200, description = "Browser-compatible H.264/AAC MP4 playback window", content_type = "video/mp4"),
+        (status = 206, description = "Partial MP4 byte range", content_type = "video/mp4"),
+        (status = 400, description = "Invalid timestamps or empty window", body = GenericMessageResponse),
+        (status = 404, description = "Camera or recording segment not found", body = GenericMessageResponse),
+        (status = 416, description = "Range Not Satisfiable")
+    )
+)]
+pub async fn get_recording_playback(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<RecordingPlaybackQuery>,
+    req_headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<GenericMessageResponse>)> {
+    let bad_request = |message: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(GenericMessageResponse {
+                success: false,
+                message,
+            }),
+        )
+    };
+
+    let segment_begin = parse_required_rfc3339(query.segment_begin.as_deref(), "segment_begin")
+        .map_err(bad_request)?;
+    let segment_end =
+        parse_required_rfc3339(query.segment_end.as_deref(), "segment_end").map_err(bad_request)?;
+    let start = parse_required_rfc3339(query.start.as_deref(), "start").map_err(bad_request)?;
+    let end = parse_required_rfc3339(query.end.as_deref(), "end").map_err(bad_request)?;
+
+    let prepared = state
+        .media_service
+        .prepare_playback_window(
+            id,
+            segment_begin,
+            segment_end,
+            start,
+            end,
+            query.segment_name.as_deref(),
+        )
+        .await
+        .map_err(|err| match err {
+            MediaServiceError::InvalidRange(msg) => bad_request(msg),
+            MediaServiceError::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: msg,
+                }),
+            ),
+            MediaServiceError::Internal(err) => {
+                error!(
+                    "Error preparing playback window for camera {}: {}",
+                    id, err
+                );
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(GenericMessageResponse {
+                        success: false,
+                        message: err.to_string(),
+                    }),
+                )
+            }
+        })?;
+
+    let range_header = req_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+
+    serve_mp4_with_range(&prepared.path, range_header)
+        .await
+        .map_err(|err| {
+            error!(
+                "Error serving playback MP4 {:?} for camera {}: {}",
+                prepared.path, id, err
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: format!("Failed to stream playback MP4: {err}"),
+                }),
+            )
+        })
 }
 
 #[utoipa::path(
@@ -461,6 +702,24 @@ mod tests {
         ) -> anyhow::Result<String> {
             anyhow::bail!("unused")
         }
+        async fn download_recording_segment_raw(
+            &self,
+            _: &RecordingSegment,
+            _: DateTime<Utc>,
+            _: DateTime<Utc>,
+            target_stem: &str,
+        ) -> anyhow::Result<app_core::domain::camera::RawRecordingDownload> {
+            let path = format!("{target_stem}.dav");
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&path, b"RAW_DAV").await?;
+            Ok(app_core::domain::camera::RawRecordingDownload {
+                file_path: path,
+                covers_full_segment: true,
+                input_format: None,
+            })
+        }
         async fn set_optical_zoom(&self, _: u8) -> anyhow::Result<()> {
             Ok(())
         }
@@ -469,8 +728,13 @@ mod tests {
         }
     }
 
-    async fn build_media_test_state(
+    async fn build_media_test_state(segments: Vec<RecordingSegment>) -> (AppState, String) {
+        build_media_test_state_with_playback(segments, None).await
+    }
+
+    async fn build_media_test_state_with_playback(
         segments: Vec<RecordingSegment>,
+        playback_cache: Option<std::sync::Arc<app_services::PlaybackCache>>,
     ) -> (AppState, String) {
         use app_core::domain::{
             camera::{CameraData, CameraStatus, SnapshotMethod},
@@ -543,13 +807,19 @@ mod tests {
             .unwrap()
             .token;
 
+        let media_service = match playback_cache {
+            Some(cache) => MediaService::with_playback_cache(
+                repo.clone(),
+                Arc::new(Mutex::new(DummyDetector)),
+                cache,
+            ),
+            None => MediaService::new(repo.clone(), Arc::new(Mutex::new(DummyDetector))),
+        };
+
         let state = AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(
-                repo.clone(),
-                Arc::new(Mutex::new(DummyDetector)),
-            )),
+            media_service: Arc::new(media_service),
             config_service: Arc::new(ConfigService::new(repo.clone())),
             stream_manager: Arc::new(StreamManager::new(repo, StreamingConfig::default())),
             event_service: Arc::new(EventService::new(store, std::env::temp_dir())),
@@ -687,5 +957,257 @@ mod tests {
         let timeline_src = std::str::from_utf8(&timeline_js.data).unwrap();
         assert!(timeline_src.contains("computeSegmentBarRects"));
         assert!(timeline_src.contains("No recording"));
+    }
+
+    #[test]
+    fn embedded_web_assets_include_recording_player_and_controls() {
+        let index = crate::WebAssets::get("index.html").expect("index.html should be embedded");
+        let html = std::str::from_utf8(&index.data).unwrap();
+        for expected_id in [
+            "id=\"recording-player-stage\"",
+            "id=\"recording-player-video\"",
+            "id=\"recording-play-pause-btn\"",
+            "id=\"recording-stop-btn\"",
+            "id=\"recording-seek-back-btn\"",
+            "id=\"recording-seek-fwd-btn\"",
+            "id=\"recording-speed-select\"",
+            "id=\"recording-mute-btn\"",
+            "id=\"recording-volume-slider\"",
+            "id=\"recording-current-time\"",
+            "id=\"recording-interval-bounds\"",
+            "id=\"recording-player-loading\"",
+            "id=\"recording-player-error\"",
+        ] {
+            assert!(html.contains(expected_id), "index.html missing {expected_id}");
+        }
+
+        let api_js = crate::WebAssets::get("js/api.js").expect("js/api.js should be embedded");
+        let api_src = std::str::from_utf8(&api_js.data).unwrap();
+        assert!(api_src.contains("getRecordingPlaybackUrl"));
+
+        let player_js = crate::WebAssets::get("js/recording-player.js")
+            .expect("js/recording-player.js should be embedded");
+        let player_src = std::str::from_utf8(&player_js.data).unwrap();
+        assert!(player_src.contains("export class RecordingPlayer"));
+        assert!(player_src.contains("computePlaybackWindow"));
+        assert!(player_src.contains("isTimestampInWindow"));
+    }
+
+    #[tokio::test]
+    async fn playback_endpoint_serves_200_206_416_and_validates_auth_and_query() {
+        use axum::http::Request;
+        use chrono::TimeZone;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use utoipa::OpenApi;
+
+        struct FakePlaybackTranscoder {
+            bytes: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl app_services::MediaTranscoder for FakePlaybackTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                _: &std::path::Path,
+                output: &std::path::Path,
+                _: Option<&str>,
+                _: f64,
+                _: f64,
+            ) -> anyhow::Result<()> {
+                tokio::fs::write(output, &self.bytes).await?;
+                Ok(())
+            }
+        }
+
+        let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+        let seg = RecordingSegment::new(
+            "/mnt/sd/play.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 10, 0).unwrap(),
+            4.0,
+        );
+        let cache_dir = std::env::temp_dir().join(format!(
+            "oet_http_pb_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = app_core::domain::config::RecordingPlaybackConfig {
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = std::sync::Arc::new(app_services::PlaybackCache::with_transcoder(
+            cfg,
+            std::sync::Arc::new(FakePlaybackTranscoder {
+                bytes: payload.clone(),
+            }),
+        ));
+        let (state, token) = build_media_test_state_with_playback(vec![seg], Some(cache)).await;
+        let app = crate::create_router(state);
+
+        let base_query = "segment_begin=2026-12-04T10:00:00Z&segment_end=2026-12-04T10:10:00Z&start=2026-12-04T10:00:00Z&end=2026-12-04T10:02:00Z&segment_name=%2Fmnt%2Fsd%2Fplay.dav";
+
+        // Unauthorized without token
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/cameras/1/recordings/playback?{base_query}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing / invalid query returns 400
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/cameras/1/recordings/playback?token={token}&start=bad"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Missing camera returns 404
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/cameras/999/recordings/playback?token={token}&{base_query}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Full 200 OK via ?token= query auth (used by <video src>)
+        let full = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/cameras/1/recordings/playback?{base_query}&token={token}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(
+            full.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+        let full_bytes = full.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(full_bytes.as_ref(), payload.as_slice());
+
+        // 206 Partial Content: Range bytes=0-9
+        let p1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/cameras/1/recordings/playback?{base_query}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::RANGE, "bytes=0-9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            p1.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 0-9/36"
+        );
+        assert_eq!(p1.headers().get(header::CONTENT_LENGTH).unwrap(), "10");
+        assert_eq!(
+            p1.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"0123456789"
+        );
+
+        // 206 Partial Content: open-ended Range bytes=26-
+        let p2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/cameras/1/recordings/playback?{base_query}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::RANGE, "bytes=26-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            p2.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 26-35/36"
+        );
+        assert_eq!(
+            p2.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"QRSTUVWXYZ"
+        );
+
+        // 206 Partial Content: suffix Range bytes=-5
+        let p3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/cameras/1/recordings/playback?{base_query}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::RANGE, "bytes=-5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p3.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            p3.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 31-35/36"
+        );
+        assert_eq!(
+            p3.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"VWXYZ"
+        );
+
+        // 416 Range Not Satisfiable
+        let unsatisfiable = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/cameras/1/recordings/playback?{base_query}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::RANGE, "bytes=100-200")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            unsatisfiable.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */36"
+        );
+
+        let openapi = crate::ApiDoc::openapi();
+        assert!(
+            openapi
+                .paths
+                .paths
+                .contains_key("/api/v1/cameras/{id}/recordings/playback")
+        );
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
     }
 }

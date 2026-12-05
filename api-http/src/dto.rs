@@ -155,6 +155,15 @@ pub struct RecordingTimelineQuery {
 }
 
 #[derive(Deserialize, Debug, Clone)]
+pub struct RecordingPlaybackQuery {
+    pub segment_begin: Option<String>,
+    pub segment_end: Option<String>,
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub segment_name: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub struct StreamQuery {
     pub quality: Option<String>,
 }

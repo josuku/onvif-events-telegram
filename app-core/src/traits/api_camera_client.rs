@@ -1,4 +1,4 @@
-use crate::domain::camera::{Recording, RecordingSegment, RecordingSummary};
+use crate::domain::camera::{RawRecordingDownload, Recording, RecordingSegment, RecordingSummary};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 
@@ -32,6 +32,13 @@ pub trait ApiCameraClient: Send + Sync {
         clip_time: Duration,
         target_name: String,
     ) -> anyhow::Result<String>;
+    async fn download_recording_segment_raw(
+        &self,
+        segment: &RecordingSegment,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        target_stem: &str,
+    ) -> anyhow::Result<RawRecordingDownload>;
     async fn set_optical_zoom(&self, zoom: u8) -> anyhow::Result<()>;
     async fn reboot(&self) -> anyhow::Result<()>;
 }

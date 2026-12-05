@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
-use app_core::domain::camera::{Recording, RecordingSegment, RecordingSummary};
+use app_core::domain::camera::{
+    RawRecordingDownload, Recording, RecordingSegment, RecordingSummary,
+};
 use app_core::traits::api_camera_client::ApiCameraClient;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
@@ -206,6 +208,45 @@ impl ApiCameraClient for DahuaRpcApiCameraClient {
                 .ok();
             Ok(output_file)
         }
+    }
+
+    async fn download_recording_segment_raw(
+        &self,
+        segment: &RecordingSegment,
+        _window_start: DateTime<Utc>,
+        _window_end: DateTime<Utc>,
+        target_stem: &str,
+    ) -> anyhow::Result<RawRecordingDownload> {
+        let ext = Path::new(&segment.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.eq_ignore_ascii_case("dav") || e.eq_ignore_ascii_case("mp4"))
+            .unwrap_or("dav")
+            .to_ascii_lowercase();
+
+        let final_path = format!("{target_stem}.{ext}");
+        let tmp_path = format!("{final_path}.tmp");
+        if let Some(parent) = Path::new(&final_path).parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let mut client = self.connect_and_login().await?;
+        let download_result = client
+            .download_recording(&segment.name, Path::new(&tmp_path))
+            .await;
+        client.logout().await.ok();
+
+        if let Err(err) = download_result {
+            tokio::fs::remove_file(&tmp_path).await.ok();
+            return Err(err);
+        }
+
+        tokio::fs::rename(&tmp_path, &final_path).await?;
+        Ok(RawRecordingDownload {
+            file_path: final_path,
+            covers_full_segment: true,
+            input_format: None,
+        })
     }
 
     async fn set_optical_zoom(&self, zoom: u8) -> anyhow::Result<()> {
@@ -879,6 +920,94 @@ mod tests {
         assert_eq!(segments[0].duration_secs, 300);
         assert!((segments[0].size_mb - 3.0).abs() < 1e-6);
 
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn dahua_download_recording_segment_raw_downloads_full_dav_and_marks_reusable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"DAHUA_RAW_DAV_BYTES";
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /cgi-bin/RPC_Loadfile") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(payload).await;
+                    continue;
+                }
+
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let method = json["method"].as_str().unwrap_or("");
+                let resp_json = match method {
+                    "global.login" => {
+                        if json["params"]["password"].as_str() == Some("") {
+                            json!({
+                                "result": false,
+                                "session": 12345,
+                                "params": { "realm": "Login to cam", "random": "999999" }
+                            })
+                        } else {
+                            json!({ "result": true, "session": 12345 })
+                        }
+                    }
+                    "global.logout" => json!({ "result": true }),
+                    _ => json!({ "result": true }),
+                };
+                let resp_body = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let client = DahuaRpcApiCameraClient::new(
+            addr.to_string(),
+            "admin".to_string(),
+            "pass".to_string(),
+        );
+        let seg = RecordingSegment::new(
+            "/mnt/sd/2026-12-04/001.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 15, 0).unwrap(),
+            3.0,
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("oet_dahua_raw_{}", uuid::Uuid::new_v4()));
+        let stem = tmp_dir.join("seg");
+        let downloaded = client
+            .download_recording_segment_raw(
+                &seg,
+                seg.begin,
+                seg.begin + Duration::seconds(120),
+                stem.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(downloaded.covers_full_segment);
+        assert!(downloaded.input_format.is_none());
+        assert!(downloaded.file_path.ends_with(".dav"));
+        assert_eq!(tokio::fs::read(&downloaded.file_path).await.unwrap(), payload);
+
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
         let _ = server.await;
     }
 }

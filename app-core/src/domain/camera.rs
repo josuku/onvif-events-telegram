@@ -283,6 +283,19 @@ impl RecordingSegment {
     }
 }
 
+/// Result of downloading a raw vendor recording file for playback or clipping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRecordingDownload {
+    /// Filesystem path to the downloaded raw file.
+    pub file_path: String,
+    /// `true` when the raw file covers the entire `RecordingSegment` (Dahua `.dav`,
+    /// Hikvision ISAPI raw `.mp4`) and can be cached/sliced locally; `false` when it
+    /// covers only the requested bounded `[window_start, window_end]` slice (XMeye `.h265x`).
+    pub covers_full_segment: bool,
+    /// Optional FFmpeg input demuxer format hint (e.g. `"hevc"` for XMeye raw `.h265x`).
+    pub input_format: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RecordingSummary {

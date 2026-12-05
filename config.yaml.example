@@ -21,6 +21,12 @@ http:
       fps: 10
       jpeg_quality: 3
     live_yolo_interval_ms: 1500
+  recording_playback:
+    window_seconds: 120
+    prefetch_lead_seconds: 20
+    cache_dir: data/playback_cache
+    cache_max_mb: 500
+    cache_ttl_minutes: 30
 events:
   snapshots_dir: ./data/snapshots
 default_config: # can be overriden by bot user
