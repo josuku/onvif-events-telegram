@@ -623,42 +623,32 @@ impl PlaybackCache {
         }
     }
 
-    async fn prepare_window_uncached(
+    async fn transcode_raw_slice(
         &self,
         camera_id: CameraId,
         segment: &RecordingSegment,
-        win_start: DateTime<Utc>,
-        win_end: DateTime<Utc>,
-        final_win_path: &Path,
+        slice_start: DateTime<Utc>,
+        slice_end: DateTime<Utc>,
+        output_path: &Path,
         api_client: &Arc<dyn ApiCameraClient>,
-    ) -> Result<PathBuf> {
+    ) -> Result<()> {
         let (raw_path, covers_full_segment, input_format, _raw_in_use_guard) = self
-            .acquire_raw_for_window(camera_id, segment, win_start, win_end, api_client)
+            .acquire_raw_for_window(camera_id, segment, slice_start, slice_end, api_client)
             .await?;
 
         let mut bounded_cleanup = TempFileGuard((!covers_full_segment).then(|| raw_path.clone()));
 
         let offset_secs = if covers_full_segment {
-            ((win_start - segment.begin).num_milliseconds().max(0)) as f64 / 1000.0
+            ((slice_start - segment.begin).num_milliseconds().max(0)) as f64 / 1000.0
         } else {
             0.0
         };
-        let duration_secs = ((win_end - win_start).num_milliseconds().max(500)) as f64 / 1000.0;
-
-        let tmp_win_path = self.windows_dir.join(format!(
-            "{}.{}.tmp",
-            final_win_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("window"),
-            unique_suffix()
-        ));
-        let mut tmp_win_guard = TempFileGuard(Some(tmp_win_path.clone()));
+        let duration_secs = ((slice_end - slice_start).num_milliseconds().max(500)) as f64 / 1000.0;
 
         self.transcoder
             .transcode_to_mp4(
                 &raw_path,
-                &tmp_win_path,
+                output_path,
                 input_format.as_deref(),
                 offset_secs,
                 duration_secs,
@@ -669,6 +659,38 @@ impl PlaybackCache {
             bounded_cleanup.disarm();
             tokio::fs::remove_file(&raw_path).await.ok();
         }
+
+        Ok(())
+    }
+
+    async fn prepare_window_uncached(
+        &self,
+        camera_id: CameraId,
+        segment: &RecordingSegment,
+        win_start: DateTime<Utc>,
+        win_end: DateTime<Utc>,
+        final_win_path: &Path,
+        api_client: &Arc<dyn ApiCameraClient>,
+    ) -> Result<PathBuf> {
+        let tmp_win_path = self.windows_dir.join(format!(
+            "{}.{}.tmp",
+            final_win_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("window"),
+            unique_suffix()
+        ));
+        let mut tmp_win_guard = TempFileGuard(Some(tmp_win_path.clone()));
+
+        self.transcode_raw_slice(
+            camera_id,
+            segment,
+            win_start,
+            win_end,
+            &tmp_win_path,
+            api_client,
+        )
+        .await?;
 
         tokio::fs::rename(&tmp_win_path, final_win_path).await?;
         tmp_win_guard.disarm();
@@ -681,6 +703,29 @@ impl PlaybackCache {
             .await;
 
         Ok(final_win_path.to_path_buf())
+    }
+
+    /// Exports a single-segment faststart H.264/AAC MP4 clip into `tmp/` while reusing any
+    /// cached raw segment already stored in `raw/`. Caller is responsible for removing the
+    /// returned temporary file once streamed or read.
+    pub async fn export_clip_mp4(
+        &self,
+        camera_id: CameraId,
+        segment: &RecordingSegment,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        api_client: &Arc<dyn ApiCameraClient>,
+    ) -> Result<PathBuf> {
+        let clip_path = self
+            .tmp_dir
+            .join(format!("clip_cam{camera_id}_{}.mp4", unique_suffix()));
+        let mut clip_guard = TempFileGuard(Some(clip_path.clone()));
+
+        self.transcode_raw_slice(camera_id, segment, start, end, &clip_path, api_client)
+            .await?;
+
+        clip_guard.disarm();
+        Ok(clip_path)
     }
 }
 

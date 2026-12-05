@@ -390,6 +390,12 @@
 
       <!-- 24-Hour Day Timeline Card -->
       <div class="timeline-card">
+        <div class="timeline-card-toolbar">
+          <span class="timeline-card-title">24-Hour Day Timeline</span>
+          <button type="button" id="recording-clip-mode-btn" class="btn btn-secondary btn-sm" aria-pressed="false" aria-controls="recording-clip-panel">
+            Clip Mode
+          </button>
+        </div>
         <div id="recording-timeline-loading" class="timeline-status-bar hidden" aria-live="polite">
           <div class="spinner timeline-spinner" aria-hidden="true"></div>
           <span>Loading 24-hour recording timeline...</span>
@@ -399,6 +405,30 @@
           <button type="button" id="recording-timeline-retry-btn" class="btn btn-secondary btn-sm">Retry</button>
         </div>
         <div id="recording-timeline-container" class="recording-timeline-container"></div>
+
+        <div id="recording-clip-panel" class="clip-controls-panel hidden" role="group" aria-label="Single-segment clip selection">
+          <div class="clip-controls-header">
+            <span id="recording-clip-segment-label" class="clip-segment-label">Select a recorded interval</span>
+            <span id="recording-clip-duration" class="clip-duration-badge">0s (0s / 600s max)</span>
+          </div>
+          <div class="clip-controls-row">
+            <div class="clip-time-field">
+              <label for="recording-clip-start-input">Start (HH:MM:SS)</label>
+              <input type="text" id="recording-clip-start-input" name="clip_start" class="form-input clip-time-input" inputmode="numeric" pattern="^\d{1,2}:\d{2}(:\d{2})?$" placeholder="HH:MM:SS" autocomplete="off" spellcheck="false" aria-invalid="false">
+            </div>
+            <div class="clip-time-field">
+              <label for="recording-clip-end-input">End (HH:MM:SS)</label>
+              <input type="text" id="recording-clip-end-input" name="clip_end" class="form-input clip-time-input" inputmode="numeric" pattern="^\d{1,2}:\d{2}(:\d{2})?$" placeholder="HH:MM:SS" autocomplete="off" spellcheck="false" aria-invalid="false">
+            </div>
+            <div class="clip-download-action">
+              <button type="button" id="recording-download-clip-btn" class="btn btn-primary btn-sm">
+                <span id="recording-download-clip-spinner" class="spinner clip-btn-spinner hidden" aria-hidden="true"></span>
+                <span id="recording-download-clip-label">Download Clip</span>
+              </button>
+            </div>
+          </div>
+          <div id="recording-clip-feedback" class="clip-feedback hidden" aria-live="polite"></div>
+        </div>
       </div>
 
       <!-- Summary Stats Card (populated when queried) -->

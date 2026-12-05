@@ -5,10 +5,14 @@ import {
   toLocalTimeString,
 } from '../event-helpers.js';
 import {
+  MAX_CLIP_SECONDS,
   RecordingTimeline,
+  clampClipRangeToSegment,
   findSegmentAtTime,
+  formatClipDuration,
   formatLocalTimeHMS,
   getLocalDayBounds,
+  parseDayTimeHMS,
   shiftLocalDateKey,
 } from '../recording-timeline.js';
 import {
@@ -23,6 +27,9 @@ export class RecordingsComponent {
     this.segments = [];
     this.requestSeq = 0;
     this.timelineAbortController = null;
+    this.clipDownloadAbortController = null;
+    this.clipMode = false;
+    this.clipDownloading = false;
 
     this.cameraSelect = document.getElementById('recording-camera-select');
     this.dateInput = document.getElementById('recording-date-input');
@@ -36,6 +43,16 @@ export class RecordingsComponent {
     this.timelineLoadingEl = document.getElementById('recording-timeline-loading');
     this.timelineErrorEl = document.getElementById('recording-timeline-error');
     this.timelineErrorMsgEl = document.getElementById('recording-timeline-error-msg');
+    this.clipModeBtn = document.getElementById('recording-clip-mode-btn');
+    this.clipPanelEl = document.getElementById('recording-clip-panel');
+    this.clipSegmentLabelEl = document.getElementById('recording-clip-segment-label');
+    this.clipStartInput = document.getElementById('recording-clip-start-input');
+    this.clipEndInput = document.getElementById('recording-clip-end-input');
+    this.clipDurationEl = document.getElementById('recording-clip-duration');
+    this.downloadClipBtn = document.getElementById('recording-download-clip-btn');
+    this.downloadClipSpinnerEl = document.getElementById('recording-download-clip-spinner');
+    this.downloadClipLabelEl = document.getElementById('recording-download-clip-label');
+    this.clipFeedbackEl = document.getElementById('recording-clip-feedback');
 
     this.playerStageEl = document.getElementById('recording-player-stage');
     this.videoEl = document.getElementById('recording-player-video');
@@ -72,6 +89,9 @@ export class RecordingsComponent {
         this.handleTimelineSeekAttempt(timestampMs, segment);
       },
       onGapClick: () => {},
+      onClipChange: (clipRange) => {
+        this.syncClipInputsFromRange(clipRange);
+      },
     });
 
     this.player = new RecordingPlayer({
@@ -184,6 +204,39 @@ export class RecordingsComponent {
     this.playerRetryBtn?.addEventListener('click', () => {
       this.player.retry();
     });
+
+    this.clipModeBtn?.addEventListener('click', () => {
+      this.toggleClipMode();
+    });
+
+    this.clipStartInput?.addEventListener('input', () => {
+      this.handleClipInputLive('start');
+    });
+    this.clipEndInput?.addEventListener('input', () => {
+      this.handleClipInputLive('end');
+    });
+    this.clipStartInput?.addEventListener('blur', () => {
+      this.commitClipInputs('start');
+    });
+    this.clipEndInput?.addEventListener('blur', () => {
+      this.commitClipInputs('end');
+    });
+    this.clipStartInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        this.commitClipInputs('start');
+      }
+    });
+    this.clipEndInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        this.commitClipInputs('end');
+      }
+    });
+
+    this.downloadClipBtn?.addEventListener('click', () => {
+      this.downloadClip();
+    });
   }
 
   clampDateToToday() {
@@ -241,11 +294,255 @@ export class RecordingsComponent {
 
   handleTabLeave() {
     this.abortPendingTimelineRequest();
+    this.abortPendingClipDownload();
     this.player.abort();
   }
 
   handleAuthReset() {
     this.handleTabLeave();
+  }
+
+  abortPendingClipDownload() {
+    if (this.clipDownloadAbortController) {
+      this.clipDownloadAbortController.abort();
+      this.clipDownloadAbortController = null;
+    }
+    this.setClipDownloading(false);
+  }
+
+  toggleClipMode() {
+    this.clipMode = !this.clipMode;
+    this.clipModeBtn?.setAttribute('aria-pressed', this.clipMode ? 'true' : 'false');
+    this.clipModeBtn?.classList.toggle('btn-primary', this.clipMode);
+    this.clipModeBtn?.classList.toggle('btn-secondary', !this.clipMode);
+    this.clipPanelEl?.classList.toggle('hidden', !this.clipMode);
+    this.clearClipFeedback();
+
+    const anchorMs = this.player.getCurrentTimestampMs() ?? this.timeline.playheadMs;
+    const range = this.timeline.setClipMode(this.clipMode, anchorMs);
+    this.syncClipInputsFromRange(range);
+  }
+
+  syncClipInputsFromRange(clipRange) {
+    if (!this.clipMode) return;
+    this.clearClipInputValidity();
+
+    if (!clipRange) {
+      if (this.clipSegmentLabelEl) {
+        this.clipSegmentLabelEl.textContent = 'No recording segments available on this day.';
+      }
+      if (this.clipStartInput) this.clipStartInput.value = '';
+      if (this.clipEndInput) this.clipEndInput.value = '';
+      if (this.clipDurationEl) {
+        this.clipDurationEl.textContent = formatClipDuration(0);
+      }
+      if (this.downloadClipBtn) {
+        this.downloadClipBtn.disabled = true;
+      }
+      return;
+    }
+
+    if (this.clipSegmentLabelEl) {
+      this.clipSegmentLabelEl.textContent =
+        `Segment ${formatLocalTimeHMS(clipRange.segStartMs)} – ${formatLocalTimeHMS(clipRange.segEndMs)} • Single-segment max ${MAX_CLIP_SECONDS}s`;
+    }
+    if (this.clipStartInput) {
+      this.clipStartInput.value = formatLocalTimeHMS(clipRange.startMs);
+    }
+    if (this.clipEndInput) {
+      this.clipEndInput.value = formatLocalTimeHMS(clipRange.endMs);
+    }
+    const durationSecs = Math.max(1, Math.round((clipRange.endMs - clipRange.startMs) / 1000));
+    if (this.clipDurationEl) {
+      this.clipDurationEl.textContent = formatClipDuration(durationSecs);
+    }
+    if (this.downloadClipBtn) {
+      this.downloadClipBtn.disabled = this.clipDownloading;
+    }
+  }
+
+  clearClipInputValidity() {
+    this.clipStartInput?.setAttribute('aria-invalid', 'false');
+    this.clipEndInput?.setAttribute('aria-invalid', 'false');
+  }
+
+  showClipFeedback(message, tone = 'error') {
+    if (!this.clipFeedbackEl) return;
+    this.clipFeedbackEl.textContent = message;
+    this.clipFeedbackEl.className = `clip-feedback tone-${tone}`;
+    if (tone === 'error') {
+      this.clipFeedbackEl.setAttribute('role', 'alert');
+    } else {
+      this.clipFeedbackEl.removeAttribute('role');
+    }
+  }
+
+  clearClipFeedback() {
+    if (!this.clipFeedbackEl) return;
+    this.clipFeedbackEl.textContent = '';
+    this.clipFeedbackEl.className = 'clip-feedback hidden';
+    this.clipFeedbackEl.removeAttribute('role');
+  }
+
+  validateManualClipInputs(movedEdge = 'both') {
+    if (this.segments.length === 0) {
+      return { error: 'No recording segments available on this day.', field: null };
+    }
+    const startRaw = this.clipStartInput?.value || '';
+    const endRaw = this.clipEndInput?.value || '';
+    const startMs = parseDayTimeHMS(startRaw, this.timeline.viewStartMs);
+    if (startMs === null) {
+      return { error: 'Start time must use HH:MM:SS format (00:00:00 – 23:59:59).', field: this.clipStartInput };
+    }
+    const endMs = parseDayTimeHMS(endRaw, this.timeline.viewStartMs);
+    if (endMs === null) {
+      return { error: 'End time must use HH:MM:SS format (00:00:00 – 23:59:59).', field: this.clipEndInput };
+    }
+    if (startMs >= endMs) {
+      return {
+        error: 'Start time must be earlier than End time.',
+        field: movedEdge === 'start' ? this.clipStartInput : this.clipEndInput,
+      };
+    }
+    if (endMs - startMs > MAX_CLIP_SECONDS * 1000) {
+      return {
+        error: `Clip duration cannot exceed ${MAX_CLIP_SECONDS} seconds (10 minutes).`,
+        field: movedEdge === 'start' ? this.clipStartInput : this.clipEndInput,
+      };
+    }
+
+    const containingSeg = this.segments.find((seg) => {
+      const b = Date.parse(seg.begin);
+      const e = Date.parse(seg.end);
+      return Number.isFinite(b) && Number.isFinite(e) && b <= startMs && endMs <= e;
+    });
+
+    if (!containingSeg) {
+      const activeSeg = this.timeline.getClipRange()?.segment;
+      const hint = activeSeg
+        ? ` (${formatLocalTimeHMS(Date.parse(activeSeg.begin))} – ${formatLocalTimeHMS(Date.parse(activeSeg.end))})`
+        : '';
+      return {
+        error: `Clip range must stay within a single continuous recording segment${hint}.`,
+        field: movedEdge === 'start' ? this.clipStartInput : this.clipEndInput,
+      };
+    }
+
+    return {
+      range: clampClipRangeToSegment(containingSeg, startMs, endMs, movedEdge, MAX_CLIP_SECONDS),
+    };
+  }
+
+  handleClipInputLive(movedEdge) {
+    this.clearClipInputValidity();
+    this.clearClipFeedback();
+
+    const startVal = (this.clipStartInput?.value || '').trim();
+    const endVal = (this.clipEndInput?.value || '').trim();
+    if (!/^\d{1,2}:\d{2}:\d{2}$/.test(startVal) || !/^\d{1,2}:\d{2}:\d{2}$/.test(endVal)) {
+      return;
+    }
+
+    const result = this.validateManualClipInputs(movedEdge);
+    if (result.range) {
+      this.timeline.setClipRange(result.range);
+      if (this.clipDurationEl) {
+        const secs = Math.max(1, Math.round((result.range.endMs - result.range.startMs) / 1000));
+        this.clipDurationEl.textContent = formatClipDuration(secs);
+      }
+      if (this.clipSegmentLabelEl) {
+        this.clipSegmentLabelEl.textContent =
+          `Segment ${formatLocalTimeHMS(result.range.segStartMs)} – ${formatLocalTimeHMS(result.range.segEndMs)} • Single-segment max ${MAX_CLIP_SECONDS}s`;
+      }
+      if (this.downloadClipBtn) {
+        this.downloadClipBtn.disabled = this.clipDownloading;
+      }
+    }
+  }
+
+  commitClipInputs(movedEdge) {
+    if (!this.clipMode) return null;
+    const result = this.validateManualClipInputs(movedEdge);
+    if (result.error) {
+      this.clearClipInputValidity();
+      if (result.field) {
+        result.field.setAttribute('aria-invalid', 'true');
+      }
+      this.showClipFeedback(result.error, 'error');
+      return null;
+    }
+
+    this.clearClipInputValidity();
+    this.clearClipFeedback();
+    const updated = this.timeline.setClipRange(result.range);
+    this.syncClipInputsFromRange(updated);
+    return updated;
+  }
+
+  setClipDownloading(isDownloading) {
+    this.clipDownloading = Boolean(isDownloading);
+    if (this.downloadClipBtn) {
+      const hasRange = Boolean(this.timeline.getClipRange());
+      this.downloadClipBtn.disabled = this.clipDownloading || !hasRange;
+    }
+    this.downloadClipSpinnerEl?.classList.toggle('hidden', !this.clipDownloading);
+    if (this.downloadClipLabelEl) {
+      this.downloadClipLabelEl.textContent = this.clipDownloading
+        ? 'Preparing clip...'
+        : 'Download Clip';
+    }
+  }
+
+  async downloadClip() {
+    const cameraId = this.cameraSelect?.value;
+    if (!cameraId) {
+      this.showClipFeedback('Please select a camera first.', 'error');
+      return;
+    }
+
+    const validated = this.commitClipInputs('both');
+    if (!validated) {
+      const invalidField =
+        this.clipStartInput?.getAttribute('aria-invalid') === 'true'
+          ? this.clipStartInput
+          : this.clipEndInput;
+      invalidField?.focus();
+      return;
+    }
+
+    this.abortPendingClipDownload();
+    const controller = new AbortController();
+    this.clipDownloadAbortController = controller;
+    this.setClipDownloading(true);
+    this.clearClipFeedback();
+
+    try {
+      const startIso = new Date(validated.startMs).toISOString();
+      const endIso = new Date(validated.endMs).toISOString();
+      const { blob, filename } = await api.downloadRecordingClip(cameraId, startIso, endIso, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+
+      this.showClipFeedback(`Clip downloaded: ${filename}`, 'info');
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+      this.showClipFeedback(err?.message || 'Failed to download clip.', 'error');
+    } finally {
+      if (this.clipDownloadAbortController === controller) {
+        this.clipDownloadAbortController = null;
+        this.setClipDownloading(false);
+      }
+    }
   }
 
   abortPendingTimelineRequest() {
@@ -323,6 +620,7 @@ export class RecordingsComponent {
 
     this.timeline.setViewport(bounds.viewStartMs, bounds.viewEndMs);
     this.hideTimelineError();
+    this.abortPendingClipDownload();
     this.player.stop();
     this.player.setCamera(cameraId, []);
 

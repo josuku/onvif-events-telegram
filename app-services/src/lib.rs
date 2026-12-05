@@ -15,7 +15,7 @@ pub use dtos::*;
 pub use event_persister::EventPersister;
 pub use event_service::{EventService, EventServiceError};
 pub use media_service::{
-    DetectionOutcome, MAX_TIMELINE_SPAN_HOURS, MediaService, MediaServiceError,
+    DetectionOutcome, ExportedClip, MAX_TIMELINE_SPAN_HOURS, MediaService, MediaServiceError,
     PlaybackWindowFile, clamp_playback_window,
 };
 pub use playback_cache::{FfmpegMediaTranscoder, MediaTranscoder, PlaybackCache};

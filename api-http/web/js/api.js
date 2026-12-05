@@ -192,6 +192,48 @@ class ApiClient {
     return `/api/v1/cameras/${id}/recordings/playback?${params.toString()}`;
   }
 
+  getRecordingClipUrl(id, start, end) {
+    const token = this.getToken();
+    const params = new URLSearchParams({ start, end });
+    if (token) params.set('token', token);
+    return `/api/v1/cameras/${id}/recordings/clip?${params.toString()}`;
+  }
+
+  async downloadRecordingClip(id, start, end, options = {}) {
+    const params = new URLSearchParams({ start, end });
+    const path = `/api/v1/cameras/${id}/recordings/clip?${params.toString()}`;
+    const headers = new Headers(options.headers || {});
+    const token = this.getToken();
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+
+    const response = await fetch(path, { ...options, headers });
+    if (response.status === 401) {
+      this.setToken(null);
+      window.dispatchEvent(new CustomEvent('auth:required'));
+      throw new Error('Session expired or unauthorized. Please sign in.');
+    }
+
+    if (!response.ok) {
+      let errorMsg = `HTTP Error ${response.status}`;
+      try {
+        const errJson = await response.json();
+        errorMsg = errJson.message || errJson.error || errorMsg;
+      } catch (_) {
+        const text = await response.text().catch(() => '');
+        if (text) errorMsg = text;
+      }
+      throw new Error(errorMsg);
+    }
+
+    const disposition = response.headers.get('content-disposition') || '';
+    const filenameMatch = disposition.match(/filename="?([^";]+)"?/i);
+    const filename = filenameMatch?.[1] || `camera_${id}_clip.mp4`;
+    const blob = await response.blob();
+    return { blob, filename };
+  }
+
   // --- Events APIs ---
   async getEvents(page = 1, limit = 24, filters = {}) {
     const params = new URLSearchParams({

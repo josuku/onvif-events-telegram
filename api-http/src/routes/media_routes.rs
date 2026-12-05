@@ -1,7 +1,7 @@
 use crate::{
     dto::{
-        DetectedObjectResponse, DetectionResponse, GenericMessageResponse, RecordingListQuery,
-        RecordingPlaybackQuery, RecordingSummaryQuery, RecordingTimelineQuery,
+        DetectedObjectResponse, DetectionResponse, GenericMessageResponse, RecordingClipQuery,
+        RecordingListQuery, RecordingPlaybackQuery, RecordingSummaryQuery, RecordingTimelineQuery,
     },
     state::AppState,
 };
@@ -336,21 +336,42 @@ pub(crate) fn parse_byte_range(range_header: Option<&str>, file_len: u64) -> Byt
     ByteRangeDecision::Partial { start, end }
 }
 
-fn stream_file_slice(file: tokio::fs::File, remaining: u64) -> Body {
+struct CleanupTempFile(Option<std::path::PathBuf>);
+
+impl Drop for CleanupTempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn stream_file_slice(
+    file: tokio::fs::File,
+    remaining: u64,
+    cleanup_path: Option<std::path::PathBuf>,
+) -> Body {
     const CHUNK_SIZE: usize = 64 * 1024;
-    let stream = futures_util::stream::try_unfold((file, remaining), |(mut f, rem)| async move {
-        if rem == 0 {
-            return Ok::<_, std::io::Error>(None);
-        }
-        let to_read = (rem as usize).min(CHUNK_SIZE);
-        let mut buf = vec![0u8; to_read];
-        let n = f.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.truncate(n);
-        Ok(Some((axum::body::Bytes::from(buf), (f, rem - n as u64))))
-    });
+    let cleanup = CleanupTempFile(cleanup_path);
+    let stream = futures_util::stream::try_unfold(
+        (file, remaining, cleanup),
+        |(mut f, rem, cleanup)| async move {
+            if rem == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let to_read = (rem as usize).min(CHUNK_SIZE);
+            let mut buf = vec![0u8; to_read];
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            Ok(Some((
+                axum::body::Bytes::from(buf),
+                (f, rem - n as u64, cleanup),
+            )))
+        },
+    );
     Body::from_stream(stream)
 }
 
@@ -374,7 +395,7 @@ async fn serve_mp4_with_range(
             if let Ok(len_val) = HeaderValue::from_str(&file_len.to_string()) {
                 headers.insert(header::CONTENT_LENGTH, len_val);
             }
-            let body = stream_file_slice(file, file_len);
+            let body = stream_file_slice(file, file_len, None);
             Ok((StatusCode::OK, headers, body).into_response())
         }
         ByteRangeDecision::Partial { start, end } => {
@@ -388,7 +409,7 @@ async fn serve_mp4_with_range(
             {
                 headers.insert(header::CONTENT_RANGE, range_val);
             }
-            let body = stream_file_slice(file, slice_len);
+            let body = stream_file_slice(file, slice_len, None);
             Ok((StatusCode::PARTIAL_CONTENT, headers, body).into_response())
         }
         ByteRangeDecision::Unsatisfiable => {
@@ -396,6 +417,43 @@ async fn serve_mp4_with_range(
                 headers.insert(header::CONTENT_RANGE, range_val);
             }
             Ok((StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response())
+        }
+    }
+}
+
+fn bad_request_error(message: String) -> (StatusCode, Json<GenericMessageResponse>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(GenericMessageResponse {
+            success: false,
+            message,
+        }),
+    )
+}
+
+fn map_media_service_error(
+    err: MediaServiceError,
+    context: &str,
+    camera_id: i64,
+) -> (StatusCode, Json<GenericMessageResponse>) {
+    match err {
+        MediaServiceError::InvalidRange(msg) => bad_request_error(msg),
+        MediaServiceError::NotFound(msg) => (
+            StatusCode::NOT_FOUND,
+            Json(GenericMessageResponse {
+                success: false,
+                message: msg,
+            }),
+        ),
+        MediaServiceError::Internal(err) => {
+            error!("Error {context} for camera {camera_id}: {err}");
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: err.to_string(),
+                }),
+            )
         }
     }
 }
@@ -426,22 +484,13 @@ pub async fn get_recording_playback(
     Query(query): Query<RecordingPlaybackQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<GenericMessageResponse>)> {
-    let bad_request = |message: String| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(GenericMessageResponse {
-                success: false,
-                message,
-            }),
-        )
-    };
-
     let segment_begin = parse_required_rfc3339(query.segment_begin.as_deref(), "segment_begin")
-        .map_err(bad_request)?;
-    let segment_end =
-        parse_required_rfc3339(query.segment_end.as_deref(), "segment_end").map_err(bad_request)?;
-    let start = parse_required_rfc3339(query.start.as_deref(), "start").map_err(bad_request)?;
-    let end = parse_required_rfc3339(query.end.as_deref(), "end").map_err(bad_request)?;
+        .map_err(bad_request_error)?;
+    let segment_end = parse_required_rfc3339(query.segment_end.as_deref(), "segment_end")
+        .map_err(bad_request_error)?;
+    let start =
+        parse_required_rfc3339(query.start.as_deref(), "start").map_err(bad_request_error)?;
+    let end = parse_required_rfc3339(query.end.as_deref(), "end").map_err(bad_request_error)?;
 
     let prepared = state
         .media_service
@@ -454,29 +503,7 @@ pub async fn get_recording_playback(
             query.segment_name.as_deref(),
         )
         .await
-        .map_err(|err| match err {
-            MediaServiceError::InvalidRange(msg) => bad_request(msg),
-            MediaServiceError::NotFound(msg) => (
-                StatusCode::NOT_FOUND,
-                Json(GenericMessageResponse {
-                    success: false,
-                    message: msg,
-                }),
-            ),
-            MediaServiceError::Internal(err) => {
-                error!(
-                    "Error preparing playback window for camera {}: {}",
-                    id, err
-                );
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Json(GenericMessageResponse {
-                        success: false,
-                        message: err.to_string(),
-                    }),
-                )
-            }
-        })?;
+        .map_err(|err| map_media_service_error(err, "preparing playback window", id))?;
 
     let range_header = req_headers
         .get(header::RANGE)
@@ -497,6 +524,65 @@ pub async fn get_recording_playback(
                 }),
             )
         })
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/cameras/{id}/recordings/clip",
+    tag = "Media",
+    params(
+        ("id" = i64, Path, description = "Camera ID"),
+        ("start" = String, Query, description = "Clip start timestamp (RFC3339 UTC)"),
+        ("end" = String, Query, description = "Clip end timestamp (RFC3339 UTC, <= 600s within a single segment)")
+    ),
+    responses(
+        (status = 200, description = "Single-segment H.264/AAC MP4 clip attachment", content_type = "video/mp4"),
+        (status = 400, description = "Invalid, oversized (> 600s), or cross-segment clip range", body = GenericMessageResponse),
+        (status = 404, description = "Camera or recording not found", body = GenericMessageResponse)
+    )
+)]
+pub async fn download_recording_clip(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<RecordingClipQuery>,
+) -> Result<Response, (StatusCode, Json<GenericMessageResponse>)> {
+    let start =
+        parse_required_rfc3339(query.start.as_deref(), "start").map_err(bad_request_error)?;
+    let end = parse_required_rfc3339(query.end.as_deref(), "end").map_err(bad_request_error)?;
+
+    let exported = state
+        .media_service
+        .export_recording_clip(id, start, end)
+        .await
+        .map_err(|err| map_media_service_error(err, "exporting recording clip", id))?;
+
+    let cleanup = CleanupTempFile(Some(exported.path.clone()));
+    let file = tokio::fs::File::open(&exported.path).await.map_err(|err| {
+        error!("Error opening exported clip {:?}: {}", exported.path, err);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(GenericMessageResponse {
+                success: false,
+                message: format!("Failed to open exported clip: {err}"),
+            }),
+        )
+    })?;
+    let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    if let Ok(val) =
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", exported.filename))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(len_val) = HeaderValue::from_str(&file_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+
+    std::mem::forget(cleanup);
+    let body = stream_file_slice(file, file_len, Some(exported.path));
+    Ok((StatusCode::OK, headers, body).into_response())
 }
 
 #[utoipa::path(
@@ -993,6 +1079,37 @@ mod tests {
         assert!(player_src.contains("isTimestampInWindow"));
     }
 
+    #[test]
+    fn embedded_web_assets_include_clip_mode_controls_and_helpers() {
+        let index = crate::WebAssets::get("index.html").expect("index.html should be embedded");
+        let html = std::str::from_utf8(&index.data).unwrap();
+        for expected_id in [
+            "id=\"recording-clip-mode-btn\"",
+            "id=\"recording-clip-panel\"",
+            "id=\"recording-clip-start-input\"",
+            "id=\"recording-clip-end-input\"",
+            "id=\"recording-clip-duration\"",
+            "id=\"recording-download-clip-btn\"",
+            "id=\"recording-clip-feedback\"",
+        ] {
+            assert!(html.contains(expected_id), "index.html missing {expected_id}");
+        }
+
+        let api_js = crate::WebAssets::get("js/api.js").expect("js/api.js should be embedded");
+        let api_src = std::str::from_utf8(&api_js.data).unwrap();
+        assert!(api_src.contains("getRecordingClipUrl"));
+        assert!(api_src.contains("downloadRecordingClip"));
+
+        let timeline_js = crate::WebAssets::get("js/recording-timeline.js")
+            .expect("js/recording-timeline.js should be embedded");
+        let timeline_src = std::str::from_utf8(&timeline_js.data).unwrap();
+        assert!(timeline_src.contains("MAX_CLIP_SECONDS"));
+        assert!(timeline_src.contains("computeInitialClipRange"));
+        assert!(timeline_src.contains("clampClipRangeToSegment"));
+        assert!(timeline_src.contains("timeline-clip-handle-start"));
+        assert!(timeline_src.contains("timeline-clip-handle-end"));
+    }
+
     #[tokio::test]
     async fn playback_endpoint_serves_200_206_416_and_validates_auth_and_query() {
         use axum::http::Request;
@@ -1208,6 +1325,153 @@ mod tests {
                 .paths
                 .contains_key("/api/v1/cameras/{id}/recordings/playback")
         );
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+    }
+
+    #[tokio::test]
+    async fn clip_endpoint_validates_auth_range_and_streams_mp4_attachment() {
+        use axum::http::Request;
+        use chrono::TimeZone;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        use utoipa::OpenApi;
+
+        struct FakeClipTranscoder {
+            bytes: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl app_services::MediaTranscoder for FakeClipTranscoder {
+            async fn transcode_to_mp4(
+                &self,
+                _: &std::path::Path,
+                output: &std::path::Path,
+                _: Option<&str>,
+                _: f64,
+                _: f64,
+            ) -> anyhow::Result<()> {
+                tokio::fs::write(output, &self.bytes).await?;
+                Ok(())
+            }
+        }
+
+        let payload = b"MP4_CLIP_PAYLOAD".to_vec();
+        let seg1 = RecordingSegment::new(
+            "/mnt/sd/clip1.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 15, 0).unwrap(),
+            12.0,
+        );
+        let seg2 = RecordingSegment::new(
+            "/mnt/sd/clip2.dav",
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 16, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 4, 10, 25, 0).unwrap(),
+            8.0,
+        );
+        let cache_dir = std::env::temp_dir().join(format!(
+            "oet_http_clip_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = app_core::domain::config::RecordingPlaybackConfig {
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = std::sync::Arc::new(app_services::PlaybackCache::with_transcoder(
+            cfg,
+            std::sync::Arc::new(FakeClipTranscoder {
+                bytes: payload.clone(),
+            }),
+        ));
+        let (state, token) =
+            build_media_test_state_with_playback(vec![seg1, seg2], Some(cache)).await;
+        let app = crate::create_router(state);
+
+        // Unauthorized without token
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/1/recordings/clip?start=2026-12-04T10:01:00Z&end=2026-12-04T10:03:00Z")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid / > 600s / cross-segment queries return 400 Bad Request
+        for bad_uri in [
+            "/api/v1/cameras/1/recordings/clip",
+            "/api/v1/cameras/1/recordings/clip?start=bad&end=2026-12-04T10:03:00Z",
+            "/api/v1/cameras/1/recordings/clip?start=2026-12-04T10:05:00Z&end=2026-12-04T10:03:00Z",
+            "/api/v1/cameras/1/recordings/clip?start=2026-12-04T10:00:00Z&end=2026-12-04T10:10:01Z",
+            "/api/v1/cameras/1/recordings/clip?start=2026-12-04T10:14:00Z&end=2026-12-04T10:17:00Z",
+        ] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+
+        // Missing camera or gap with no recording returns 404 Not Found
+        for missing_uri in [
+            "/api/v1/cameras/999/recordings/clip?start=2026-12-04T10:01:00Z&end=2026-12-04T10:02:00Z",
+            "/api/v1/cameras/1/recordings/clip?start=2026-12-04T10:15:10Z&end=2026-12-04T10:15:50Z",
+        ] {
+            let missing = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(missing_uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), StatusCode::NOT_FOUND, "expected 404 for {missing_uri}");
+        }
+
+        // Valid single-segment range via ?token= returns 200 OK video/mp4 attachment
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/cameras/1/recordings/clip?start=2026-12-04T10:01:00Z&end=2026-12-04T10:03:30Z&token={token}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+        assert_eq!(
+            ok_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "attachment; filename=\"camera_1_20261204_100100_20261204_100330.mp4\""
+        );
+        let body_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body_bytes.as_ref(), payload.as_slice());
+
+        // Registered in OpenAPI ApiDoc
+        let openapi = crate::ApiDoc::openapi();
+        assert!(
+            openapi
+                .paths
+                .paths
+                .contains_key("/api/v1/cameras/{id}/recordings/clip")
+        );
+
         let _ = tokio::fs::remove_dir_all(&cache_dir).await;
     }
 }
