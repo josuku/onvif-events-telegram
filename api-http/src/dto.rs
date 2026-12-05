@@ -163,6 +163,16 @@ pub struct RecordingPlaybackQuery {
     pub segment_name: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct RecordingPlaybackPrefetchRequest {
+    pub segment_begin: String,
+    pub segment_end: String,
+    pub start: String,
+    pub end: String,
+    #[serde(default)]
+    pub segment_name: Option<String>,
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct StreamQuery {
     pub quality: Option<String>,

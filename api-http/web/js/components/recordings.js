@@ -15,6 +15,7 @@ import {
 import {
   RecordingPlayer,
   formatActiveIntervalLabel,
+  resolveEventPlaybackTarget,
 } from '../recording-player.js';
 import {
   dockElementToSlot,
@@ -22,6 +23,50 @@ import {
   mapPlayerStateToFullscreenLiveState,
   restoreDockedElement,
 } from '../recording-fullscreen.js';
+
+/**
+ * Pure coordination helper for the `#events` -> `#recordings` deep-link flow:
+ * selects camera & local date, loads the day timeline once, seeks to
+ * `event_timestamp - 5s` clamped to the matching segment start, and starts playback.
+ */
+export async function executeEventDeepLink(deps, ev) {
+  if (!ev) return { matched: false };
+
+  await deps.ensureCamerasLoaded();
+
+  if (ev.camera_id !== undefined && ev.camera_id !== null) {
+    deps.selectCamera(ev.camera_id);
+  }
+
+  const dateKey = toLocalDateKey(ev.timestamp);
+  if (dateKey) {
+    deps.selectDate(dateKey);
+  }
+
+  const timeVal = toLocalTimeString(ev.timestamp);
+  if (timeVal) {
+    deps.setTimeInput(timeVal);
+  }
+
+  const segments = (await deps.loadTimeline()) || [];
+  const target = resolveEventPlaybackTarget(segments, ev.timestamp, 5);
+  if (!target) {
+    deps.setFeedback('No recording segment covers this event timestamp.', 'warning');
+    return { matched: false };
+  }
+
+  deps.setPlayhead(target.targetMs);
+  deps.setFeedback(
+    `Playing from ${formatLocalTimeHMS(target.targetMs)} (event at ${formatLocalTimeHMS(target.eventMs)})`,
+    'info',
+  );
+  await deps.seekAndPlay(target.targetMs, target.segment);
+  return {
+    matched: true,
+    targetMs: target.targetMs,
+    segment: target.segment,
+  };
+}
 
 export class RecordingsComponent {
   constructor(app) {
@@ -112,6 +157,11 @@ export class RecordingsComponent {
         this.renderPlayerClock(timestampMs);
         if (timestampMs !== null) {
           this.timeline.setPlayhead(timestampMs);
+        }
+      },
+      onWindowEnded: ({ reachedDayEnd }) => {
+        if (reachedDayEnd) {
+          this.timeline.setFeedback('Reached end of recorded intervals for this day.', 'info');
         }
       },
       onAuthError: () => {
@@ -316,16 +366,20 @@ export class RecordingsComponent {
     this.loadTimeline();
   }
 
+  async ensureCamerasLoaded(cameras = null) {
+    if (!cameras || cameras.length === 0) {
+      this.cameras = await api.getCameras();
+    } else {
+      this.cameras = cameras;
+    }
+
+    this.populateCameraSelect();
+    this.syncDayNavControls();
+  }
+
   async load(cameras = null) {
     try {
-      if (!cameras || cameras.length === 0) {
-        this.cameras = await api.getCameras();
-      } else {
-        this.cameras = cameras;
-      }
-
-      this.populateCameraSelect();
-      this.syncDayNavControls();
+      await this.ensureCamerasLoaded(cameras);
       if (this.cameraSelect?.value) {
         await this.loadTimeline();
       }
@@ -355,42 +409,58 @@ export class RecordingsComponent {
 
   async openForEvent(ev) {
     if (!ev) return;
-    await this.load(this.app.camerasComp?.cameras);
-
-    if (
-      ev.camera_id !== undefined &&
-      ev.camera_id !== null &&
-      this.cameras.some((c) => String(c.id) === String(ev.camera_id))
-    ) {
-      this.cameraSelect.value = String(ev.camera_id);
-    }
-
-    const dateKey = toLocalDateKey(ev.timestamp);
-    if (dateKey && this.dateInput) {
-      this.dateInput.value = dateKey;
-      this.clampDateToToday();
-      this.syncDayNavControls();
-    }
-
-    const timeVal = toLocalTimeString(ev.timestamp);
-    if (timeVal && this.timeInput) {
-      this.timeInput.value = timeVal;
-    }
-
-    await this.loadTimeline();
-
-    const eventMs = Date.parse(ev.timestamp);
-    if (Number.isFinite(eventMs) && this.segments.length > 0) {
-      const targetMs = Math.max(0, eventMs - 5000);
-      const seg = findSegmentAtTime(this.segments, targetMs) || findSegmentAtTime(this.segments, eventMs);
-      if (seg) {
-        const clampedMs = Math.max(Date.parse(seg.begin), targetMs);
-        this.timeline.setPlayhead(clampedMs);
-        this.timeline.setFeedback(
-          `Event time ${formatLocalTimeHMS(eventMs)} matched segment starting ${formatLocalTimeHMS(Date.parse(seg.begin))}`,
-          'info',
-        );
-      }
+    let abortedOrStale = false;
+    try {
+      await executeEventDeepLink(
+        {
+          ensureCamerasLoaded: () => this.ensureCamerasLoaded(this.app.camerasComp?.cameras),
+          selectCamera: (cameraId) => {
+            if (
+              this.cameraSelect &&
+              this.cameras.some((c) => String(c.id) === String(cameraId))
+            ) {
+              this.cameraSelect.value = String(cameraId);
+            }
+          },
+          selectDate: (dateKey) => {
+            if (this.dateInput) {
+              this.dateInput.value = dateKey;
+              this.clampDateToToday();
+              this.syncDayNavControls();
+            }
+          },
+          setTimeInput: (timeVal) => {
+            if (this.timeInput) {
+              this.timeInput.value = timeVal;
+            }
+          },
+          loadTimeline: async () => {
+            const loaded = await this.loadTimeline();
+            if (!loaded) {
+              abortedOrStale = true;
+              return [];
+            }
+            return loaded;
+          },
+          setPlayhead: (ms) => {
+            if (!abortedOrStale) {
+              this.timeline.setPlayhead(ms);
+            }
+          },
+          setFeedback: (msg, tone) => {
+            if (!abortedOrStale) {
+              this.timeline.setFeedback(msg, tone);
+            }
+          },
+          seekAndPlay: async (targetMs, seg) => {
+            if (abortedOrStale) return false;
+            return await this.player.seekTo(targetMs, seg, { autoplay: true });
+          },
+        },
+        ev,
+      );
+    } catch (err) {
+      console.error('Failed to open recording for event:', err);
     }
   }
 
@@ -417,7 +487,7 @@ export class RecordingsComponent {
     const cameraId = this.cameraSelect?.value;
     const dateVal = this.dateInput?.value || this.getTodayKey();
     const bounds = getLocalDayBounds(dateVal);
-    if (!bounds) return;
+    if (!bounds) return null;
 
     this.timeline.setViewport(bounds.viewStartMs, bounds.viewEndMs);
     this.hideTimelineError();
@@ -428,7 +498,7 @@ export class RecordingsComponent {
       this.segments = [];
       this.timeline.setSegments([]);
       this.renderTable([], cameraId, dateVal, 30);
-      return;
+      return [];
     }
 
     this.abortPendingTimelineRequest();
@@ -445,21 +515,23 @@ export class RecordingsComponent {
         signal: controller.signal,
       });
 
-      if (seq !== this.requestSeq) return;
+      if (seq !== this.requestSeq) return null;
       this.segments = Array.isArray(segments) ? segments : [];
       this.timeline.setSegments(this.segments);
       this.player.setSegments(this.segments);
       this.renderTable(this.segments, cameraId, dateVal, parseInt(this.clipInput?.value, 10) || 30);
       this.fetchSummary(false);
+      return this.segments;
     } catch (err) {
       if (err?.name === 'AbortError' || seq !== this.requestSeq) {
-        return;
+        return null;
       }
       console.error('Failed to load recording timeline:', err);
       this.segments = [];
       this.timeline.setSegments([]);
       this.player.setSegments([]);
       this.showTimelineError(err.message || 'Failed to load recording timeline.');
+      return null;
     } finally {
       if (seq === this.requestSeq) {
         this.timelineLoadingEl?.classList.add('hidden');

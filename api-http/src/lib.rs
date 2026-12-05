@@ -87,6 +87,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::media_routes::get_recording_list,
         crate::routes::media_routes::get_recording_timeline,
         crate::routes::media_routes::get_recording_playback,
+        crate::routes::media_routes::post_recording_playback_prefetch,
         crate::routes::media_routes::download_recording,
         crate::routes::stream_routes::get_camera_stream,
         crate::routes::event_routes::get_events,
@@ -122,6 +123,7 @@ impl utoipa::Modify for SecurityAddon {
             PurgeResult,
             PurgeEventsRequest,
             Recording,
+            RecordingPlaybackPrefetchRequest,
             RecordingSegment,
             RecordingSummary,
             UpdateDetectorConfigRequest,
@@ -223,6 +225,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/v1/cameras/{id}/recordings/playback",
             axum::routing::get(get_recording_playback),
+        )
+        .route(
+            "/api/v1/cameras/{id}/recordings/playback/prefetch",
+            axum::routing::post(post_recording_playback_prefetch),
         )
         .route(
             "/api/v1/cameras/{id}/recordings/download",
