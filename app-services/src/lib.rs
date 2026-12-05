@@ -16,7 +16,7 @@ pub use event_persister::EventPersister;
 pub use event_service::{EventService, EventServiceError};
 pub use media_service::{
     DetectionOutcome, ExportedClip, MAX_TIMELINE_SPAN_HOURS, MediaService, MediaServiceError,
-    PlaybackWindowFile, clamp_playback_window,
+    PlaybackWindowFile, PlaybackWindowRequest, clamp_playback_window,
 };
 pub use playback_cache::{FfmpegMediaTranscoder, MediaTranscoder, PlaybackCache};
 pub use stream_manager::{

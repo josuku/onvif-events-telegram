@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveTimelinePointerRatio } from '../web/js/recording-timeline.js';
+import { RecordingTimeline, resolveTimelinePointerRatio } from '../web/js/recording-timeline.js';
 import {
   dockElementToSlot,
   formatRecordingFullscreenMeta,
@@ -189,5 +189,54 @@ test('dockElementToSlot and restoreDockedElement preserve exact DOM order in tim
 
   // Second restore is a safe no-op
   assert.equal(restoreDockedElement(null), false);
+});
+
+test('RecordingTimeline.bindClipHandleEvents notifies onScrubStart and onScrubEnd across drag lifecycle', () => {
+  const listeners = new Map();
+  const classes = new Set();
+  const handleEl = {
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+    },
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    setPointerCapture: () => {},
+  };
+
+  const scrubEvents = [];
+  const timeline = Object.create(RecordingTimeline.prototype);
+  timeline.clipMode = true;
+  timeline.clipRange = { startMs: 1000, endMs: 5000 };
+  timeline.activeDragEdge = null;
+  timeline.activePointerId = null;
+  timeline.hideTooltip = () => {};
+  timeline.onScrubStart = (info) => scrubEvents.push({ type: 'start', ...info });
+  timeline.onScrubEnd = (info) => scrubEvents.push({ type: 'end', ...info });
+
+  timeline.bindClipHandleEvents(handleEl, 'start');
+
+  for (const fn of listeners.get('pointerdown') || []) {
+    fn({
+      pointerType: 'mouse',
+      button: 0,
+      pointerId: 7,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+  }
+  assert.equal(classes.has('dragging'), true);
+  assert.deepEqual(scrubEvents, [{ type: 'start', edge: 'start', pointerId: 7 }]);
+
+  for (const fn of listeners.get('lostpointercapture') || []) {
+    fn();
+  }
+  assert.equal(classes.has('dragging'), false);
+  assert.deepEqual(scrubEvents, [
+    { type: 'start', edge: 'start', pointerId: 7 },
+    { type: 'end', edge: 'start' },
+  ]);
 });
 

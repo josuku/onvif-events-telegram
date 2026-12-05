@@ -8,12 +8,10 @@ import { FullscreenViewerController } from '../live-stream.js';
 import {
   MAX_CLIP_SECONDS,
   RecordingTimeline,
-  clampClipRangeToSegment,
-  findSegmentAtTime,
   formatClipDuration,
   formatLocalTimeHMS,
   getLocalDayBounds,
-  parseDayTimeHMS,
+  resolveManualClipRange,
   shiftLocalDateKey,
 } from '../recording-timeline.js';
 import {
@@ -165,6 +163,12 @@ export class RecordingsComponent {
       onGapClick: () => {},
       onClipChange: (clipRange) => {
         this.syncClipInputsFromRange(clipRange);
+      },
+      onScrubStart: () => {
+        this.beginHudScrub();
+      },
+      onScrubEnd: () => {
+        this.endHudScrub();
       },
       isRotated: () =>
         Boolean(this.fullscreen?.active && this.fullscreen?.mode === 'css' && this.fullscreen?.rotated),
@@ -328,20 +332,8 @@ export class RecordingsComponent {
       this.exitFullscreen();
     });
 
-    const beginScrub = () => {
-      if (this.fullscreen.active) {
-        this.fullscreen.setScrubbing(true);
-      }
-    };
-    const endScrub = () => {
-      if (this.fullscreen.scrubbing) {
-        this.fullscreen.setScrubbing(false);
-        this.fullscreen.notifyHudInteraction();
-      }
-    };
-
-    this.timelineContainer?.addEventListener('pointerdown', beginScrub);
-    this.volumeSlider?.addEventListener('pointerdown', beginScrub);
+    this.timelineContainer?.addEventListener('pointerdown', () => this.beginHudScrub());
+    this.volumeSlider?.addEventListener('pointerdown', () => this.beginHudScrub());
 
     ['pointerdown', 'pointermove', 'focusin', 'keydown'].forEach((evt) => {
       this.playerStageEl?.addEventListener(evt, (e) => {
@@ -377,10 +369,23 @@ export class RecordingsComponent {
       });
     }
     if (typeof window !== 'undefined') {
-      window.addEventListener('pointerup', endScrub);
-      window.addEventListener('pointercancel', endScrub);
+      window.addEventListener('pointerup', () => this.endHudScrub());
+      window.addEventListener('pointercancel', () => this.endHudScrub());
       window.addEventListener('resize', () => this.fullscreen.handleViewportResize());
       window.addEventListener('orientationchange', () => this.fullscreen.handleViewportResize());
+    }
+  }
+
+  beginHudScrub() {
+    if (this.fullscreen.active) {
+      this.fullscreen.setScrubbing(true);
+    }
+  }
+
+  endHudScrub() {
+    if (this.fullscreen.scrubbing) {
+      this.fullscreen.setScrubbing(false);
+      this.fullscreen.notifyHudInteraction();
     }
   }
 
@@ -475,6 +480,20 @@ export class RecordingsComponent {
     this.syncClipInputsFromRange(range);
   }
 
+  updateClipSummaryUi(clipRange) {
+    if (this.clipSegmentLabelEl) {
+      this.clipSegmentLabelEl.textContent =
+        `Segment ${formatLocalTimeHMS(clipRange.segStartMs)} – ${formatLocalTimeHMS(clipRange.segEndMs)} • Single-segment max ${MAX_CLIP_SECONDS}s`;
+    }
+    const durationSecs = Math.max(1, Math.round((clipRange.endMs - clipRange.startMs) / 1000));
+    if (this.clipDurationEl) {
+      this.clipDurationEl.textContent = formatClipDuration(durationSecs);
+    }
+    if (this.downloadClipBtn) {
+      this.downloadClipBtn.disabled = this.clipDownloading;
+    }
+  }
+
   syncClipInputsFromRange(clipRange) {
     if (!this.clipMode) return;
     this.clearClipInputValidity();
@@ -494,23 +513,13 @@ export class RecordingsComponent {
       return;
     }
 
-    if (this.clipSegmentLabelEl) {
-      this.clipSegmentLabelEl.textContent =
-        `Segment ${formatLocalTimeHMS(clipRange.segStartMs)} – ${formatLocalTimeHMS(clipRange.segEndMs)} • Single-segment max ${MAX_CLIP_SECONDS}s`;
-    }
     if (this.clipStartInput) {
       this.clipStartInput.value = formatLocalTimeHMS(clipRange.startMs);
     }
     if (this.clipEndInput) {
       this.clipEndInput.value = formatLocalTimeHMS(clipRange.endMs);
     }
-    const durationSecs = Math.max(1, Math.round((clipRange.endMs - clipRange.startMs) / 1000));
-    if (this.clipDurationEl) {
-      this.clipDurationEl.textContent = formatClipDuration(durationSecs);
-    }
-    if (this.downloadClipBtn) {
-      this.downloadClipBtn.disabled = this.clipDownloading;
-    }
+    this.updateClipSummaryUi(clipRange);
   }
 
   clearClipInputValidity() {
@@ -537,52 +546,26 @@ export class RecordingsComponent {
   }
 
   validateManualClipInputs(movedEdge = 'both') {
-    if (this.segments.length === 0) {
-      return { error: 'No recording segments available on this day.', field: null };
-    }
-    const startRaw = this.clipStartInput?.value || '';
-    const endRaw = this.clipEndInput?.value || '';
-    const startMs = parseDayTimeHMS(startRaw, this.timeline.viewStartMs);
-    if (startMs === null) {
-      return { error: 'Start time must use HH:MM:SS format (00:00:00 – 23:59:59).', field: this.clipStartInput };
-    }
-    const endMs = parseDayTimeHMS(endRaw, this.timeline.viewStartMs);
-    if (endMs === null) {
-      return { error: 'End time must use HH:MM:SS format (00:00:00 – 23:59:59).', field: this.clipEndInput };
-    }
-    if (startMs >= endMs) {
-      return {
-        error: 'Start time must be earlier than End time.',
-        field: movedEdge === 'start' ? this.clipStartInput : this.clipEndInput,
-      };
-    }
-    if (endMs - startMs > MAX_CLIP_SECONDS * 1000) {
-      return {
-        error: `Clip duration cannot exceed ${MAX_CLIP_SECONDS} seconds (10 minutes).`,
-        field: movedEdge === 'start' ? this.clipStartInput : this.clipEndInput,
-      };
-    }
-
-    const containingSeg = this.segments.find((seg) => {
-      const b = Date.parse(seg.begin);
-      const e = Date.parse(seg.end);
-      return Number.isFinite(b) && Number.isFinite(e) && b <= startMs && endMs <= e;
+    const result = resolveManualClipRange({
+      segments: this.segments,
+      activeSegment: this.timeline.getClipRange()?.segment || null,
+      startRaw: this.clipStartInput?.value || '',
+      endRaw: this.clipEndInput?.value || '',
+      viewStartMs: this.timeline.viewStartMs,
+      viewEndMs: this.timeline.viewEndMs,
+      movedEdge,
+      maxClipSeconds: MAX_CLIP_SECONDS,
     });
-
-    if (!containingSeg) {
-      const activeSeg = this.timeline.getClipRange()?.segment;
-      const hint = activeSeg
-        ? ` (${formatLocalTimeHMS(Date.parse(activeSeg.begin))} – ${formatLocalTimeHMS(Date.parse(activeSeg.end))})`
-        : '';
-      return {
-        error: `Clip range must stay within a single continuous recording segment${hint}.`,
-        field: movedEdge === 'start' ? this.clipStartInput : this.clipEndInput,
-      };
+    if (result.error) {
+      const field =
+        result.field === 'start'
+          ? this.clipStartInput
+          : result.field === 'end'
+            ? this.clipEndInput
+            : null;
+      return { error: result.error, field };
     }
-
-    return {
-      range: clampClipRangeToSegment(containingSeg, startMs, endMs, movedEdge, MAX_CLIP_SECONDS),
-    };
+    return result;
   }
 
   handleClipInputLive(movedEdge) {
@@ -598,17 +581,7 @@ export class RecordingsComponent {
     const result = this.validateManualClipInputs(movedEdge);
     if (result.range) {
       this.timeline.setClipRange(result.range);
-      if (this.clipDurationEl) {
-        const secs = Math.max(1, Math.round((result.range.endMs - result.range.startMs) / 1000));
-        this.clipDurationEl.textContent = formatClipDuration(secs);
-      }
-      if (this.clipSegmentLabelEl) {
-        this.clipSegmentLabelEl.textContent =
-          `Segment ${formatLocalTimeHMS(result.range.segStartMs)} – ${formatLocalTimeHMS(result.range.segEndMs)} • Single-segment max ${MAX_CLIP_SECONDS}s`;
-      }
-      if (this.downloadClipBtn) {
-        this.downloadClipBtn.disabled = this.clipDownloading;
-      }
+      this.updateClipSummaryUi(result.range);
     }
   }
 
@@ -815,6 +788,9 @@ export class RecordingsComponent {
 
       if (seq !== this.requestSeq) return null;
       this.segments = Array.isArray(segments) ? segments : [];
+      if (segments?.timing) {
+        this.player.setTimingConfig(segments.timing);
+      }
       this.timeline.setSegments(this.segments);
       this.player.setSegments(this.segments);
       this.renderTable(this.segments, cameraId, dateVal, parseInt(this.clipInput?.value, 10) || 30);

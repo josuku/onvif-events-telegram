@@ -3,7 +3,21 @@
  * Supports JWT authentication, Bearer tokens, and reactive error interception.
  */
 
-class ApiClient {
+export function parsePlaybackTimingHeaders(headers) {
+  if (!headers || typeof headers.get !== 'function') {
+    return { windowSeconds: undefined, prefetchLeadSeconds: undefined };
+  }
+  const rawWin = headers.get('X-Playback-Window-Seconds');
+  const rawLead = headers.get('X-Playback-Prefetch-Lead-Seconds');
+  const winNum = rawWin !== null && rawWin !== '' ? Number(rawWin) : NaN;
+  const leadNum = rawLead !== null && rawLead !== '' ? Number(rawLead) : NaN;
+  return {
+    windowSeconds: Number.isFinite(winNum) && winNum > 0 ? winNum : undefined,
+    prefetchLeadSeconds: Number.isFinite(leadNum) && leadNum > 0 ? leadNum : undefined,
+  };
+}
+
+export class ApiClient {
   constructor() {
     this.tokenKey = 'oet_auth_token';
     this.userKey = 'oet_auth_user';
@@ -31,7 +45,7 @@ class ApiClient {
     return Boolean(this.getToken());
   }
 
-  async request(path, options = {}) {
+  async requestResponse(path, options = {}) {
     const headers = new Headers(options.headers || {});
     const token = this.getToken();
 
@@ -51,7 +65,9 @@ class ApiClient {
 
       if (response.status === 401) {
         this.setToken(null);
-        window.dispatchEvent(new CustomEvent('auth:required'));
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('auth:required'));
+        }
         throw new Error('Session expired or unauthorized. Please sign in.');
       }
 
@@ -61,18 +77,10 @@ class ApiClient {
           const errJson = await response.json();
           errorMsg = errJson.message || errJson.error || errorMsg;
         } catch (_) {
-          const text = await response.text();
+          const text = await response.text().catch(() => '');
           if (text) errorMsg = text;
         }
         throw new Error(errorMsg);
-      }
-
-      // Check if response is json or raw blob
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        return await response.json();
-      } else if (contentType.includes('image/') || contentType.includes('video/')) {
-        return await response.blob();
       }
 
       return response;
@@ -80,6 +88,17 @@ class ApiClient {
       console.error(`[API] Error on ${options.method || 'GET'} ${path}:`, err);
       throw err;
     }
+  }
+
+  async request(path, options = {}) {
+    const response = await this.requestResponse(path, options);
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      return await response.json();
+    } else if (contentType.includes('image/') || contentType.includes('video/')) {
+      return await response.blob();
+    }
+    return response;
   }
 
   // --- Auth APIs ---
@@ -159,10 +178,19 @@ class ApiClient {
 
   async getRecordingTimeline(id, from, to, options = {}) {
     const params = new URLSearchParams({ from, to });
-    return await this.request(
+    const response = await this.requestResponse(
       `/api/v1/cameras/${id}/recordings/timeline?${params.toString()}`,
       options,
     );
+    const data = await response.json();
+    const segments = Array.isArray(data) ? data : [];
+    const timing = parsePlaybackTimingHeaders(response.headers);
+    Object.defineProperty(segments, 'timing', {
+      value: timing,
+      enumerable: false,
+      configurable: true,
+    });
+    return segments;
   }
 
   async getRecordingsList(id, date, clipSeconds = 30) {
@@ -210,41 +238,18 @@ class ApiClient {
     });
   }
 
-  getRecordingClipUrl(id, start, end) {
-    const token = this.getToken();
+  getRecordingClipUrl(id, start, end, includeToken = true) {
     const params = new URLSearchParams({ start, end });
-    if (token) params.set('token', token);
+    if (includeToken) {
+      const token = this.getToken();
+      if (token) params.set('token', token);
+    }
     return `/api/v1/cameras/${id}/recordings/clip?${params.toString()}`;
   }
 
   async downloadRecordingClip(id, start, end, options = {}) {
-    const params = new URLSearchParams({ start, end });
-    const path = `/api/v1/cameras/${id}/recordings/clip?${params.toString()}`;
-    const headers = new Headers(options.headers || {});
-    const token = this.getToken();
-    if (token && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-
-    const response = await fetch(path, { ...options, headers });
-    if (response.status === 401) {
-      this.setToken(null);
-      window.dispatchEvent(new CustomEvent('auth:required'));
-      throw new Error('Session expired or unauthorized. Please sign in.');
-    }
-
-    if (!response.ok) {
-      let errorMsg = `HTTP Error ${response.status}`;
-      try {
-        const errJson = await response.json();
-        errorMsg = errJson.message || errJson.error || errorMsg;
-      } catch (_) {
-        const text = await response.text().catch(() => '');
-        if (text) errorMsg = text;
-      }
-      throw new Error(errorMsg);
-    }
-
+    const path = this.getRecordingClipUrl(id, start, end, false);
+    const response = await this.requestResponse(path, options);
     const disposition = response.headers.get('content-disposition') || '';
     const filenameMatch = disposition.match(/filename="?([^";]+)"?/i);
     const filename = filenameMatch?.[1] || `camera_${id}_clip.mp4`;

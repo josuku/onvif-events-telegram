@@ -3341,6 +3341,10 @@ body.fullscreen-scroll-locked {
   display: none;
 }
 
+#recording-player-stage:is(.is-fullscreen, .is-fullscreen-active) .timeline-clip-overlay {
+  display: none;
+}
+
 @media (max-height: 540px) {
   .recording-player-card.is-fullscreen .recording-hud-top {
     padding-bottom: 0.75rem;

@@ -36,6 +36,16 @@ pub enum MediaServiceError {
     Internal(#[from] anyhow::Error),
 }
 
+/// Request parameters for preparing or prefetching a bounded playback window inside a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackWindowRequest<'a> {
+    pub segment_begin: DateTime<Utc>,
+    pub segment_end: DateTime<Utc>,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub segment_name: Option<&'a str>,
+}
+
 /// Prepared browser-ready MP4 playback window on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackWindowFile {
@@ -317,6 +327,12 @@ impl MediaService {
             )));
         }
 
+        if self.repository.get_camera(camera_id).await.is_none() {
+            return Err(MediaServiceError::NotFound(format!(
+                "Camera with id {camera_id} not found"
+            )));
+        }
+
         let (_, api_client) = self.get_api_camera_client(camera_id).await?;
         let mut segments = api_client.get_recordings_range(from, to).await?;
         segments.retain(|seg| seg.end > seg.begin && seg.intersects(from, to));
@@ -327,19 +343,10 @@ impl MediaService {
     pub async fn prepare_playback_window(
         &self,
         camera_id: CameraId,
-        segment_begin: DateTime<Utc>,
-        segment_end: DateTime<Utc>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-        segment_name: Option<&str>,
+        req: PlaybackWindowRequest<'_>,
     ) -> std::result::Result<PlaybackWindowFile, MediaServiceError> {
-        let (win_start, win_end) = clamp_playback_window(
-            segment_begin,
-            segment_end,
-            start,
-            end,
-            self.playback_cache.config().window_seconds,
-        )?;
+        let (win_start, win_end) =
+            clamp_playback_window(&req, self.playback_cache.config().window_seconds)?;
 
         if self.repository.get_camera(camera_id).await.is_none() {
             return Err(MediaServiceError::NotFound(format!(
@@ -349,15 +356,15 @@ impl MediaService {
 
         let (_, api_client) = self.get_api_camera_client(camera_id).await?;
 
-        let segment = if let Some(name) = segment_name.map(str::trim).filter(|s| !s.is_empty()) {
-            RecordingSegment::new(name, segment_begin, segment_end, 0.0)
+        let segment = if let Some(name) = req.segment_name.map(str::trim).filter(|s| !s.is_empty()) {
+            RecordingSegment::new(name, req.segment_begin, req.segment_end, 0.0)
         } else {
             let candidates = api_client
-                .get_recordings_range(segment_begin, segment_end)
+                .get_recordings_range(req.segment_begin, req.segment_end)
                 .await?;
             candidates
                 .iter()
-                .find(|s| s.begin == segment_begin && s.end == segment_end)
+                .find(|s| s.begin == req.segment_begin && s.end == req.segment_end)
                 .or_else(|| {
                     candidates
                         .iter()
@@ -366,7 +373,8 @@ impl MediaService {
                 .cloned()
                 .ok_or_else(|| {
                     MediaServiceError::NotFound(format!(
-                        "Recording segment [{segment_begin}, {segment_end}) not found for camera {camera_id}"
+                        "Recording segment [{}, {}) not found for camera {camera_id}",
+                        req.segment_begin, req.segment_end
                     ))
                 })?
         };
@@ -388,19 +396,10 @@ impl MediaService {
     pub async fn prefetch_playback_window(
         self: &Arc<Self>,
         camera_id: CameraId,
-        segment_begin: DateTime<Utc>,
-        segment_end: DateTime<Utc>,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-        segment_name: Option<&str>,
+        req: PlaybackWindowRequest<'_>,
     ) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), MediaServiceError> {
-        let (win_start, win_end) = clamp_playback_window(
-            segment_begin,
-            segment_end,
-            start,
-            end,
-            self.playback_cache.config().window_seconds,
-        )?;
+        let (win_start, win_end) =
+            clamp_playback_window(&req, self.playback_cache.config().window_seconds)?;
 
         if self.repository.get_camera(camera_id).await.is_none() {
             return Err(MediaServiceError::NotFound(format!(
@@ -409,16 +408,20 @@ impl MediaService {
         }
 
         let service = Arc::clone(self);
-        let seg_name = segment_name.map(str::to_string);
+        let segment_begin = req.segment_begin;
+        let segment_end = req.segment_end;
+        let seg_name = req.segment_name.map(str::to_string);
         tokio::spawn(async move {
             if let Err(err) = service
                 .prepare_playback_window(
                     camera_id,
-                    segment_begin,
-                    segment_end,
-                    win_start,
-                    win_end,
-                    seg_name.as_deref(),
+                    PlaybackWindowRequest {
+                        segment_begin,
+                        segment_end,
+                        start: win_start,
+                        end: win_end,
+                        segment_name: seg_name.as_deref(),
+                    },
                 )
                 .await
             {
@@ -542,27 +545,25 @@ impl MediaService {
 /// Validates and clamps a playback request `[start, end]` inside `[segment_begin, segment_end]`
 /// capped to `max_window_seconds`.
 pub fn clamp_playback_window(
-    segment_begin: DateTime<Utc>,
-    segment_end: DateTime<Utc>,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    req: &PlaybackWindowRequest<'_>,
     max_window_seconds: u64,
 ) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), MediaServiceError> {
-    if segment_begin >= segment_end {
+    if req.segment_begin >= req.segment_end {
         return Err(MediaServiceError::InvalidRange(
             "`segment_begin` must be earlier than `segment_end`".to_string(),
         ));
     }
-    if start >= end {
+    if req.start >= req.end {
         return Err(MediaServiceError::InvalidRange(
             "`start` must be earlier than `end`".to_string(),
         ));
     }
 
-    let win_start = start.max(segment_begin);
+    let win_start = req.start.max(req.segment_begin);
     let max_secs = max_window_seconds.max(1) as i64;
-    let win_end = end
-        .min(segment_end)
+    let win_end = req
+        .end
+        .min(req.segment_end)
         .min(win_start + Duration::seconds(max_secs));
 
     if win_start >= win_end {
@@ -1079,20 +1080,47 @@ mod tests {
         // Invalid ranges rejected
         assert!(matches!(
             service
-                .prepare_playback_window(1, seg.end, seg.begin, seg.begin, seg.end, None)
+                .prepare_playback_window(
+                    1,
+                    PlaybackWindowRequest {
+                        segment_begin: seg.end,
+                        segment_end: seg.begin,
+                        start: seg.begin,
+                        end: seg.end,
+                        segment_name: None,
+                    },
+                )
                 .await,
             Err(MediaServiceError::InvalidRange(_))
         ));
         assert!(matches!(
             service
-                .prepare_playback_window(1, seg.begin, seg.end, seg.end, seg.end + Duration::seconds(10), None)
+                .prepare_playback_window(
+                    1,
+                    PlaybackWindowRequest {
+                        segment_begin: seg.begin,
+                        segment_end: seg.end,
+                        start: seg.end,
+                        end: seg.end + Duration::seconds(10),
+                        segment_name: None,
+                    },
+                )
                 .await,
             Err(MediaServiceError::InvalidRange(_))
         ));
         // Missing camera -> NotFound
         assert!(matches!(
             service
-                .prepare_playback_window(999, seg.begin, seg.end, seg.begin, seg.begin + Duration::seconds(60), None)
+                .prepare_playback_window(
+                    999,
+                    PlaybackWindowRequest {
+                        segment_begin: seg.begin,
+                        segment_end: seg.end,
+                        start: seg.begin,
+                        end: seg.begin + Duration::seconds(60),
+                        segment_name: None,
+                    },
+                )
                 .await,
             Err(MediaServiceError::NotFound(_))
         ));
@@ -1101,11 +1129,13 @@ mod tests {
         let prepared = service
             .prepare_playback_window(
                 1,
-                seg.begin,
-                seg.end,
-                seg.begin - Duration::seconds(30),
-                seg.begin + Duration::seconds(600),
-                Some("/mnt/sd/seg.dav"),
+                PlaybackWindowRequest {
+                    segment_begin: seg.begin,
+                    segment_end: seg.end,
+                    start: seg.begin - Duration::seconds(30),
+                    end: seg.begin + Duration::seconds(600),
+                    segment_name: Some("/mnt/sd/seg.dav"),
+                },
             )
             .await
             .unwrap();
@@ -1259,11 +1289,13 @@ mod tests {
             service
                 .prefetch_playback_window(
                     1,
-                    seg.begin,
-                    seg.end,
-                    seg.end,
-                    seg.end + Duration::seconds(10),
-                    None,
+                    PlaybackWindowRequest {
+                        segment_begin: seg.begin,
+                        segment_end: seg.end,
+                        start: seg.end,
+                        end: seg.end + Duration::seconds(10),
+                        segment_name: None,
+                    },
                 )
                 .await,
             Err(MediaServiceError::InvalidRange(_))
@@ -1273,11 +1305,13 @@ mod tests {
             service
                 .prefetch_playback_window(
                     999,
-                    seg.begin,
-                    seg.end,
-                    seg.begin,
-                    seg.begin + Duration::seconds(120),
-                    None,
+                    PlaybackWindowRequest {
+                        segment_begin: seg.begin,
+                        segment_end: seg.end,
+                        start: seg.begin,
+                        end: seg.begin + Duration::seconds(120),
+                        segment_name: None,
+                    },
                 )
                 .await,
             Err(MediaServiceError::NotFound(_))
@@ -1285,36 +1319,22 @@ mod tests {
 
         let win_start = seg.begin + Duration::seconds(120);
         let win_end = win_start + Duration::seconds(120);
+        let req = PlaybackWindowRequest {
+            segment_begin: seg.begin,
+            segment_end: seg.end,
+            start: win_start,
+            end: win_end,
+            segment_name: Some("/mnt/sd/seg.dav"),
+        };
         let (r1, r2) = tokio::join!(
-            service.prefetch_playback_window(
-                1,
-                seg.begin,
-                seg.end,
-                win_start,
-                win_end,
-                Some("/mnt/sd/seg.dav"),
-            ),
-            service.prefetch_playback_window(
-                1,
-                seg.begin,
-                seg.end,
-                win_start,
-                win_end,
-                Some("/mnt/sd/seg.dav"),
-            ),
+            service.prefetch_playback_window(1, req),
+            service.prefetch_playback_window(1, req),
         );
         assert_eq!(r1.unwrap(), (win_start, win_end));
         assert_eq!(r2.unwrap(), (win_start, win_end));
 
         let prepared = service
-            .prepare_playback_window(
-                1,
-                seg.begin,
-                seg.end,
-                win_start,
-                win_end,
-                Some("/mnt/sd/seg.dav"),
-            )
+            .prepare_playback_window(1, req)
             .await
             .unwrap();
         assert_eq!(
@@ -1643,11 +1663,13 @@ mod tests {
         let _win = service
             .prepare_playback_window(
                 1,
-                seg.begin,
-                seg.end,
-                seg.begin,
-                seg.begin + Duration::seconds(120),
-                Some(&seg.name),
+                PlaybackWindowRequest {
+                    segment_begin: seg.begin,
+                    segment_end: seg.end,
+                    start: seg.begin,
+                    end: seg.begin + Duration::seconds(120),
+                    segment_name: Some(&seg.name),
+                },
             )
             .await
             .unwrap();

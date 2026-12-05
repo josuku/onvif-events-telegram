@@ -109,6 +109,35 @@ impl CacheIndex {
     fn total_bytes(&self) -> u64 {
         self.entries.values().map(|e| e.size_bytes).sum()
     }
+
+    fn trim_lru_to_max_bytes(&mut self, max_bytes: u64, protected: Option<&Path>) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        let mut total = self.total_bytes();
+        if total <= max_bytes {
+            return removed;
+        }
+        let mut candidates: Vec<CacheEntry> = self
+            .entries
+            .values()
+            .filter(|entry| {
+                protected != Some(entry.path.as_path())
+                    && self.in_use.get(&entry.path).copied().unwrap_or(0) == 0
+            })
+            .cloned()
+            .collect();
+
+        candidates.sort_by_key(|e| (e.last_accessed, e.seq));
+
+        for entry in candidates {
+            if total <= max_bytes {
+                break;
+            }
+            total = total.saturating_sub(entry.size_bytes);
+            self.entries.remove(&entry.path);
+            removed.push(entry.path);
+        }
+        removed
+    }
 }
 
 type SingleFlightResult = std::result::Result<PathBuf, String>;
@@ -140,10 +169,6 @@ impl Drop for SingleFlightLeader<'_> {
                 guard.remove(&self.key);
             } else {
                 let key = std::mem::take(&mut self.key);
-                // Best-effort cleanup if map lock is contended during drop
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let _ = handle;
-                }
                 tracing::debug!("SingleFlightLeader dropped while map locked for key {key}");
             }
         }
@@ -400,30 +425,7 @@ impl PlaybackCache {
         }
 
         // 2. Evict least-recently-used entries until total_bytes <= cache_max_mb
-        let max_bytes = self.max_bytes();
-        let mut total = idx.total_bytes();
-        if total > max_bytes {
-            let mut candidates: Vec<CacheEntry> = idx
-                .entries
-                .values()
-                .filter(|entry| {
-                    protected != Some(entry.path.as_path())
-                        && idx.in_use.get(&entry.path).copied().unwrap_or(0) == 0
-                })
-                .cloned()
-                .collect();
-
-            candidates.sort_by_key(|e| (e.last_accessed, e.seq));
-
-            for entry in candidates {
-                if total <= max_bytes {
-                    break;
-                }
-                total = total.saturating_sub(entry.size_bytes);
-                idx.entries.remove(&entry.path);
-                removed.push(entry.path);
-            }
-        }
+        removed.extend(idx.trim_lru_to_max_bytes(self.max_bytes(), protected));
 
         removed
     }
@@ -849,18 +851,8 @@ fn cleanup_startup_dir(
 
     // Enforce max_mb ceiling on startup too
     let max_bytes = config.cache_max_mb.saturating_mul(1024 * 1024);
-    let mut total = index.total_bytes();
-    if total > max_bytes {
-        let mut items: Vec<CacheEntry> = index.entries.values().cloned().collect();
-        items.sort_by_key(|e| (e.last_accessed, e.seq));
-        for item in items {
-            if total <= max_bytes {
-                break;
-            }
-            total = total.saturating_sub(item.size_bytes);
-            index.entries.remove(&item.path);
-            let _ = std::fs::remove_file(&item.path);
-        }
+    for path in index.trim_lru_to_max_bytes(max_bytes, None) {
+        let _ = std::fs::remove_file(&path);
     }
 }
 

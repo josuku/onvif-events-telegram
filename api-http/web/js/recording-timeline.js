@@ -5,6 +5,7 @@
 
 export const MAX_CLIP_SECONDS = 600;
 export const MIN_CLIP_SECONDS = 1;
+const DAY_MS = 86_400_000;
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -288,6 +289,106 @@ export function computeInitialClipRange(
 }
 
 /**
+ * Resolves and validates manual HH:MM:SS clip inputs against `segments` on `[viewStartMs, viewEndMs]`,
+ * resolving post-midnight times (`+ 86_400_000 ms`) when the active clip segment crosses midnight (`segEndMs > viewEndMs`).
+ */
+export function resolveManualClipRange({
+  segments = [],
+  activeSegment = null,
+  startRaw = '',
+  endRaw = '',
+  viewStartMs,
+  viewEndMs,
+  movedEdge = 'both',
+  maxClipSeconds = MAX_CLIP_SECONDS,
+} = {}) {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return { error: 'No recording segments available on this day.', field: null };
+  }
+
+  let startMs = parseDayTimeHMS(startRaw, viewStartMs);
+  if (startMs === null) {
+    return {
+      error: 'Start time must use HH:MM:SS format (00:00:00 – 23:59:59).',
+      field: 'start',
+    };
+  }
+  let endMs = parseDayTimeHMS(endRaw, viewStartMs);
+  if (endMs === null) {
+    return {
+      error: 'End time must use HH:MM:SS format (00:00:00 – 23:59:59).',
+      field: 'end',
+    };
+  }
+
+  const activeSegStartMs = activeSegment ? Date.parse(activeSegment.begin) : NaN;
+  const activeSegEndMs = activeSegment ? Date.parse(activeSegment.end) : NaN;
+  const activeCrossesMidnight =
+    Number.isFinite(activeSegStartMs) &&
+    Number.isFinite(activeSegEndMs) &&
+    Number.isFinite(viewEndMs) &&
+    activeSegEndMs > viewEndMs;
+
+  if (activeCrossesMidnight) {
+    const sameDayMatch = segments.some((seg) => {
+      const b = Date.parse(seg?.begin);
+      const e = Date.parse(seg?.end);
+      return Number.isFinite(b) && Number.isFinite(e) && b <= startMs && endMs <= e;
+    });
+
+    const startNextDayMs = startMs + DAY_MS;
+    if (
+      !sameDayMatch &&
+      startMs < activeSegStartMs &&
+      startNextDayMs >= activeSegStartMs &&
+      startNextDayMs <= activeSegEndMs
+    ) {
+      startMs = startNextDayMs;
+    }
+
+    if (
+      endMs < startMs &&
+      (endMs < activeSegStartMs || endMs + DAY_MS <= activeSegEndMs)
+    ) {
+      endMs += DAY_MS;
+    }
+  }
+
+  if (startMs >= endMs) {
+    return {
+      error: 'Start time must be earlier than End time.',
+      field: movedEdge === 'start' ? 'start' : 'end',
+    };
+  }
+  if (endMs - startMs > maxClipSeconds * 1000) {
+    return {
+      error: `Clip duration cannot exceed ${maxClipSeconds} seconds (10 minutes).`,
+      field: movedEdge === 'start' ? 'start' : 'end',
+    };
+  }
+
+  const containingSeg = segments.find((seg) => {
+    const b = Date.parse(seg?.begin);
+    const e = Date.parse(seg?.end);
+    return Number.isFinite(b) && Number.isFinite(e) && b <= startMs && endMs <= e;
+  });
+
+  if (!containingSeg) {
+    const hint = activeSegment
+      ? ` (${formatLocalTimeHMS(Date.parse(activeSegment.begin))} – ${formatLocalTimeHMS(Date.parse(activeSegment.end))})`
+      : '';
+    return {
+      error: `Clip range must stay within a single continuous recording segment${hint}.`,
+      field: movedEdge === 'start' ? 'start' : 'end',
+    };
+  }
+
+  return {
+    range: clampClipRangeToSegment(containingSeg, startMs, endMs, movedEdge, maxClipSeconds),
+  };
+}
+
+/**
  * Computes evenly spaced hour ticks for any [viewStartMs, viewEndMs] viewport.
  */
 export function buildHourTicks(viewStartMs, viewEndMs, stepHours = 3) {
@@ -330,6 +431,8 @@ export class RecordingTimeline {
     this.onSeekAttempt = options.onSeekAttempt || null;
     this.onGapClick = options.onGapClick || null;
     this.onClipChange = options.onClipChange || null;
+    this.onScrubStart = options.onScrubStart || null;
+    this.onScrubEnd = options.onScrubEnd || null;
     this.isRotated = options.isRotated || null;
 
     const today = new Date();
@@ -472,6 +575,7 @@ export class RecordingTimeline {
       this.activeDragEdge = edge;
       this.activePointerId = e.pointerId;
       handleEl.classList.add('dragging');
+      this.onScrubStart?.({ edge, pointerId: e.pointerId });
       try {
         handleEl.setPointerCapture(e.pointerId);
       } catch (_) {}
@@ -515,6 +619,7 @@ export class RecordingTimeline {
         this.activePointerId = null;
         handleEl.classList.remove('dragging');
         this.hideTooltip();
+        this.onScrubEnd?.({ edge });
       }
     };
 
