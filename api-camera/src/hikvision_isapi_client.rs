@@ -538,18 +538,6 @@ struct MediaSegmentDescriptor {
     playback_uri: String,
 }
 
-#[allow(dead_code)]
-fn build_search_body(
-    track_id: u32,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
-    search_id: &str,
-    position: u32,
-    max_results: u32,
-) -> String {
-    build_search_body_with_filter(track_id, start, end, search_id, position, max_results, true)
-}
-
 fn build_search_body_with_filter(
     track_id: u32,
     start: DateTime<Utc>,

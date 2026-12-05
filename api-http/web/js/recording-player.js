@@ -430,6 +430,15 @@ export class RecordingPlayer {
     this.segments = Array.isArray(segments) ? segments : [];
   }
 
+  setTimingConfig({ windowSeconds, prefetchLeadSeconds } = {}) {
+    const win = Number(windowSeconds);
+    this.windowSeconds =
+      Number.isFinite(win) && win > 0 ? win : DEFAULT_WINDOW_SECONDS;
+    const lead = Number(prefetchLeadSeconds);
+    this.prefetchLeadSeconds =
+      Number.isFinite(lead) && lead > 0 ? lead : DEFAULT_PREFETCH_LEAD_SECONDS;
+  }
+
   async seekTo(timestampMs, segment = null, options = {}) {
     const { autoplay = true, forceReload = false } = options;
     if (!this.cameraId || !this.videoEl) return false;

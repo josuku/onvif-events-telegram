@@ -7,12 +7,12 @@ use crate::{
     state::AppState,
 };
 use app_core::domain::camera::{Recording, RecordingSegment, RecordingSummary};
-use app_services::MediaServiceError;
+use app_services::{MediaServiceError, PlaybackWindowRequest};
 use axum::{
     Json,
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
@@ -224,48 +224,29 @@ pub async fn get_recording_timeline(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<RecordingTimelineQuery>,
-) -> Result<Json<Vec<RecordingSegment>>, (StatusCode, Json<GenericMessageResponse>)> {
-    let bad_request = |message: String| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(GenericMessageResponse {
-                success: false,
-                message,
-            }),
-        )
-    };
+) -> Result<Response, ApiErrorResponse> {
+    let from = parse_required_rfc3339(query.from.as_deref(), "from").map_err(playback_bad_request)?;
+    let to = parse_required_rfc3339(query.to.as_deref(), "to").map_err(playback_bad_request)?;
 
-    let from = parse_required_rfc3339(query.from.as_deref(), "from").map_err(bad_request)?;
-    let to = parse_required_rfc3339(query.to.as_deref(), "to").map_err(bad_request)?;
-
-    match state
+    let segments = state
         .media_service
         .get_recording_timeline(id, from, to)
         .await
-    {
-        Ok(segments) => Ok(Json(segments)),
-        Err(MediaServiceError::InvalidRange(msg)) => Err(bad_request(msg)),
-        Err(MediaServiceError::NotFound(msg)) => Err((
-            StatusCode::NOT_FOUND,
-            Json(GenericMessageResponse {
-                success: false,
-                message: msg,
-            }),
-        )),
-        Err(MediaServiceError::Internal(err)) => {
-            error!(
-                "Error getting recording timeline for camera {}: {}",
-                id, err
-            );
-            Err((
-                StatusCode::NOT_FOUND,
-                Json(GenericMessageResponse {
-                    success: false,
-                    message: err.to_string(),
-                }),
-            ))
-        }
+        .map_err(|err| map_media_service_error(id, "getting recording timeline", err))?;
+
+    let playback_cfg = state.media_service.playback_config();
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&playback_cfg.window_seconds.to_string()) {
+        headers.insert(HeaderName::from_static("x-playback-window-seconds"), val);
     }
+    if let Ok(val) = HeaderValue::from_str(&playback_cfg.prefetch_lead_seconds.to_string()) {
+        headers.insert(
+            HeaderName::from_static("x-playback-prefetch-lead-seconds"),
+            val,
+        );
+    }
+
+    Ok((headers, Json(segments)).into_response())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +412,18 @@ struct ParsedPlaybackBounds {
     end: DateTime<Utc>,
 }
 
+impl ParsedPlaybackBounds {
+    fn as_window_request<'a>(&self, segment_name: Option<&'a str>) -> PlaybackWindowRequest<'a> {
+        PlaybackWindowRequest {
+            segment_begin: self.segment_begin,
+            segment_end: self.segment_end,
+            start: self.start,
+            end: self.end,
+            segment_name,
+        }
+    }
+}
+
 fn playback_bad_request(message: String) -> ApiErrorResponse {
     (
         StatusCode::BAD_REQUEST,
@@ -519,14 +512,7 @@ pub async fn get_recording_playback(
 
     let prepared = state
         .media_service
-        .prepare_playback_window(
-            id,
-            bounds.segment_begin,
-            bounds.segment_end,
-            bounds.start,
-            bounds.end,
-            query.segment_name.as_deref(),
-        )
+        .prepare_playback_window(id, bounds.as_window_request(query.segment_name.as_deref()))
         .await
         .map_err(|err| map_media_service_error(id, "preparing playback window", err))?;
 
@@ -579,14 +565,7 @@ pub async fn post_recording_playback_prefetch(
 
     state
         .media_service
-        .prefetch_playback_window(
-            id,
-            bounds.segment_begin,
-            bounds.segment_end,
-            bounds.start,
-            bounds.end,
-            body.segment_name.as_deref(),
-        )
+        .prefetch_playback_window(id, bounds.as_window_request(body.segment_name.as_deref()))
         .await
         .map_err(|err| map_media_service_error(id, "scheduling playback prefetch", err))?;
 
@@ -1050,7 +1029,7 @@ mod tests {
             assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
         }
 
-        // Valid range returns 200 OK with sorted RecordingSegment list
+        // Valid range returns 200 OK with sorted RecordingSegment list and timing headers
         let ok_resp = app
             .clone()
             .oneshot(
@@ -1063,6 +1042,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("x-playback-window-seconds")
+                .and_then(|v| v.to_str().ok()),
+            Some("120")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("x-playback-prefetch-lead-seconds")
+                .and_then(|v| v.to_str().ok()),
+            Some("20")
+        );
         let body_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
         let segments: Vec<RecordingSegment> = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(segments, vec![seg1, seg2]);
@@ -1096,6 +1089,52 @@ mod tests {
                 .schemas
                 .contains_key("RecordingSegment")
         );
+    }
+
+    #[tokio::test]
+    async fn timeline_endpoint_exposes_custom_playback_timing_headers_from_config() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "oet_http_tl_cfg_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let cfg = app_core::domain::config::RecordingPlaybackConfig {
+            window_seconds: 90,
+            prefetch_lead_seconds: 15,
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cache = std::sync::Arc::new(app_services::PlaybackCache::new(cfg));
+        let (state, token) = build_media_test_state_with_playback(vec![], Some(cache)).await;
+        let app = crate::create_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/cameras/1/recordings/timeline?from=2026-12-04T00:00:00Z&to=2026-12-05T00:00:00Z")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-playback-window-seconds")
+                .and_then(|v| v.to_str().ok()),
+            Some("90")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-playback-prefetch-lead-seconds")
+                .and_then(|v| v.to_str().ok()),
+            Some("15")
+        );
+
+        let _ = tokio::fs::remove_dir_all(&cache_dir).await;
     }
 
     #[test]

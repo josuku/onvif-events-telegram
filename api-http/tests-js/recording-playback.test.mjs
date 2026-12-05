@@ -9,7 +9,13 @@ import {
   resolveEventPlaybackTarget,
   shouldTriggerPrefetch,
 } from '../web/js/recording-player.js';
+import { ApiClient, parsePlaybackTimingHeaders } from '../web/js/api.js';
+import { App } from '../web/js/app.js';
 import { executeEventDeepLink } from '../web/js/components/recordings.js';
+import {
+  getLocalDayBounds,
+  resolveManualClipRange,
+} from '../web/js/recording-timeline.js';
 
 function createMockVideo() {
   const listeners = new Map();
@@ -450,4 +456,256 @@ test('executeEventDeepLink loads timeline once for event camera/day, seeks to ev
   assert.deepEqual(playheads, [expectedTargetMs]);
   assert.ok(calls.includes(`seekAndPlay:${expectedTargetMs}:${seg.name}`));
   assert.equal(feedback[0].tone, 'info');
+});
+
+test('ApiClient.getRecordingTimeline attaches playback timing headers without breaking array contract and RecordingPlayer.setTimingConfig applies them', async () => {
+  const seg = {
+    name: '/mnt/sd/a.dav',
+    begin: '2026-12-04T10:00:00.000Z',
+    end: '2026-12-04T10:10:00.000Z',
+  };
+  const origFetch = globalThis.fetch;
+  const origLocalStorage = globalThis.localStorage;
+  const storage = new Map([['oet_auth_token', 'jwt-abc']]);
+  globalThis.localStorage = {
+    getItem: (k) => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, v),
+    removeItem: (k) => storage.delete(k),
+  };
+
+  let fetchedUrls = [];
+  globalThis.fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    if (String(url).includes('/recordings/timeline')) {
+      return new Response(JSON.stringify([seg]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Playback-Window-Seconds': '60',
+          'X-Playback-Prefetch-Lead-Seconds': '10',
+        },
+      });
+    }
+    return new Response(new Blob(['MP4'], { type: 'video/mp4' }), {
+      status: 200,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Disposition': 'attachment; filename="clip_test.mp4"',
+      },
+    });
+  };
+
+  try {
+    const client = new ApiClient();
+    const segments = await client.getRecordingTimeline(
+      1,
+      '2026-12-04T00:00:00Z',
+      '2026-12-05T00:00:00Z',
+    );
+    assert.equal(Array.isArray(segments), true);
+    assert.equal(segments.length, 1);
+    assert.deepEqual(segments[0], seg);
+    assert.deepEqual(segments.timing, {
+      windowSeconds: 60,
+      prefetchLeadSeconds: 10,
+    });
+    assert.deepEqual(parsePlaybackTimingHeaders(new Headers()), {
+      windowSeconds: undefined,
+      prefetchLeadSeconds: undefined,
+    });
+
+    const video = createMockVideo();
+    const playbackUrls = [];
+    const prefetchCalls = [];
+    const player = new RecordingPlayer({
+      videoEl: video,
+      cameraId: '1',
+      segments,
+      buildPlaybackUrl: (_camId, params) => {
+        playbackUrls.push(params);
+        return `/playback?start=${params.start}&end=${params.end}`;
+      },
+      prefetchWindow: async (_camId, params) => {
+        prefetchCalls.push(params);
+      },
+    });
+    assert.equal(player.windowSeconds, DEFAULT_WINDOW_SECONDS);
+    assert.equal(player.prefetchLeadSeconds, DEFAULT_PREFETCH_LEAD_SECONDS);
+
+    player.setTimingConfig(segments.timing);
+    assert.equal(player.windowSeconds, 60);
+    assert.equal(player.prefetchLeadSeconds, 10);
+
+    await player.seekTo(Date.parse(seg.begin), seg, { autoplay: true });
+    assert.equal(playbackUrls[0].start, '2026-12-04T10:00:00.000Z');
+    assert.equal(playbackUrls[0].end, '2026-12-04T10:01:00.000Z');
+
+    // With 10s lead on a 60s window: at 45s (15s left) no prefetch; at 51s (9s left) prefetches [10:01, 10:02)
+    video.currentTime = 45;
+    video.dispatch('timeupdate');
+    assert.equal(prefetchCalls.length, 0);
+    video.currentTime = 51;
+    video.dispatch('timeupdate');
+    assert.equal(prefetchCalls.length, 1);
+    assert.equal(prefetchCalls[0].start, '2026-12-04T10:01:00.000Z');
+    assert.equal(prefetchCalls[0].end, '2026-12-04T10:02:00.000Z');
+
+    // Empty timing resets back to 120 / 20 defaults
+    player.setTimingConfig({});
+    assert.equal(player.windowSeconds, 120);
+    assert.equal(player.prefetchLeadSeconds, 20);
+
+    // downloadRecordingClip uses clip endpoint cleanly
+    const clipRes = await client.downloadRecordingClip(
+      1,
+      '2026-12-04T10:00:00.000Z',
+      '2026-12-04T10:01:00.000Z',
+    );
+    assert.equal(clipRes.filename, 'clip_test.mp4');
+    assert.ok(fetchedUrls.some((u) => u.startsWith('/api/v1/cameras/1/recordings/clip?')));
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.localStorage = origLocalStorage;
+  }
+});
+
+test('App.openRecordingsForEvent suppresses async hashchange so recordingsComp.load() is not triggered mid-deep-link', async () => {
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+
+  const hashListeners = [];
+  const locationState = { _hash: '#events' };
+  Object.defineProperty(locationState, 'hash', {
+    get() {
+      return this._hash;
+    },
+    set(val) {
+      this._hash = val;
+      queueMicrotask(() => {
+        for (const fn of hashListeners) fn();
+      });
+    },
+  });
+
+  globalThis.window = {
+    location: locationState,
+    addEventListener(type, fn) {
+      if (type === 'hashchange') hashListeners.push(fn);
+    },
+  };
+  globalThis.document = {
+    querySelectorAll: () => [],
+  };
+
+  try {
+    const calls = [];
+    const app = Object.create(App.prototype);
+    app.currentTab = 'events';
+    app.camerasComp = {
+      cameras: [{ id: 1, name: 'Cam1' }],
+      loadCameras: () => calls.push('cameras.load'),
+      handleTabLeave: () => {},
+    };
+    app.eventsComp = { load: () => calls.push('events.load') };
+    app.detectorComp = { load: () => calls.push('detector.load') };
+    app.settingsComp = { load: () => calls.push('settings.load') };
+    app.recordingsComp = {
+      handleTabLeave: () => {},
+      load: () => {
+        calls.push('recordings.load');
+      },
+      openForEvent: async (ev) => {
+        calls.push(`openForEvent:start:${ev.camera_id}`);
+        await Promise.resolve();
+        await Promise.resolve();
+        calls.push(`openForEvent:end:${ev.camera_id}`);
+      },
+    };
+    app.initHashChangeListener();
+
+    await app.openRecordingsForEvent({ camera_id: 1, timestamp: '2026-12-04T10:00:00Z' });
+    // Flush any remaining microtasks
+    await Promise.resolve();
+
+    assert.equal(locationState.hash, '#recordings');
+    assert.equal(app.currentTab, 'recordings');
+    assert.deepEqual(calls, ['openForEvent:start:1', 'openForEvent:end:1']);
+
+    // Browser Back/Forward hashchange to a different tab still switches properly
+    locationState._hash = '#events';
+    for (const fn of hashListeners) fn();
+    assert.equal(app.currentTab, 'events');
+    assert.ok(calls.includes('events.load'));
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+});
+
+test('resolveManualClipRange resolves post-midnight end/start times on midnight-crossing segments without false Start>=End error', () => {
+  const bounds = getLocalDayBounds('2026-12-04');
+  const segStart = new Date(2026, 11, 4, 23, 50, 0, 0);
+  const segEnd = new Date(2026, 11, 5, 0, 10, 0, 0);
+  const midnightSeg = {
+    name: '/mnt/sd/midnight.dav',
+    begin: segStart.toISOString(),
+    end: segEnd.toISOString(),
+  };
+
+  // Start before midnight (23:58:00), End after midnight (00:05:00) -> resolves End on next day
+  const crossRes = resolveManualClipRange({
+    segments: [midnightSeg],
+    activeSegment: midnightSeg,
+    startRaw: '23:58:00',
+    endRaw: '00:05:00',
+    viewStartMs: bounds.viewStartMs,
+    viewEndMs: bounds.viewEndMs,
+    movedEdge: 'end',
+  });
+  assert.ok(crossRes.range, `expected valid range, got error: ${crossRes.error}`);
+  assert.equal(crossRes.range.startMs, new Date(2026, 11, 4, 23, 58, 0, 0).getTime());
+  assert.equal(crossRes.range.endMs, new Date(2026, 11, 5, 0, 5, 0, 0).getTime());
+
+  // Both Start (00:01:00) and End (00:05:00) in the post-midnight tail of the active segment
+  const tailRes = resolveManualClipRange({
+    segments: [midnightSeg],
+    activeSegment: midnightSeg,
+    startRaw: '00:01:00',
+    endRaw: '00:05:00',
+    viewStartMs: bounds.viewStartMs,
+    viewEndMs: bounds.viewEndMs,
+    movedEdge: 'both',
+  });
+  assert.ok(tailRes.range, `expected valid post-midnight range, got error: ${tailRes.error}`);
+  assert.equal(tailRes.range.startMs, new Date(2026, 11, 5, 0, 1, 0, 0).getTime());
+  assert.equal(tailRes.range.endMs, new Date(2026, 11, 5, 0, 5, 0, 0).getTime());
+
+  // Backward times on the same evening (23:58:00 -> 23:55:00) still fail with Start >= End error
+  const backwardSameDay = resolveManualClipRange({
+    segments: [midnightSeg],
+    activeSegment: midnightSeg,
+    startRaw: '23:58:00',
+    endRaw: '23:55:00',
+    viewStartMs: bounds.viewStartMs,
+    viewEndMs: bounds.viewEndMs,
+    movedEdge: 'end',
+  });
+  assert.equal(backwardSameDay.error, 'Start time must be earlier than End time.');
+
+  // Non-midnight segment does not shift End to next day
+  const daySeg = {
+    name: '/mnt/sd/day.dav',
+    begin: new Date(2026, 11, 4, 10, 0, 0, 0).toISOString(),
+    end: new Date(2026, 11, 4, 10, 15, 0, 0).toISOString(),
+  };
+  const nonMidnight = resolveManualClipRange({
+    segments: [daySeg],
+    activeSegment: daySeg,
+    startRaw: '10:05:00',
+    endRaw: '00:05:00',
+    viewStartMs: bounds.viewStartMs,
+    viewEndMs: bounds.viewEndMs,
+    movedEdge: 'end',
+  });
+  assert.equal(nonMidnight.error, 'Start time must be earlier than End time.');
 });

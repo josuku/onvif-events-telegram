@@ -5,9 +5,10 @@ import { EventsComponent } from './components/events.js';
 import { RecordingsComponent } from './components/recordings.js';
 import { SettingsComponent } from './components/settings.js';
 
-class App {
+export class App {
   constructor() {
     this.currentTab = 'cameras';
+    this.suppressHashTarget = null;
     this.confirmCallback = null;
 
     // Components
@@ -53,12 +54,28 @@ class App {
       });
     });
 
+    this.initHashChangeListener();
+  }
+
+  initHashChangeListener() {
     window.addEventListener('hashchange', () => {
-      const hash = window.location.hash.replace('#', '');
-      if (hash && ['cameras', 'events', 'detector', 'recordings', 'settings'].includes(hash)) {
-        this.switchTab(hash, false);
-      }
+      this.handleHashChange();
     });
+  }
+
+  handleHashChange() {
+    const hash = window.location.hash.replace('#', '');
+    if (!hash || !['cameras', 'events', 'detector', 'recordings', 'settings'].includes(hash)) {
+      return;
+    }
+    if (this.suppressHashTarget === hash) {
+      this.suppressHashTarget = null;
+      return;
+    }
+    if (hash === this.currentTab) {
+      return;
+    }
+    this.switchTab(hash, false);
   }
 
   initLifecycle() {
@@ -75,7 +92,11 @@ class App {
   switchTab(tabId, updateHash = true, options = {}) {
     const previousTab = this.currentTab;
     if (updateHash) {
-      window.location.hash = `#${tabId}`;
+      const normalizedHash = (window.location.hash || '').replace(/^#/, '');
+      if (normalizedHash !== tabId) {
+        this.suppressHashTarget = tabId;
+        window.location.hash = `#${tabId}`;
+      }
     }
     this.currentTab = tabId;
 
@@ -251,6 +272,8 @@ class App {
 }
 
 // Instantiate on DOM load
-window.addEventListener('DOMContentLoaded', () => {
-  window.app = new App();
-});
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  window.addEventListener('DOMContentLoaded', () => {
+    window.app = new App();
+  });
+}
