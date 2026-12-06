@@ -162,9 +162,13 @@ All endpoints below are registered in `api-http/src/lib.rs` (including `ApiDoc` 
      - Live absolute wall-clock timestamp (`HH:MM:SS` in local time) + active interval bounds
      - Loading/buffering spinner overlay while fetching/transcoding an uncached window
      - `Fullscreen` button
-3. **24-Hour Day Timeline (`recording-timeline.js`)**:
-   - Renders a horizontal progress bar representing `[viewStartMs, viewEndMs]` (full 24-hour local day `00:00:00`–`24:00:00`, clamping segments that cross midnight visually to the day boundary while keeping true UTC segment metadata for requests).
-   - Paints all `RecordingSegment` intervals as clickable colored tracks over empty gaps, plus a live playhead marker and hour tick marks.
+3. **24-Hour Day Timeline (`recording-timeline.js`) & Zoom/Pan**:
+   - Renders a horizontal progress bar representing `[viewStartMs, viewEndMs]` inside `[dayStartMs, dayEndMs]` (defaulting to the full 24-hour local day `00:00:00`–`24:00:00`, clamping segments that cross midnight visually to the day boundary while keeping true UTC segment metadata for requests).
+   - Paints all `RecordingSegment` intervals as clickable colored tracks over empty gaps, plus a live playhead marker and adaptive tick marks (`buildAdaptiveTicks`, scaling from `3h` down to `15s` with `HH:MM:SS` precision when zoomed).
+   - **Zoom & Pan (Desktop + Isolated Mobile Zone)**:
+     - Header zoom controls (`−`, active span readout e.g. `15m (14:10–14:25)`, `+`, `24h` reset) plus keyboard shortcuts (`+` / `−` / `0`), capped between `MIN_VIEW_SPAN_MS` (`60 s`) and the full calendar day.
+     - **Desktop**: mouse wheel zooms anchored at the cursor timestamp (`WHEEL_ZOOM_FACTOR`), horizontal wheel pans when zoomed, and left-drag (`> 6 px` threshold) pans the zoomed track.
+     - **Mobile**: `.timeline-track` uses `touch-action: none` and blocks Safari `gesturestart`/`gesturechange` **strictly inside the track element** (preserving normal page vertical scrolling everywhere else) to support isolated 2-finger pinch-to-zoom + midpoint pan and 1-finger horizontal panning when zoomed without affecting the rest of the page.
    - Hovering shows a tooltip with the exact local time (`HH:MM:SS`) and `"No recording"` over empty gaps.
    - **Click / Seek Behavior**:
      - Clicking inside a painted interval resolves the exact target timestamp, loads the covering `Playback Window` (seeking within the already-loaded `<video>` if the timestamp lies inside the active window), and starts playback immediately.
@@ -173,7 +177,7 @@ All endpoints below are registered in `api-http/src/lib.rs` (including `ApiDoc` 
      - `prefetch_lead_seconds` (`20 s`) before the active `Playback Window` ends, the player sends `POST .../playback/prefetch` for the next `120 s` window (or the start of the next `RecordingSegment` if near segment end).
      - On `<video>` `ended`, the player advances seamlessly to the next window in the segment, or automatically transitions to the next recorded `RecordingSegment` of the day (stopping cleanly after the day's final segment).
 4. **Single-Segment Clipping Tool (`Clip Selection`)**:
-   - Toggling `"Clip Mode"` displays draggable start/end handles on the timeline over a single `RecordingSegment`, paired with bidirectional `Start (HH:MM:SS)` and `End (HH:MM:SS)` inputs, duration readout, and `"Download Clip"` button.
+   - Toggling `"Clip Mode"` displays draggable start/end handles on the timeline over a single `RecordingSegment`, paired with bidirectional `Start (HH:MM:SS)` and `End (HH:MM:SS)` inputs, duration readout, and `"Download Clip"` button. When entering `"Clip Mode"` from the full 24h view, the timeline automatically zooms onto the active clip window (`computeClipFocusViewport`) so both handles start separated and easy to drag on mobile.
    - Enforces single-segment boundaries and the `600 s` (`10 min`) maximum duration in the UI before calling `GET /api/v1/cameras/{id}/recordings/clip`.
 5. **Hybrid Fullscreen HUD**:
    - Reuses the [Spec 08](./08-live-streaming.md) `FullscreenViewerController` hybrid strategy: native Fullscreen API + `screen.orientation.lock('landscape')` (`unlock()` on exit) on capable mobile devices, with a fixed 90°-rotated portrait CSS fallback for iOS Safari.
@@ -186,7 +190,6 @@ All endpoints below are registered in `api-http/src/lib.rs` (including `ApiDoc` 
 8. **Lifecycle & Auto-Pause**:
    - Navigating away from `#recordings`, `401` auth resets, or `beforeunload` pauses playback, aborts pending timeline/prefetch requests (`AbortController`), and exits fullscreen cleanly.
 9. **Future Extensibility Seams**:
-   - **Timeline Zoom**: All coordinate math in `recording-timeline.js` maps pixels against `[viewStartMs, viewEndMs]` rather than hardcoding 24 hours, enabling future mouse-wheel/pinch zoom and horizontal panning without changing the data model or API.
    - **N-Camera Synchronized Layout**: Per-camera playback state, active window tracking, and prefetch scheduling live inside instantiable `RecordingPlayer` objects (`recording-player.js`), allowing a future multi-camera grid to drive N synchronized players from a shared master clock.
 
 ## Edge Cases & Error Handling

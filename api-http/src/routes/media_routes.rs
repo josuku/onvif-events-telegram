@@ -1161,6 +1161,11 @@ mod tests {
             .expect("js/recording-timeline.js should be embedded");
         let timeline_src = std::str::from_utf8(&timeline_js.data).unwrap();
         assert!(timeline_src.contains("computeSegmentBarRects"));
+        assert!(timeline_src.contains("computeZoomedViewport"));
+        assert!(timeline_src.contains("computePinchViewport"));
+        assert!(timeline_src.contains("timeline-zoom-in-btn"));
+        assert!(timeline_src.contains("timeline-zoom-out-btn"));
+        assert!(timeline_src.contains("timeline-zoom-reset-btn"));
         assert!(timeline_src.contains("No recording"));
     }
 

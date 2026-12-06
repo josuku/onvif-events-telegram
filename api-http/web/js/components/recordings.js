@@ -546,13 +546,14 @@ export class RecordingsComponent {
   }
 
   validateManualClipInputs(movedEdge = 'both') {
+    const { dayStartMs, dayEndMs } = this.timeline.getDayBounds();
     const result = resolveManualClipRange({
       segments: this.segments,
       activeSegment: this.timeline.getClipRange()?.segment || null,
       startRaw: this.clipStartInput?.value || '',
       endRaw: this.clipEndInput?.value || '',
-      viewStartMs: this.timeline.viewStartMs,
-      viewEndMs: this.timeline.viewEndMs,
+      viewStartMs: dayStartMs,
+      viewEndMs: dayEndMs,
       movedEdge,
       maxClipSeconds: MAX_CLIP_SECONDS,
     });

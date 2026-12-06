@@ -5,6 +5,9 @@
 
 export const MAX_CLIP_SECONDS = 600;
 export const MIN_CLIP_SECONDS = 1;
+export const MIN_VIEW_SPAN_MS = 60_000;
+export const WHEEL_ZOOM_FACTOR = 0.78;
+export const PAN_DRAG_THRESHOLD_PX = 6;
 const DAY_MS = 86_400_000;
 
 function pad2(n) {
@@ -389,6 +392,218 @@ export function resolveManualClipRange({
 }
 
 /**
+ * Computes a zoomed [viewStartMs, viewEndMs] viewport keeping `anchorRatio` stationary,
+ * clamped between `minSpanMs` and `[dayStartMs, dayEndMs]`.
+ */
+export function computeZoomedViewport({
+  dayStartMs,
+  dayEndMs,
+  viewStartMs,
+  viewEndMs,
+  zoomFactor = 1,
+  anchorRatio = 0.5,
+  minSpanMs = MIN_VIEW_SPAN_MS,
+} = {}) {
+  const daySpan = dayEndMs - dayStartMs;
+  if (!(daySpan > 0)) {
+    return { viewStartMs, viewEndMs };
+  }
+  const effectiveMinSpan = Math.min(Math.max(1000, minSpanMs), daySpan);
+  const currentSpan =
+    Number.isFinite(viewEndMs - viewStartMs) && viewEndMs > viewStartMs
+      ? viewEndMs - viewStartMs
+      : daySpan;
+  const safeFactor = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+  const targetSpan = clampNumber(Math.round(currentSpan * safeFactor), effectiveMinSpan, daySpan);
+  const ratio = clampNumber(Number.isFinite(anchorRatio) ? anchorRatio : 0.5, 0, 1);
+  const anchorMs = viewStartMs + currentSpan * ratio;
+
+  const rawStart = Math.round(anchorMs - targetSpan * ratio);
+  const nextStart = clampNumber(rawStart, dayStartMs, dayEndMs - targetSpan);
+  return {
+    viewStartMs: nextStart,
+    viewEndMs: nextStart + targetSpan,
+  };
+}
+
+/**
+ * Pans [viewStartMs, viewEndMs] by a normalized track ratio drag delta (`currentRatio - startRatio`)
+ * while preserving the current span and clamping inside [dayStartMs, dayEndMs].
+ */
+export function panViewportByRatioDelta({
+  dayStartMs,
+  dayEndMs,
+  viewStartMs,
+  viewEndMs,
+  deltaRatio = 0,
+} = {}) {
+  const daySpan = dayEndMs - dayStartMs;
+  const span = viewEndMs - viewStartMs;
+  if (!(daySpan > 0) || !(span > 0)) {
+    return { viewStartMs, viewEndMs };
+  }
+  const clampedSpan = Math.min(span, daySpan);
+  const delta = Number.isFinite(deltaRatio) ? deltaRatio : 0;
+  const rawStart = Math.round(viewStartMs - delta * clampedSpan);
+  const nextStart = clampNumber(rawStart, dayStartMs, dayEndMs - clampedSpan);
+  return {
+    viewStartMs: nextStart,
+    viewEndMs: nextStart + clampedSpan,
+  };
+}
+
+/**
+ * Computes a combined pinch-zoom + midpoint-pan viewport from two-finger gesture metrics.
+ */
+export function computePinchViewport({
+  dayStartMs,
+  dayEndMs,
+  initialViewStartMs,
+  initialViewEndMs,
+  startDistance,
+  currentDistance,
+  startMidRatio = 0.5,
+  currentMidRatio = 0.5,
+  minSpanMs = MIN_VIEW_SPAN_MS,
+} = {}) {
+  const daySpan = dayEndMs - dayStartMs;
+  const initialSpan = initialViewEndMs - initialViewStartMs;
+  if (!(daySpan > 0) || !(initialSpan > 0)) {
+    return { viewStartMs: initialViewStartMs, viewEndMs: initialViewEndMs };
+  }
+
+  const effectiveMinSpan = Math.min(Math.max(1000, minSpanMs), daySpan);
+  const safeStartDist = Math.max(8, Number(startDistance) || 0);
+  const safeCurrentDist = Math.max(8, Number(currentDistance) || 0);
+  const scale = safeStartDist / safeCurrentDist;
+  const targetSpan = clampNumber(Math.round(initialSpan * scale), effectiveMinSpan, daySpan);
+
+  const startRatio = clampNumber(Number.isFinite(startMidRatio) ? startMidRatio : 0.5, 0, 1);
+  const currRatio = clampNumber(Number.isFinite(currentMidRatio) ? currentMidRatio : 0.5, 0, 1);
+  const pinnedMs = initialViewStartMs + initialSpan * startRatio;
+  const rawStart = Math.round(pinnedMs - targetSpan * currRatio);
+  const nextStart = clampNumber(rawStart, dayStartMs, dayEndMs - targetSpan);
+
+  return {
+    viewStartMs: nextStart,
+    viewEndMs: nextStart + targetSpan,
+  };
+}
+
+/**
+ * Frames a target [startMs, endMs] range (e.g. an initial Clip Selection) into a comfortable
+ * zoomed viewport so mobile clip handles start visibly separated.
+ */
+export function computeClipFocusViewport({
+  dayStartMs,
+  dayEndMs,
+  startMs,
+  endMs,
+  minSpanMs = 300_000,
+  maxSpanMs = 7_200_000,
+} = {}) {
+  const daySpan = dayEndMs - dayStartMs;
+  if (!(daySpan > 0)) {
+    return { viewStartMs: dayStartMs, viewEndMs: dayEndMs };
+  }
+  const effectiveMin = Math.min(minSpanMs, daySpan);
+  const effectiveMax = Math.min(maxSpanMs, daySpan);
+  const clipSpan = Math.max(1000, (Number(endMs) || 0) - (Number(startMs) || 0));
+  const targetSpan = clampNumber(Math.round(clipSpan * 4), effectiveMin, effectiveMax);
+
+  const clampedStart = clampNumber(Number(startMs) || dayStartMs, dayStartMs, dayEndMs);
+  const clampedEnd = clampNumber(Number(endMs) || clampedStart, clampedStart, dayEndMs);
+  const centerMs = (clampedStart + clampedEnd) / 2;
+  const nextStart = clampNumber(Math.round(centerMs - targetSpan / 2), dayStartMs, dayEndMs - targetSpan);
+
+  return {
+    viewStartMs: nextStart,
+    viewEndMs: nextStart + targetSpan,
+  };
+}
+
+/**
+ * Formats a concise human label for the current timeline zoom window span.
+ */
+export function formatZoomSpanLabel(spanMs, daySpanMs = DAY_MS) {
+  const safeSpan = Math.max(1000, Math.round(Number(spanMs) || 0));
+  if (daySpanMs > 0 && safeSpan >= daySpanMs - 1000) {
+    return '24h';
+  }
+  const totalSecs = Math.round(safeSpan / 1000);
+  const hours = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  if (mins > 0) {
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  return `${secs}s`;
+}
+
+const ADAPTIVE_TICK_STEPS_MS = [
+  15_000,
+  30_000,
+  60_000,
+  120_000,
+  300_000,
+  600_000,
+  900_000,
+  1_800_000,
+  3_600_000,
+  7_200_000,
+  10_800_000,
+];
+
+/**
+ * Computes evenly spaced adaptive ticks (hours, minutes, or seconds) for any [viewStartMs, viewEndMs] viewport.
+ */
+export function buildAdaptiveTicks(viewStartMs, viewEndMs, targetTicks = 8) {
+  const span = viewEndMs - viewStartMs;
+  if (!(span > 0)) return [];
+
+  const stepMs =
+    ADAPTIVE_TICK_STEPS_MS.find((s) => span / s <= targetTicks) ||
+    ADAPTIVE_TICK_STEPS_MS[ADAPTIVE_TICK_STEPS_MS.length - 1];
+  const includeSeconds = stepMs < 60_000;
+
+  const startDate = new Date(viewStartMs);
+  const localMidnight = new Date(
+    startDate.getFullYear(),
+    startDate.getMonth(),
+    startDate.getDate(),
+    0,
+    0,
+    0,
+    0,
+  ).getTime();
+
+  const ticks = [];
+  const firstIndex = Math.ceil((viewStartMs - localMidnight) / stepMs);
+  for (let idx = firstIndex; ; idx += 1) {
+    const cursor = localMidnight + idx * stepMs;
+    if (cursor > viewEndMs) break;
+    const d = new Date(cursor);
+    const isEndMidnight =
+      cursor === viewEndMs &&
+      d.getHours() === 0 &&
+      d.getMinutes() === 0 &&
+      d.getSeconds() === 0;
+    const leftPct = clampNumber(((cursor - viewStartMs) / span) * 100, 0, 100);
+    const label = isEndMidnight
+      ? '24:00'
+      : includeSeconds
+        ? formatLocalTimeHMS(cursor)
+        : formatLocalTimeHM(cursor);
+    ticks.push({ ms: cursor, leftPct, label });
+  }
+
+  return ticks;
+}
+
+/**
  * Computes evenly spaced hour ticks for any [viewStartMs, viewEndMs] viewport.
  */
 export function buildHourTicks(viewStartMs, viewEndMs, stepHours = 3) {
@@ -438,6 +653,8 @@ export class RecordingTimeline {
     const today = new Date();
     const todayKey = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}-${pad2(today.getDate())}`;
     const bounds = getLocalDayBounds(todayKey);
+    this.dayStartMs = bounds.viewStartMs;
+    this.dayEndMs = bounds.viewEndMs;
     this.viewStartMs = bounds.viewStartMs;
     this.viewEndMs = bounds.viewEndMs;
     this.segments = [];
@@ -448,6 +665,11 @@ export class RecordingTimeline {
     this.clipRange = null;
     this.activeDragEdge = null;
     this.activePointerId = null;
+    this.activePointers = new Map();
+    this.panState = null;
+    this.pinchState = null;
+    this.suppressNextClick = false;
+    this.currentTouchPointerIsPrimary = false;
 
     this.buildDom();
   }
@@ -462,10 +684,16 @@ export class RecordingTimeline {
             <span id="timeline-recorded-summary">0 segments recorded</span>
           </span>
         </div>
+        <div class="timeline-zoom-controls" role="group" aria-label="Timeline zoom controls">
+          <button type="button" class="btn btn-secondary btn-sm timeline-zoom-btn timeline-zoom-out-btn" aria-label="Zoom out timeline" title="Zoom out (-)">−</button>
+          <span class="timeline-zoom-label" aria-live="off">24h</span>
+          <button type="button" class="btn btn-secondary btn-sm timeline-zoom-btn timeline-zoom-in-btn" aria-label="Zoom in timeline" title="Zoom in (+)">+</button>
+          <button type="button" class="btn btn-secondary btn-sm timeline-zoom-btn timeline-zoom-reset-btn hidden" aria-label="Reset timeline zoom to 24 hours" title="Reset zoom (24h)">24h</button>
+        </div>
         <div id="timeline-feedback" class="timeline-feedback" aria-live="polite"></div>
       </div>
       <div class="timeline-viewport" role="group" aria-label="24-hour recording timeline">
-        <div class="timeline-track" tabindex="0" aria-label="Recording timeline track. Click a recorded interval to select a time.">
+        <div class="timeline-track" tabindex="0" aria-label="Recording timeline track. Click a recorded interval to select a time. Scroll or pinch to zoom, drag when zoomed to pan.">
           <div class="timeline-segments-layer"></div>
           <div class="timeline-clip-overlay hidden">
             <div class="timeline-clip-window" aria-hidden="true"></div>
@@ -492,6 +720,10 @@ export class RecordingTimeline {
 
     this.summaryEl = this.containerEl.querySelector('#timeline-recorded-summary');
     this.feedbackEl = this.containerEl.querySelector('#timeline-feedback');
+    this.zoomOutBtn = this.containerEl.querySelector('.timeline-zoom-out-btn');
+    this.zoomInBtn = this.containerEl.querySelector('.timeline-zoom-in-btn');
+    this.zoomResetBtn = this.containerEl.querySelector('.timeline-zoom-reset-btn');
+    this.zoomLabelEl = this.containerEl.querySelector('.timeline-zoom-label');
     this.viewportEl = this.containerEl.querySelector('.timeline-viewport');
     this.trackEl = this.containerEl.querySelector('.timeline-track');
     this.segmentsLayerEl = this.containerEl.querySelector('.timeline-segments-layer');
@@ -510,21 +742,234 @@ export class RecordingTimeline {
 
   bindEvents() {
     if (!this.trackEl) return;
+    const gestureEl = this.viewportEl || this.trackEl;
 
-    this.trackEl.addEventListener('pointermove', (e) => {
+    this.zoomOutBtn?.addEventListener('click', () => {
+      this.zoomBy(1 / WHEEL_ZOOM_FACTOR, this.getDefaultZoomAnchorRatio());
+    });
+
+    this.zoomInBtn?.addEventListener('click', () => {
+      this.zoomBy(WHEEL_ZOOM_FACTOR, this.getDefaultZoomAnchorRatio());
+    });
+
+    this.zoomResetBtn?.addEventListener('click', () => {
+      this.resetZoom();
+    });
+
+    gestureEl.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const info = this.resolvePointer(e);
+      if (this.isZoomed() && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        const rect = this.trackEl.getBoundingClientRect();
+        const axisLen = this.isTrackRotated() ? rect.height : rect.width;
+        if (axisLen > 0) {
+          const deltaRatio = -(e.deltaX / axisLen);
+          const next = panViewportByRatioDelta({
+            dayStartMs: this.dayStartMs,
+            dayEndMs: this.dayEndMs,
+            viewStartMs: this.viewStartMs,
+            viewEndMs: this.viewEndMs,
+            deltaRatio,
+          });
+          this.setZoomViewport(next.viewStartMs, next.viewEndMs);
+        }
+        return;
+      }
+
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta === 0) return;
+      const factor = delta < 0 ? WHEEL_ZOOM_FACTOR : 1 / WHEEL_ZOOM_FACTOR;
+      this.zoomBy(factor, info ? info.ratio : 0.5);
+    }, { passive: false });
+
+    const blockSafariGesture = (e) => {
+      e.preventDefault();
+    };
+    gestureEl.addEventListener('gesturestart', blockSafariGesture, { passive: false });
+    gestureEl.addEventListener('gesturechange', blockSafariGesture, { passive: false });
+
+    gestureEl.addEventListener('touchstart', (e) => {
+      if (e.target.closest?.('.timeline-clip-handle')) return;
+      if (e.touches && e.touches.length === 1) {
+        if (this.currentTouchPointerIsPrimary) {
+          // Chromium fires pointerdown(isPrimary=true) before touchstart; it already purged stale entries.
+          this.currentTouchPointerIsPrimary = false;
+        } else {
+          // Purge any ghost touch pointers left by dropped/off-target pointerup events.
+          this.clearTouchGestures();
+        }
+      }
+    }, { passive: true });
+
+    const handleTouchReset = (e) => {
+      if (!e.touches || e.touches.length === 0) {
+        this.currentTouchPointerIsPrimary = false;
+        this.clearTouchGestures();
+      }
+    };
+    gestureEl.addEventListener('touchend', handleTouchReset, { passive: true });
+    gestureEl.addEventListener('touchcancel', handleTouchReset, { passive: true });
+
+    gestureEl.addEventListener('pointerdown', (e) => {
+      if (e.target.closest?.('.timeline-clip-handle')) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      if (e.pointerType === 'touch') {
+        if (e.isPrimary === true) {
+          this.clearTouchGestures();
+          this.currentTouchPointerIsPrimary = true;
+        }
+        this.activePointers.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
+        try {
+          gestureEl.setPointerCapture(e.pointerId);
+        } catch (_) {}
+
+        if (this.activePointers.size === 2) {
+          if (this.panState?.active) {
+            this.onScrubEnd?.({ mode: 'pan' });
+          }
+          this.panState = null;
+          this.trackEl.classList.remove('is-panning');
+          this.hideTooltip();
+          const metrics = this.computeTwoPointerMetrics();
+          if (metrics) {
+            this.pinchState = {
+              initialViewStartMs: this.viewStartMs,
+              initialViewEndMs: this.viewEndMs,
+              startDistance: metrics.distance,
+              startMidRatio: metrics.midRatio,
+            };
+            this.suppressNextClick = true;
+            this.onScrubStart?.({ mode: 'pinch' });
+          }
+          return;
+        }
+      }
+
+      if ((e.pointerType !== 'touch' || this.activePointers.size === 1) && this.isZoomed()) {
+        const isRotated = this.isTrackRotated();
+        this.panState = {
+          pointerId: e.pointerId,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startAxisPx: isRotated ? e.clientY : e.clientX,
+          initialViewStartMs: this.viewStartMs,
+          initialViewEndMs: this.viewEndMs,
+          active: false,
+        };
+      }
+    });
+
+    gestureEl.addEventListener('pointermove', (e) => {
       if (this.activeDragEdge) return;
+
+      if (e.pointerType === 'touch' && this.activePointers.has(e.pointerId)) {
+        this.activePointers.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
+      }
+
+      if (e.pointerType === 'touch' && this.pinchState && this.activePointers.size >= 2) {
+        const metrics = this.computeTwoPointerMetrics();
+        if (metrics) {
+          const next = computePinchViewport({
+            dayStartMs: this.dayStartMs,
+            dayEndMs: this.dayEndMs,
+            initialViewStartMs: this.pinchState.initialViewStartMs,
+            initialViewEndMs: this.pinchState.initialViewEndMs,
+            startDistance: this.pinchState.startDistance,
+            currentDistance: metrics.distance,
+            startMidRatio: this.pinchState.startMidRatio,
+            currentMidRatio: metrics.midRatio,
+          });
+          this.setZoomViewport(next.viewStartMs, next.viewEndMs);
+          this.suppressNextClick = true;
+        }
+        return;
+      }
+
+      if (this.panState && this.panState.pointerId === e.pointerId) {
+        const isRotated = this.isTrackRotated();
+        const currentAxisPx = isRotated ? e.clientY : e.clientX;
+        const axisDeltaPx = currentAxisPx - this.panState.startAxisPx;
+        if (!this.panState.active && Math.abs(axisDeltaPx) >= PAN_DRAG_THRESHOLD_PX) {
+          this.panState.active = true;
+          this.suppressNextClick = true;
+          this.trackEl.classList.add('is-panning');
+          this.hideTooltip();
+          this.onScrubStart?.({ mode: 'pan', pointerId: e.pointerId });
+          try {
+            gestureEl.setPointerCapture(e.pointerId);
+          } catch (_) {}
+        }
+        if (this.panState.active) {
+          const rect = this.trackEl.getBoundingClientRect();
+          const axisLen = isRotated ? rect.height : rect.width;
+          if (axisLen > 0) {
+            const next = panViewportByRatioDelta({
+              dayStartMs: this.dayStartMs,
+              dayEndMs: this.dayEndMs,
+              viewStartMs: this.panState.initialViewStartMs,
+              viewEndMs: this.panState.initialViewEndMs,
+              deltaRatio: axisDeltaPx / axisLen,
+            });
+            this.setZoomViewport(next.viewStartMs, next.viewEndMs);
+          }
+          return;
+        }
+      }
+
+      if (e.pointerType === 'touch') return;
       const info = this.resolvePointer(e);
       if (!info) return;
       this.showTooltip(info);
     });
 
+    const releasePointer = (e) => {
+      if (e.pointerType === 'touch') {
+        this.activePointers.delete(e.pointerId);
+        if (this.activePointers.size === 0) {
+          this.currentTouchPointerIsPrimary = false;
+        }
+      }
+
+      if (this.pinchState && this.activePointers.size < 2) {
+        this.pinchState = null;
+        this.onScrubEnd?.({ mode: 'pinch' });
+      }
+
+      if (this.panState && this.panState.pointerId === e.pointerId) {
+        const wasActive = this.panState.active;
+        this.panState = null;
+        this.trackEl.classList.remove('is-panning');
+        if (wasActive) {
+          this.onScrubEnd?.({ mode: 'pan' });
+        }
+      }
+    };
+
+    gestureEl.addEventListener('pointerup', releasePointer);
+    gestureEl.addEventListener('pointercancel', releasePointer);
+    gestureEl.addEventListener('lostpointercapture', releasePointer);
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerup', releasePointer);
+      window.addEventListener('pointercancel', releasePointer);
+      window.addEventListener('blur', () => {
+        this.currentTouchPointerIsPrimary = false;
+        this.clearTouchGestures();
+      });
+    }
+
     this.trackEl.addEventListener('pointerleave', () => {
-      if (!this.activeDragEdge) {
+      if (!this.activeDragEdge && !this.panState?.active && !this.pinchState) {
         this.hideTooltip();
       }
     });
 
     this.trackEl.addEventListener('click', (e) => {
+      if (this.suppressNextClick) {
+        this.suppressNextClick = false;
+        return;
+      }
       if (e.target.closest('.timeline-clip-handle')) return;
       const info = this.resolvePointer(e);
       if (!info) return;
@@ -536,6 +981,21 @@ export class RecordingTimeline {
 
     this.trackEl.addEventListener('keydown', (e) => {
       if (e.target.closest('.timeline-clip-handle')) return;
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        this.zoomBy(WHEEL_ZOOM_FACTOR, this.getDefaultZoomAnchorRatio());
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        this.zoomBy(1 / WHEEL_ZOOM_FACTOR, this.getDefaultZoomAnchorRatio());
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        this.resetZoom();
+        return;
+      }
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Enter') return;
       if (this.segments.length === 0) {
         this.setFeedback(`No recording at ${formatLocalTimeHMS(this.viewStartMs)}`, 'warning');
@@ -546,9 +1006,9 @@ export class RecordingTimeline {
       const stepMs = e.shiftKey ? 60_000 : 10_000;
       const targetMs =
         e.key === 'ArrowLeft'
-          ? clampNumber(baseMs - stepMs, this.viewStartMs, this.viewEndMs - 1)
+          ? clampNumber(baseMs - stepMs, this.dayStartMs, this.dayEndMs - 1)
           : e.key === 'ArrowRight'
-            ? clampNumber(baseMs + stepMs, this.viewStartMs, this.viewEndMs - 1)
+            ? clampNumber(baseMs + stepMs, this.dayStartMs, this.dayEndMs - 1)
             : baseMs;
       const seg = findSegmentAtTime(this.segments, targetMs);
       this.handleTrackSelect({
@@ -651,11 +1111,50 @@ export class RecordingTimeline {
     });
   }
 
+  clearTouchGestures() {
+    this.activePointers.clear();
+    if (this.pinchState) {
+      this.pinchState = null;
+      this.onScrubEnd?.({ mode: 'pinch' });
+    }
+    if (this.panState) {
+      const wasActive = this.panState.active;
+      this.panState = null;
+      this.trackEl?.classList.remove('is-panning');
+      if (wasActive) {
+        this.onScrubEnd?.({ mode: 'pan' });
+      }
+    }
+  }
+
+  isTrackRotated() {
+    return Boolean(this.isRotated?.() || this.trackEl?.closest?.('.is-rotated-portrait'));
+  }
+
+  computeTwoPointerMetrics() {
+    if (!this.trackEl || this.activePointers.size < 2) return null;
+    const pts = Array.from(this.activePointers.values());
+    const [p1, p2] = pts;
+    const rect = this.trackEl.getBoundingClientRect();
+    const isRotated = this.isTrackRotated();
+    const axisLen = isRotated ? rect.height : rect.width;
+    if (!(axisLen > 0)) return null;
+
+    const r1 = resolveTimelinePointerRatio(p1.clientX, p1.clientY, rect, isRotated);
+    const r2 = resolveTimelinePointerRatio(p2.clientX, p2.clientY, rect, isRotated);
+    if (r1 === null || r2 === null) return null;
+
+    const axisDist = Math.abs(isRotated ? p2.clientY - p1.clientY : p2.clientX - p1.clientX);
+    const euclidDist = Math.hypot(p2.clientX - p1.clientX, p2.clientY - p1.clientY);
+    return {
+      distance: Math.max(axisDist, euclidDist * 0.5, 8),
+      midRatio: clampNumber((r1 + r2) / 2, 0, 1),
+    };
+  }
+
   resolvePointer(e) {
     const rect = this.trackEl.getBoundingClientRect();
-    const isRotated = Boolean(
-      this.isRotated?.() || this.trackEl.closest?.('.is-rotated-portrait'),
-    );
+    const isRotated = this.isTrackRotated();
     const ratio = resolveTimelinePointerRatio(e.clientX, e.clientY, rect, isRotated);
     if (ratio === null) return null;
     const timestampMs = ratioToTimeMs(ratio, this.viewStartMs, this.viewEndMs);
@@ -714,10 +1213,98 @@ export class RecordingTimeline {
     this.hoverLineEl?.classList.add('hidden');
   }
 
-  setViewport(viewStartMs, viewEndMs) {
-    this.viewStartMs = viewStartMs;
-    this.viewEndMs = viewEndMs;
+  getDayBounds() {
+    return {
+      dayStartMs: this.dayStartMs,
+      dayEndMs: this.dayEndMs,
+    };
+  }
+
+  isZoomed() {
+    return this.viewStartMs > this.dayStartMs + 500 || this.viewEndMs < this.dayEndMs - 500;
+  }
+
+  getDefaultZoomAnchorRatio() {
+    let targetMs = null;
+    if (this.clipMode && this.clipRange) {
+      targetMs = (this.clipRange.startMs + this.clipRange.endMs) / 2;
+    } else if (
+      this.playheadMs !== null &&
+      this.playheadMs >= this.viewStartMs &&
+      this.playheadMs <= this.viewEndMs
+    ) {
+      targetMs = this.playheadMs;
+    } else if (this.segments.length > 0) {
+      const visible = this.segments.find((seg) => {
+        const b = Date.parse(seg?.begin);
+        const e = Date.parse(seg?.end);
+        return Number.isFinite(b) && Number.isFinite(e) && e > this.viewStartMs && b < this.viewEndMs;
+      });
+      if (visible) {
+        const b = Math.max(this.viewStartMs, Date.parse(visible.begin));
+        const e = Math.min(this.viewEndMs, Date.parse(visible.end));
+        targetMs = (b + e) / 2;
+      }
+    }
+    if (targetMs === null) return 0.5;
+    return clampNumber(timeToRatio(targetMs, this.viewStartMs, this.viewEndMs), 0.05, 0.95);
+  }
+
+  setViewport(dayStartMs, dayEndMs) {
+    this.dayStartMs = dayStartMs;
+    this.dayEndMs = dayEndMs;
+    this.viewStartMs = dayStartMs;
+    this.viewEndMs = dayEndMs;
     this.render();
+  }
+
+  setZoomViewport(viewStartMs, viewEndMs) {
+    const daySpan = this.dayEndMs - this.dayStartMs;
+    if (!(daySpan > 0)) return;
+    const minSpan = Math.min(MIN_VIEW_SPAN_MS, daySpan);
+    const requestedSpan = clampNumber(
+      Math.round((Number(viewEndMs) || 0) - (Number(viewStartMs) || 0)),
+      minSpan,
+      daySpan,
+    );
+    const nextStart = clampNumber(
+      Math.round(Number(viewStartMs) || this.dayStartMs),
+      this.dayStartMs,
+      this.dayEndMs - requestedSpan,
+    );
+    this.viewStartMs = nextStart;
+    this.viewEndMs = nextStart + requestedSpan;
+    this.renderSegments();
+    this.renderClipSelection();
+    this.renderTicks();
+    this.renderPlayhead();
+    this.renderZoomState();
+  }
+
+  zoomBy(factor, anchorRatio = 0.5) {
+    const next = computeZoomedViewport({
+      dayStartMs: this.dayStartMs,
+      dayEndMs: this.dayEndMs,
+      viewStartMs: this.viewStartMs,
+      viewEndMs: this.viewEndMs,
+      zoomFactor: factor,
+      anchorRatio,
+    });
+    this.setZoomViewport(next.viewStartMs, next.viewEndMs);
+  }
+
+  resetZoom() {
+    this.setZoomViewport(this.dayStartMs, this.dayEndMs);
+  }
+
+  focusRange(startMs, endMs) {
+    const next = computeClipFocusViewport({
+      dayStartMs: this.dayStartMs,
+      dayEndMs: this.dayEndMs,
+      startMs,
+      endMs,
+    });
+    this.setZoomViewport(next.viewStartMs, next.viewEndMs);
   }
 
   setSegments(segments) {
@@ -738,6 +1325,9 @@ export class RecordingTimeline {
         this.segments,
         Number.isFinite(anchorMs) ? anchorMs : this.playheadMs,
       );
+      if (this.clipRange && !this.isZoomed()) {
+        this.focusRange(this.clipRange.startMs, this.clipRange.endMs);
+      }
     } else {
       this.clipRange = null;
     }
@@ -786,6 +1376,32 @@ export class RecordingTimeline {
     this.renderTicks();
     this.renderPlayhead();
     this.renderSummary();
+    this.renderZoomState();
+  }
+
+  renderZoomState() {
+    const zoomed = this.isZoomed();
+    const daySpan = Math.max(1000, this.dayEndMs - this.dayStartMs);
+    const viewSpan = Math.max(1000, this.viewEndMs - this.viewStartMs);
+    const minSpan = Math.min(MIN_VIEW_SPAN_MS, daySpan);
+
+    this.trackEl?.classList.toggle('is-zoomed', zoomed);
+    if (this.zoomOutBtn) {
+      this.zoomOutBtn.disabled = !zoomed;
+    }
+    if (this.zoomInBtn) {
+      this.zoomInBtn.disabled = viewSpan <= minSpan + 500;
+    }
+    if (this.zoomResetBtn) {
+      this.zoomResetBtn.classList.toggle('hidden', !zoomed);
+      this.zoomResetBtn.disabled = !zoomed;
+    }
+    if (this.zoomLabelEl) {
+      const spanText = formatZoomSpanLabel(viewSpan, daySpan);
+      this.zoomLabelEl.textContent = zoomed
+        ? `${spanText} (${formatLocalTimeHM(this.viewStartMs)}–${formatLocalTimeHM(this.viewEndMs)})`
+        : '24h';
+    }
   }
 
   renderClipSelection() {
@@ -819,6 +1435,11 @@ export class RecordingTimeline {
     this.clipOverlayEl.classList.remove('hidden');
     this.clipWindowEl.style.setProperty('--clip-left', `${startPct.toFixed(4)}%`);
     this.clipWindowEl.style.setProperty('--clip-width', `${Math.max(0.25, endPct - startPct).toFixed(4)}%`);
+
+    const startInView = startMs >= this.viewStartMs && startMs <= this.viewEndMs;
+    const endInView = endMs >= this.viewStartMs && endMs <= this.viewEndMs;
+    this.clipStartHandleEl.classList.toggle('hidden', !startInView);
+    this.clipEndHandleEl.classList.toggle('hidden', !endInView);
     this.clipStartHandleEl.style.setProperty('--handle-left', `${startPct.toFixed(4)}%`);
     this.clipEndHandleEl.style.setProperty('--handle-left', `${endPct.toFixed(4)}%`);
 
@@ -837,7 +1458,7 @@ export class RecordingTimeline {
 
   renderSummary() {
     if (!this.summaryEl) return;
-    const rects = computeSegmentBarRects(this.segments, this.viewStartMs, this.viewEndMs);
+    const rects = computeSegmentBarRects(this.segments, this.dayStartMs, this.dayEndMs);
     if (rects.length === 0) {
       this.summaryEl.textContent = 'No recordings in selected day';
       return;
@@ -869,7 +1490,7 @@ export class RecordingTimeline {
 
   renderTicks() {
     if (!this.ticksEl) return;
-    const ticks = buildHourTicks(this.viewStartMs, this.viewEndMs, 3);
+    const ticks = buildAdaptiveTicks(this.viewStartMs, this.viewEndMs, 8);
     this.ticksEl.innerHTML = '';
     for (const tick of ticks) {
       const el = document.createElement('span');
