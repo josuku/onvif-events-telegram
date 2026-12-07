@@ -113,6 +113,7 @@ Full rationale lives in [`docs/adrs/`](./docs/adrs/README.md):
 | WS-Discovery unicast panics in Docker Desktop (`/32`) | Skip unicast when `netmask == 255.255.255.255` |
 | `PullMessages` intermittent failures | 3 immediate retries → backoff to every 30 polling cycles; error alert after 5 min |
 | `cargo test --workspace` failed on `onvif` doc-tests (`E0464`) | Alias external dependency as `onvif-rs = { package = "onvif", ... }` in `onvif/Cargo.toml` |
+| `BtbN.FFmpeg.LGPL` omits `libx264` (`--disable-libx264`), breaking HEVC playback/downloads | Recommend `BtbN.FFmpeg.GPL` / `Gyan.FFmpeg` in docs and auto-detect/fallback `libx264` → `h264_mf` → `libopenh264` in `api-camera/src/lib.rs` |
 
 ---
 

@@ -34,7 +34,7 @@ It supports ONVIF WS-Discovery & PullPoint events across standard ONVIF cameras 
    cp config.yaml.example config.yaml
    ```
    Configure `telegram.bot_token`, `telegram.user_ids`, and `http.auth` credentials/JWT secret.
-2. Ensure `ffmpeg` and `ffprobe` are installed (e.g. on Windows: `winget install BtbN.FFmpeg.LGPL`).
+2. Ensure a **GPL** build of `ffmpeg` (with `libx264` for HEVC/fallback transcoding) and `ffprobe` are installed (e.g. on Windows: `winget install BtbN.FFmpeg.GPL` or `winget install Gyan.FFmpeg`).
 3. Run the service:
    ```bash
    cargo run -- config.yaml

@@ -13,6 +13,130 @@ pub const MAX_FILE_SIZE_BYTES: u64 = 49 * 1024 * 1024; // 49 MB to be safely wit
 const FFPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
+static AVAILABLE_H264_ENCODERS: tokio::sync::OnceCell<Vec<H264Encoder>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Supported FFmpeg H.264 encoders ordered by preference for browser-compatible MP4 output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H264Encoder {
+    Libx264,
+    H264Mf,
+    Libopenh264,
+}
+
+impl H264Encoder {
+    /// Returns the FFmpeg encoder name as reported by `ffmpeg -encoders`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Libx264 => "libx264",
+            Self::H264Mf => "h264_mf",
+            Self::Libopenh264 => "libopenh264",
+        }
+    }
+
+    /// Returns the FFmpeg video codec arguments for this encoder.
+    ///
+    /// Note that `h264_mf` and `libopenh264` do not support `-preset` or `-crf`
+    /// and instead use a target bitrate (`-b:v 2M`).
+    pub const fn ffmpeg_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Libx264 => &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            Self::H264Mf => &["-c:v", "h264_mf", "-b:v", "2M", "-pix_fmt", "yuv420p"],
+            Self::Libopenh264 => &["-c:v", "libopenh264", "-b:v", "2M", "-pix_fmt", "yuv420p"],
+        }
+    }
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` output into supported H.264 encoders in priority order.
+pub fn parse_available_h264_encoders(encoders_output: &str) -> Vec<H264Encoder> {
+    let mut has_libx264 = false;
+    let mut has_h264_mf = false;
+    let mut has_libopenh264 = false;
+
+    for line in encoders_output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(flags), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name == "="
+            || flags.len() < 6
+            || !flags.starts_with('V')
+            || !flags
+                .chars()
+                .all(|c| matches!(c, 'V' | 'F' | 'S' | 'X' | 'B' | 'D' | '.'))
+        {
+            continue;
+        }
+
+        match name {
+            "libx264" => has_libx264 = true,
+            "h264_mf" => has_h264_mf = true,
+            "libopenh264" => has_libopenh264 = true,
+            _ => {}
+        }
+    }
+
+    let mut encoders = Vec::with_capacity(3);
+    if has_libx264 {
+        encoders.push(H264Encoder::Libx264);
+    }
+    if has_h264_mf {
+        encoders.push(H264Encoder::H264Mf);
+    }
+    if has_libopenh264 {
+        encoders.push(H264Encoder::Libopenh264);
+    }
+    encoders
+}
+
+/// Detects and caches supported H.264 encoders available in the installed `ffmpeg` binary.
+pub async fn detect_available_h264_encoders() -> anyhow::Result<&'static [H264Encoder]> {
+    let encoders = AVAILABLE_H264_ENCODERS
+        .get_or_try_init(|| async {
+            let output = tokio::time::timeout(
+                FFPROBE_TIMEOUT,
+                tokio::process::Command::new("ffmpeg")
+                    .args(["-hide_banner", "-encoders"])
+                    .output(),
+            )
+            .await
+            .context("ffmpeg -encoders timed out")?
+            .context("cannot execute ffmpeg")?;
+
+            if !output.status.success() {
+                anyhow::bail!(
+                    "ffmpeg -encoders failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let encoders = parse_available_h264_encoders(&stdout);
+            if !encoders.contains(&H264Encoder::Libx264) {
+                let fallback_names: Vec<&str> = encoders.iter().map(|e| e.name()).collect();
+                tracing::warn!(
+                    "FFmpeg build lacks 'libx264' (likely an LGPL build); detected fallback H.264 encoders: {:?}. Install a GPL build of FFmpeg with libx264 (e.g. on Windows: winget install BtbN.FFmpeg.GPL) for best compatibility and performance.",
+                    fallback_names
+                );
+            } else {
+                tracing::debug!("Detected available FFmpeg H.264 encoders: {:?}", encoders);
+            }
+            Ok::<Vec<H264Encoder>, anyhow::Error>(encoders)
+        })
+        .await?;
+
+    Ok(encoders.as_slice())
+}
+
 /// Stream codec metadata extracted via `ffprobe` for playback normalization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaProbeInfo {
@@ -98,8 +222,10 @@ pub async fn probe_media_streams(
     parse_ffprobe_streams_json(&stdout)
 }
 
-/// Builds FFmpeg CLI arguments for generating a browser-ready H.264/AAC `+faststart` MP4.
-pub fn build_playback_ffmpeg_args(
+/// Builds FFmpeg CLI arguments for generating a browser-ready H.264/AAC `+faststart` MP4
+/// using a specific fallback H.264 encoder when transcoding is required.
+#[allow(clippy::too_many_arguments)]
+pub fn build_playback_ffmpeg_args_with_encoder(
     input: &Path,
     output: &Path,
     input_format: Option<&str>,
@@ -107,6 +233,7 @@ pub fn build_playback_ffmpeg_args(
     duration_secs: f64,
     probe: &MediaProbeInfo,
     force_transcode: bool,
+    encoder: H264Encoder,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(fmt) = input_format {
@@ -129,14 +256,7 @@ pub fn build_playback_ffmpeg_args(
         args.push("-c:v".into());
         args.push("copy".into());
     } else {
-        args.push("-c:v".into());
-        args.push("libx264".into());
-        args.push("-preset".into());
-        args.push("veryfast".into());
-        args.push("-crf".into());
-        args.push("23".into());
-        args.push("-pix_fmt".into());
-        args.push("yuv420p".into());
+        args.extend(encoder.ffmpeg_args().iter().map(|s| (*s).to_string()));
     }
 
     if probe.has_audio {
@@ -161,10 +281,109 @@ pub fn build_playback_ffmpeg_args(
     args
 }
 
+/// Builds FFmpeg CLI arguments for generating a browser-ready H.264/AAC `+faststart` MP4.
+pub fn build_playback_ffmpeg_args(
+    input: &Path,
+    output: &Path,
+    input_format: Option<&str>,
+    offset_secs: f64,
+    duration_secs: f64,
+    probe: &MediaProbeInfo,
+    force_transcode: bool,
+) -> Vec<String> {
+    build_playback_ffmpeg_args_with_encoder(
+        input,
+        output,
+        input_format,
+        offset_secs,
+        duration_secs,
+        probe,
+        force_transcode,
+        H264Encoder::Libx264,
+    )
+}
+
+async fn run_h264_transcode_candidates<Build, Run, Fut>(
+    encoders: &[H264Encoder],
+    build_args: Build,
+    mut run_attempt: Run,
+) -> anyhow::Result<()>
+where
+    Build: Fn(H264Encoder) -> Vec<String>,
+    Run: FnMut(H264Encoder, Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if encoders.is_empty() {
+        anyhow::bail!(
+            "no supported H.264 encoder (libx264, h264_mf, libopenh264) found in ffmpeg; install a GPL build of FFmpeg with libx264 (e.g. on Windows: winget install BtbN.FFmpeg.GPL)"
+        );
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, &encoder) in encoders.iter().enumerate() {
+        let args = build_args(encoder);
+        match run_attempt(encoder, args).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_timeout = err.to_string().contains("ffmpeg timed out");
+                if is_timeout {
+                    last_err = Some(err);
+                    break;
+                }
+                if idx + 1 < encoders.len() {
+                    tracing::warn!(
+                        "H.264 transcode failed with encoder '{}' ({}); trying fallback encoder '{}'",
+                        encoder.name(),
+                        err,
+                        encoders[idx + 1].name()
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let err = last_err.expect("encoders is non-empty");
+    if !encoders.contains(&H264Encoder::Libx264) {
+        return Err(err.context(
+            "all fallback H.264 encoders failed and 'libx264' is missing from this FFmpeg build; install a GPL build of FFmpeg with libx264 (e.g. on Windows: winget install BtbN.FFmpeg.GPL)",
+        ));
+    }
+    Err(err)
+}
+
+async fn run_h264_transcode_with_fallback<F>(
+    output: &Path,
+    timeout: std::time::Duration,
+    build_args: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(H264Encoder) -> Vec<String>,
+{
+    let encoders = detect_available_h264_encoders().await?;
+    run_h264_transcode_candidates(encoders, build_args, |encoder, args| async move {
+        let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_ffmpeg_with_timeout(&args_refs, timeout).await?;
+        let non_empty = tokio::fs::metadata(output)
+            .await
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        if !non_empty {
+            anyhow::bail!(
+                "ffmpeg transcode with encoder '{}' produced empty output",
+                encoder.name()
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Normalizes a raw vendor recording slice into a browser-compatible H.264/AAC `+faststart` MP4.
 ///
-/// Uses `-c:v copy` when `ffprobe` confirms H.264, automatically falling back to `libx264`
-/// (`veryfast`, CRF `23`) if stream copy fails or the input uses another codec (e.g. HEVC).
+/// Uses `-c:v copy` when `ffprobe` confirms H.264, automatically falling back to an available
+/// H.264 encoder (`libx264`, `h264_mf`, or `libopenh264`) if stream copy fails or the input
+/// uses another codec (e.g. HEVC).
 pub async fn transcode_playback_mp4(
     input: &Path,
     output: &Path,
@@ -176,7 +395,7 @@ pub async fn transcode_playback_mp4(
         Ok(info) => info,
         Err(err) => {
             tracing::warn!(
-                "ffprobe failed for {:?} ({}); falling back to libx264 transcode",
+                "ffprobe failed for {:?} ({}); falling back to H.264 transcode",
                 input,
                 err
             );
@@ -210,28 +429,32 @@ pub async fn transcode_playback_mp4(
                 if non_empty {
                     return Ok(());
                 }
-                tracing::warn!("H.264 stream copy produced empty output; falling back to libx264");
+                tracing::warn!(
+                    "H.264 stream copy produced empty output; falling back to H.264 transcode"
+                );
             }
             Err(err) => {
                 tracing::warn!(
-                    "H.264 stream copy failed ({}); falling back to libx264",
+                    "H.264 stream copy failed ({}); falling back to H.264 transcode",
                     err
                 );
             }
         }
     }
 
-    let transcode_args = build_playback_ffmpeg_args(
-        input,
-        output,
-        input_format,
-        offset_secs,
-        duration_secs,
-        &probe,
-        true,
-    );
-    let transcode_refs: Vec<&str> = transcode_args.iter().map(String::as_str).collect();
-    run_ffmpeg_with_timeout(&transcode_refs, FFMPEG_TRANSCODE_TIMEOUT).await
+    run_h264_transcode_with_fallback(output, FFMPEG_TRANSCODE_TIMEOUT, |encoder| {
+        build_playback_ffmpeg_args_with_encoder(
+            input,
+            output,
+            input_format,
+            offset_secs,
+            duration_secs,
+            &probe,
+            true,
+            encoder,
+        )
+    })
+    .await
 }
 
 pub async fn run_ffmpeg_with_timeout(
@@ -360,17 +583,13 @@ pub async fn ffmpeg_trim_and_convert(
         fast_result.err()
     );
 
-    let mut fallback_args = common_prefix();
-    fallback_args.push("-c:v".into());
-    fallback_args.push("libx264".into());
-    fallback_args.push("-preset".into());
-    fallback_args.push("veryfast".into());
-    fallback_args.push("-crf".into());
-    fallback_args.push("23".into());
-    fallback_args.extend(common_suffix());
-
-    let fallback_args_ref: Vec<&str> = fallback_args.iter().map(String::as_str).collect();
-    run_ffmpeg(&fallback_args_ref).await
+    run_h264_transcode_with_fallback(output, FFMPEG_TRANSCODE_TIMEOUT, |encoder| {
+        let mut fallback_args = common_prefix();
+        fallback_args.extend(encoder.ffmpeg_args().iter().map(|s| (*s).to_string()));
+        fallback_args.extend(common_suffix());
+        fallback_args
+    })
+    .await
 }
 
 pub async fn get_video_duration(video_path: &Path) -> anyhow::Result<f64> {
@@ -566,5 +785,160 @@ mod tests {
         assert!(x264_args.windows(2).any(|w| w == ["-crf", "23"]));
         assert!(x264_args.iter().any(|a| a == "-an"));
         assert!(!x264_args.iter().any(|a| a == "aac"));
+    }
+
+    #[test]
+    fn parse_available_h264_encoders_prioritizes_gpl_and_ignores_legends_and_rgb() {
+        let output = "\
+Encoders:
+ V..... = Video
+ A..... = Audio
+ S..... = Subtitle
+ .F.... = Frame-level multithreading
+ ------
+ V....D libx264rgb           libx264 H.264 / AVC RGB (codec h264)
+ V....D libopenh264          OpenH264 H.264 / AVC (codec h264)
+ V....D h264_mf              H264 via MediaFoundation (codec h264)
+ V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC (codec h264)
+ V....D libx264              duplicate entry should be deduplicated
+";
+        assert_eq!(
+            parse_available_h264_encoders(output),
+            vec![
+                H264Encoder::Libx264,
+                H264Encoder::H264Mf,
+                H264Encoder::Libopenh264,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_available_h264_encoders_handles_lgpl_build_without_libx264() {
+        let output = "\
+ V..... = Video
+ ------
+ V....D libopenh264          OpenH264 H.264 / AVC (codec h264)
+ V....D h264_mf              H264 via MediaFoundation (codec h264)
+ V....D h264_qsv             H.264 Intel Quick Sync (codec h264)
+";
+        assert_eq!(
+            parse_available_h264_encoders(output),
+            vec![H264Encoder::H264Mf, H264Encoder::Libopenh264]
+        );
+    }
+
+    #[test]
+    fn parse_available_h264_encoders_returns_empty_when_none_available() {
+        let output = "\
+ V..... = Video
+ ------
+ V....D libvpx               libvpx VP8 (codec vp8)
+ A....D aac                  AAC (Advanced Audio Coding)
+";
+        assert!(parse_available_h264_encoders(output).is_empty());
+    }
+
+    #[test]
+    fn build_playback_ffmpeg_args_with_encoder_uses_encoder_specific_flags() {
+        let hevc_no_audio = MediaProbeInfo {
+            video_codec: Some("hevc".to_string()),
+            has_audio: false,
+        };
+
+        let mf_args = build_playback_ffmpeg_args_with_encoder(
+            Path::new("/tmp/seg.h265x"),
+            Path::new("/win/out.mp4.tmp"),
+            Some("hevc"),
+            0.0,
+            60.0,
+            &hevc_no_audio,
+            true,
+            H264Encoder::H264Mf,
+        );
+        assert!(mf_args.windows(2).any(|w| w == ["-c:v", "h264_mf"]));
+        assert!(mf_args.windows(2).any(|w| w == ["-b:v", "2M"]));
+        assert!(mf_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(!mf_args.iter().any(|a| a == "-preset" || a == "-crf"));
+
+        let openh264_args = build_playback_ffmpeg_args_with_encoder(
+            Path::new("/tmp/seg.h265x"),
+            Path::new("/win/out.mp4.tmp"),
+            Some("hevc"),
+            0.0,
+            60.0,
+            &hevc_no_audio,
+            true,
+            H264Encoder::Libopenh264,
+        );
+        assert!(openh264_args.windows(2).any(|w| w == ["-c:v", "libopenh264"]));
+        assert!(openh264_args.windows(2).any(|w| w == ["-b:v", "2M"]));
+        assert!(openh264_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(!openh264_args.iter().any(|a| a == "-preset" || a == "-crf"));
+    }
+
+    #[tokio::test]
+    async fn run_h264_transcode_candidates_falls_back_on_runtime_failure() {
+        let mut attempted = Vec::new();
+        let res = run_h264_transcode_candidates(
+            &[H264Encoder::H264Mf, H264Encoder::Libopenh264],
+            |encoder| vec![encoder.name().to_string()],
+            |encoder, _args| {
+                attempted.push(encoder);
+                async move {
+                    if encoder == H264Encoder::H264Mf {
+                        anyhow::bail!("MF init failed");
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await;
+
+        assert!(res.is_ok());
+        assert_eq!(
+            attempted,
+            vec![H264Encoder::H264Mf, H264Encoder::Libopenh264]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_h264_transcode_candidates_errors_actionably_when_empty_or_all_lgpl_fail() {
+        let empty_err = run_h264_transcode_candidates(
+            &[],
+            |encoder| vec![encoder.name().to_string()],
+            |_encoder, _args| async move { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(empty_err.to_string().contains("BtbN.FFmpeg.GPL"));
+
+        let lgpl_err = run_h264_transcode_candidates(
+            &[H264Encoder::H264Mf, H264Encoder::Libopenh264],
+            |encoder| vec![encoder.name().to_string()],
+            |encoder, _args| async move { anyhow::bail!("{} failed", encoder.name()) },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{lgpl_err:#}");
+        assert!(msg.contains("BtbN.FFmpeg.GPL"));
+        assert!(msg.contains("libopenh264 failed"));
+    }
+
+    #[tokio::test]
+    async fn run_h264_transcode_candidates_stops_on_timeout() {
+        let mut attempted = Vec::new();
+        let err = run_h264_transcode_candidates(
+            &[H264Encoder::H264Mf, H264Encoder::Libopenh264],
+            |encoder| vec![encoder.name().to_string()],
+            |encoder, _args| {
+                attempted.push(encoder);
+                async move { anyhow::bail!("ffmpeg timed out") }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(attempted, vec![H264Encoder::H264Mf]);
+        assert!(format!("{err:#}").contains("ffmpeg timed out"));
     }
 }
