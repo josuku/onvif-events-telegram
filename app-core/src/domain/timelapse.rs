@@ -1,6 +1,22 @@
 use crate::domain::config::TimelapseConfig;
 use chrono::{DateTime, Duration, LocalResult, NaiveTime, TimeZone, Timelike};
 
+pub const MIN_FRAME_HOLD_SECS: f64 = 0.05;
+pub const MAX_FRAME_HOLD_SECS: f64 = 2.0;
+
+/// Computes per-frame hold duration in seconds, clamped to `[0.05, 2.0]`,
+/// for a camera's target segment duration and captured frame count.
+pub fn frame_hold_duration_secs(target_duration_secs: u64, frame_count: usize) -> f64 {
+    if frame_count == 0 {
+        return 0.0;
+    }
+    let clamped_target = target_duration_secs.clamp(
+        TimelapseConfig::MIN_TARGET_DURATION_SECONDS,
+        TimelapseConfig::MAX_TARGET_DURATION_SECONDS,
+    ) as f64;
+    (clamped_target / frame_count as f64).clamp(MIN_FRAME_HOLD_SECS, MAX_FRAME_HOLD_SECS)
+}
+
 /// Computes the next local clock-aligned capture timestamp strictly after `now`.
 pub fn next_aligned_capture_slot<Tz: TimeZone>(
     now: DateTime<Tz>,
@@ -121,5 +137,17 @@ mod tests {
             next_aligned_capture_slot(fixed_dt(2026, 12, 7, 10, 1, 0), 500),
             fixed_dt(2026, 12, 7, 12, 0, 0)
         );
+    }
+
+    #[test]
+    fn frame_hold_duration_secs_clamps_within_bounds_and_handles_zero() {
+        assert_eq!(frame_hold_duration_secs(10, 0), 0.0);
+        assert!((frame_hold_duration_secs(10, 1) - 2.0).abs() < 1e-9);
+        assert!((frame_hold_duration_secs(10, 5) - 2.0).abs() < 1e-9);
+        assert!((frame_hold_duration_secs(10, 20) - 0.5).abs() < 1e-9);
+        assert!((frame_hold_duration_secs(10, 500) - 0.05).abs() < 1e-9);
+        assert!((frame_hold_duration_secs(60, 10) - 2.0).abs() < 1e-9);
+        assert!((frame_hold_duration_secs(3, 10) - 0.3).abs() < 1e-9);
+        assert!((frame_hold_duration_secs(0, 10) - 0.3).abs() < 1e-9);
     }
 }

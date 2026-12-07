@@ -1136,42 +1136,106 @@ impl DbStore {
                  FROM daily_reports
                  WHERE report_date = ?1",
                 rusqlite::params![report_date],
-                |row| {
-                    let report_date: String = row.get(0)?;
-                    let sent_at_raw: Option<String> = row.get(1)?;
-                    let report_sent_at = match sent_at_raw {
-                        Some(raw) => Some(
-                            DateTime::parse_from_rfc3339(&raw)
-                                .map(|dt| dt.with_timezone(&Utc))
-                                .map_err(|e| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        1,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(e),
-                                    )
-                                })?,
-                        ),
-                        None => None,
-                    };
-                    let timelapse_video_path: Option<String> = row.get(2)?;
-                    let camera_count: i64 = row.get(3)?;
-                    let frame_count: i64 = row.get(4)?;
-                    let duration_secs: f64 = row.get(5)?;
-                    let file_size_bytes: i64 = row.get(6)?;
-                    Ok(DailyReportRecord {
-                        report_date,
-                        report_sent_at,
-                        timelapse_video_path,
-                        camera_count: camera_count.max(0) as u32,
-                        frame_count: frame_count.max(0) as u32,
-                        duration_secs,
-                        file_size_bytes: file_size_bytes.max(0) as u64,
-                    })
-                },
+                map_daily_report_row,
             )
             .optional()?;
         Ok(record)
     }
+
+    pub fn upsert_daily_timelapse_metadata(
+        &self,
+        report_date: &str,
+        video_path: &str,
+        camera_count: u32,
+        frame_count: u32,
+        duration_secs: f64,
+        file_size_bytes: u64,
+    ) -> anyhow::Result<()> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "INSERT INTO daily_reports (report_date, timelapse_video_path, camera_count, frame_count, duration_secs, file_size_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(report_date) DO UPDATE SET
+                 timelapse_video_path = excluded.timelapse_video_path,
+                 camera_count = excluded.camera_count,
+                 frame_count = excluded.frame_count,
+                 duration_secs = excluded.duration_secs,
+                 file_size_bytes = excluded.file_size_bytes",
+            rusqlite::params![
+                report_date,
+                video_path,
+                camera_count as i64,
+                frame_count as i64,
+                duration_secs,
+                file_size_bytes as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_daily_timelapse_metadata(&self, report_date: &str) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        let updated = connection.execute(
+            "UPDATE daily_reports
+             SET timelapse_video_path = NULL,
+                 camera_count = 0,
+                 frame_count = 0,
+                 duration_secs = 0.0,
+                 file_size_bytes = 0
+             WHERE report_date = ?1",
+            rusqlite::params![report_date],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn list_daily_timelapses(&self) -> anyhow::Result<Vec<DailyReportRecord>> {
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(
+            "SELECT report_date, report_sent_at, timelapse_video_path, camera_count, frame_count, duration_secs, file_size_bytes
+             FROM daily_reports
+             WHERE timelapse_video_path IS NOT NULL
+             ORDER BY report_date DESC",
+        )?;
+        let rows = stmt.query_map([], map_daily_report_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+}
+
+fn map_daily_report_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyReportRecord> {
+    let report_date: String = row.get(0)?;
+    let sent_at_raw: Option<String> = row.get(1)?;
+    let report_sent_at = match sent_at_raw {
+        Some(raw) => Some(
+            DateTime::parse_from_rfc3339(&raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    let timelapse_video_path: Option<String> = row.get(2)?;
+    let camera_count: i64 = row.get(3)?;
+    let frame_count: i64 = row.get(4)?;
+    let duration_secs: f64 = row.get(5)?;
+    let file_size_bytes: i64 = row.get(6)?;
+    Ok(DailyReportRecord {
+        report_date,
+        report_sent_at,
+        timelapse_video_path,
+        camera_count: camera_count.max(0) as u32,
+        frame_count: frame_count.max(0) as u32,
+        duration_secs,
+        file_size_bytes: file_size_bytes.max(0) as u64,
+    })
 }
 
 fn map_cleanup_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventCleanupTarget> {
@@ -1919,5 +1983,67 @@ mod tests {
         assert_eq!(rec.camera_count, 2);
         assert_eq!(rec.frame_count, 48);
         assert_eq!(rec.file_size_bytes, 12345);
+    }
+
+    #[test]
+    fn test_db_store_daily_timelapse_metadata_upsert_list_and_clear_preserves_sent_at() {
+        let store = DbStore::new_in_memory().unwrap();
+        let sent_at = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 2).unwrap();
+        store.mark_daily_report_sent("2026-12-06", sent_at).unwrap();
+
+        // Upsert on already-sent row preserves report_sent_at
+        store
+            .upsert_daily_timelapse_metadata(
+                "2026-12-06",
+                "/data/timelapse/videos/2026-12-06.mp4",
+                3,
+                144,
+                30.5,
+                2_500_000,
+            )
+            .unwrap();
+        let rec06 = store.get_daily_report_record("2026-12-06").unwrap().unwrap();
+        assert_eq!(rec06.report_sent_at, Some(sent_at));
+        assert_eq!(
+            rec06.timelapse_video_path.as_deref(),
+            Some("/data/timelapse/videos/2026-12-06.mp4")
+        );
+        assert_eq!(rec06.camera_count, 3);
+        assert_eq!(rec06.frame_count, 144);
+        assert!((rec06.duration_secs - 30.5).abs() < 1e-6);
+        assert_eq!(rec06.file_size_bytes, 2_500_000);
+
+        // Upsert on unsent row (e.g. today's on-demand build) leaves report_sent_at = None
+        store
+            .upsert_daily_timelapse_metadata(
+                "2026-12-07",
+                "/data/timelapse/videos/2026-12-07.mp4",
+                2,
+                20,
+                10.0,
+                900_000,
+            )
+            .unwrap();
+        assert!(!store.is_daily_report_sent("2026-12-07").unwrap());
+
+        // List returns newest first
+        let list = store.list_daily_timelapses().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].report_date, "2026-12-07");
+        assert_eq!(list[1].report_date, "2026-12-06");
+
+        // Clearing metadata removes video info while preserving report_sent_at
+        assert!(store.clear_daily_timelapse_metadata("2026-12-06").unwrap());
+        let cleared = store.get_daily_report_record("2026-12-06").unwrap().unwrap();
+        assert_eq!(cleared.report_sent_at, Some(sent_at));
+        assert_eq!(cleared.timelapse_video_path, None);
+        assert_eq!(cleared.camera_count, 0);
+        assert_eq!(cleared.frame_count, 0);
+        assert_eq!(cleared.file_size_bytes, 0);
+        assert!(store.is_daily_report_sent("2026-12-06").unwrap());
+
+        let list_after = store.list_daily_timelapses().unwrap();
+        assert_eq!(list_after.len(), 1);
+        assert_eq!(list_after[0].report_date, "2026-12-07");
     }
 }

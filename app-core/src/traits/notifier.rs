@@ -29,6 +29,7 @@ pub trait Notifier: Send + Sync {
         video_path: &str,
         chat_id: ChatId,
         message_id: Option<MessageId>,
+        caption: Option<&str>,
     ) -> anyhow::Result<()>;
 
     async fn send_text_message_with_buttons(

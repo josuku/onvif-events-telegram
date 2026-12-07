@@ -26,4 +26,7 @@ pub use stream_manager::{
     FfmpegFrameSourceFactory, FrameSource, FrameSourceFactory, StreamKey, StreamManager,
     StreamQuality, StreamStatusEvent, StreamStatusState, StreamSubscription,
 };
-pub use timelapse_service::{TimelapseCaptureSummary, TimelapseService};
+pub use timelapse_service::{
+    FfmpegTimelapseEncoder, TimelapseCaptureSummary, TimelapseEncoder, TimelapseRetentionResult,
+    TimelapseService,
+};

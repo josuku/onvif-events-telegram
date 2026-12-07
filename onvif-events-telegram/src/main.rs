@@ -76,9 +76,10 @@ async fn main() {
         media_service.clone(),
         &config.timelapse.dir,
     ));
-    let daily_report_service = Arc::new(app_services::DailyReportService::new(
+    let daily_report_service = Arc::new(app_services::DailyReportService::with_timelapse(
         repository.clone(),
         notifier.clone(),
+        timelapse_service.clone(),
     ));
 
     let app_command_processor: Arc<dyn CommandProcessor> = Arc::new(AppCommandProcessor::new(
@@ -87,6 +88,7 @@ async fn main() {
         camera_service.clone(),
         media_service.clone(),
         config_service.clone(),
+        timelapse_service.clone(),
     ));
 
     let telegram_bot = Arc::new(TelegramBot::new(
@@ -116,7 +118,8 @@ async fn main() {
         _ = start_event_retention_worker(event_service, repository.clone()) => (),
         _ = start_polling(daily_report_service, repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
         _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector, media_service.clone()) => (),
-        _ = start_timelapse_capture_loop(timelapse_service, repository.clone()) => (),
+        _ = start_timelapse_capture_loop(timelapse_service.clone(), repository.clone()) => (),
+        _ = start_timelapse_retention_worker(timelapse_service, repository.clone()) => (),
         _ = renew_subscriptions(repository.clone()) => (),
         _ = shutdown_signal() => {
             close_subscriptions(repository).await;
@@ -224,6 +227,24 @@ async fn start_timelapse_capture_loop(
                 info!("Timelapse config changed; recalculating next capture slot");
             }
         }
+    }
+}
+
+const TIMELAPSE_RETENTION_INTERVAL_SECS: u64 = 3600;
+
+async fn start_timelapse_retention_worker(
+    timelapse_service: Arc<app_services::TimelapseService>,
+    repository: Arc<MemoryRepository>,
+) {
+    loop {
+        let retention_days = repository.get_config().await.timelapse.retention_days;
+        if let Err(err) = timelapse_service.enforce_retention(retention_days).await {
+            error!("Timelapse retention cleanup failed: {}", err);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_secs(
+            TIMELAPSE_RETENTION_INTERVAL_SECS,
+        ))
+        .await;
     }
 }
 
