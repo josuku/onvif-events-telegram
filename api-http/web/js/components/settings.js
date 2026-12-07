@@ -63,7 +63,8 @@ export class SettingsComponent {
 
     this.timelapseIntervalInput?.addEventListener('input', () => {
       this.timelapseIntervalInput.setAttribute('aria-invalid', 'false');
-      this.syncIntervalPresets(Number(this.timelapseIntervalInput.value));
+      const rawInterval = this.timelapseIntervalInput.value.trim();
+      this.syncIntervalPresets(rawInterval === '' ? Number.NaN : Number(rawInterval));
     });
     this.timelapseTargetDurationInput?.addEventListener('input', () => {
       this.timelapseTargetDurationInput.setAttribute('aria-invalid', 'false');
@@ -155,9 +156,9 @@ export class SettingsComponent {
       const timelapseValidation = validateTimelapseSettings({
         enable: Boolean(this.timelapseEnableSwitch?.checked),
         send_in_daily_report: Boolean(this.timelapseSendSwitch?.checked),
-        interval_minutes: Number(this.timelapseIntervalInput?.value ?? 30),
-        target_duration_per_camera_seconds: Number(this.timelapseTargetDurationInput?.value ?? 10),
-        retention_days: Number(this.timelapseRetentionInput?.value ?? 7),
+        interval_minutes: this.timelapseIntervalInput?.value ?? 30,
+        target_duration_per_camera_seconds: this.timelapseTargetDurationInput?.value ?? 10,
+        retention_days: this.timelapseRetentionInput?.value ?? 7,
       });
 
       if (!timelapseValidation.valid) {

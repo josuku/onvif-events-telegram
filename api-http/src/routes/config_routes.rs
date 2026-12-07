@@ -291,13 +291,7 @@ pub async fn update_timelapse_config(
 ) -> Result<Json<GenericMessageResponse>, (StatusCode, Json<GenericMessageResponse>)> {
     state
         .config_service
-        .set_timelapse_config(
-            req.enable,
-            req.send_in_daily_report,
-            req.interval_minutes,
-            req.target_duration_per_camera_seconds,
-            req.retention_days,
-        )
+        .set_timelapse_config(req.into())
         .await
         .map_err(|e| {
             (

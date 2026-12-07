@@ -1,6 +1,6 @@
 use anyhow::Result;
 use app_core::domain::{
-    config::{BotConfig, CleanupMode, TimelapseConfig},
+    config::{BotConfig, CleanupMode, TimelapseConfig, TimelapseConfigUpdate},
     object::ObjectClass,
 };
 use repository::memory_repository::MemoryRepository;
@@ -114,28 +114,10 @@ impl ConfigService {
 
     pub async fn set_timelapse_config(
         &self,
-        enable: Option<bool>,
-        send_in_daily_report: Option<bool>,
-        interval_minutes: Option<u64>,
-        target_duration_per_camera_seconds: Option<u64>,
-        retention_days: Option<u64>,
+        update: TimelapseConfigUpdate,
     ) -> Result<TimelapseConfig> {
         let mut updated = self.repository.get_config().await.timelapse;
-        if let Some(v) = enable {
-            updated.enable = v;
-        }
-        if let Some(v) = send_in_daily_report {
-            updated.send_in_daily_report = v;
-        }
-        if let Some(v) = interval_minutes {
-            updated.interval_minutes = v;
-        }
-        if let Some(v) = target_duration_per_camera_seconds {
-            updated.target_duration_per_camera_seconds = v;
-        }
-        if let Some(v) = retention_days {
-            updated.retention_days = v;
-        }
+        updated.apply_update(&update);
         updated.validate()?;
         info!(
             "Updating timelapse config: enable={} send_in_daily_report={} interval_minutes={} target_duration_secs={} retention_days={}",
@@ -186,26 +168,39 @@ mod tests {
         // Reject out-of-range interval (< 5 or > 180)
         assert!(
             service
-                .set_timelapse_config(Some(true), None, Some(4), None, None)
+                .set_timelapse_config(TimelapseConfigUpdate {
+                    enable: Some(true),
+                    interval_minutes: Some(4),
+                    ..Default::default()
+                })
                 .await
                 .is_err()
         );
         assert!(
             service
-                .set_timelapse_config(None, None, Some(181), None, None)
+                .set_timelapse_config(TimelapseConfigUpdate {
+                    interval_minutes: Some(181),
+                    ..Default::default()
+                })
                 .await
                 .is_err()
         );
         // Reject out-of-range target duration (< 3 or > 60)
         assert!(
             service
-                .set_timelapse_config(None, None, None, Some(2), None)
+                .set_timelapse_config(TimelapseConfigUpdate {
+                    target_duration_per_camera_seconds: Some(2),
+                    ..Default::default()
+                })
                 .await
                 .is_err()
         );
         assert!(
             service
-                .set_timelapse_config(None, None, None, Some(61), None)
+                .set_timelapse_config(TimelapseConfigUpdate {
+                    target_duration_per_camera_seconds: Some(61),
+                    ..Default::default()
+                })
                 .await
                 .is_err()
         );
@@ -214,7 +209,13 @@ mod tests {
         assert!(!service.get_config().await.timelapse.enable);
 
         let updated = service
-            .set_timelapse_config(Some(true), Some(false), Some(15), Some(20), Some(0))
+            .set_timelapse_config(TimelapseConfigUpdate {
+                enable: Some(true),
+                send_in_daily_report: Some(false),
+                interval_minutes: Some(15),
+                target_duration_per_camera_seconds: Some(20),
+                retention_days: Some(0),
+            })
             .await
             .unwrap();
         assert_eq!(

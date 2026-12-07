@@ -1,4 +1,7 @@
-use crate::{CameraId, ChatId, MessageId, domain::object::ObjectClass};
+use crate::{
+    CameraId, ChatId, MessageId,
+    domain::{config::TimelapseConfigUpdate, object::ObjectClass},
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use thiserror::Error;
@@ -129,11 +132,7 @@ pub trait CommandProcessor: Send + Sync {
     async fn config_timelapse_cmd(
         &self,
         chat_id: ChatId,
-        enable: Option<bool>,
-        send_in_daily_report: Option<bool>,
-        interval_minutes: Option<u64>,
-        target_duration_secs: Option<u64>,
-        retention_days: Option<u64>,
+        update: TimelapseConfigUpdate,
     ) -> anyhow::Result<()>;
     async fn set_camera_timelapse_cmd(
         &self,

@@ -1333,36 +1333,41 @@ CURRENT CONFIG
 
     async fn timelapse_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()> {
         let cfg = self.config_service.get_config().await.timelapse;
-        let cameras = self.camera_service.get_cameras().await;
-        let next_slot = if cfg.enable {
-            let now = chrono::Local::now();
-            app_core::domain::timelapse::next_aligned_capture_slot(now, cfg.interval_minutes)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        } else {
-            "disabled".to_string()
-        };
+        let status = self.timelapse_service.get_today_status().await?;
+        let next_slot = status
+            .next_capture_at
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "disabled".to_string());
 
-        let camera_lines: Vec<String> = if cameras.is_empty() {
+        let camera_lines: Vec<String> = if status.cameras.is_empty() {
             vec!["  (no cameras registered)".to_string()]
         } else {
-            cameras
+            status
+                .cameras
                 .iter()
                 .map(|c| {
                     let state = if c.timelapse_enabled { "on" } else { "off" };
-                    format!("  • {} ({}): {}", c.id, c.name, state)
+                    format!(
+                        "  • {} ({}): {} ({} frames today)",
+                        c.camera_id, c.camera_name, state, c.frame_count
+                    )
                 })
                 .collect()
         };
 
         let msg = format!(
-            "🎞️ DAILY TIMELAPSE STATUS\n• Enabled: {}\n• Send in Daily Report: {}\n• Interval: {} min (next slot: {})\n• Target duration: {}s per camera\n• Retention: {} days\n• Cameras:\n{}\n\nCommands:\n/timelapse enable <true|false>\n/timelapse send <true|false>\n/timelapse interval <5-180>\n/timelapse duration <3-60>\n/timelapse retention <days>\n/timelapse camera <id> <true|false>\n/timelapse generate [YYYY-MM-DD]",
-            cfg.enable,
+            "🎞️ DAILY TIMELAPSE STATUS\n• Enabled: {}\n• Send in Daily Report: {}\n• Interval: {} min (next slot: {})\n• Target duration: {}s per camera\n• Retention: {} days\n• Today's frames: {}\n• Cameras:\n{}\n\nCommands:\n/timelapse enable <true|false>\n/timelapse send <true|false>\n/timelapse interval <5-180>\n/timelapse duration <3-60>\n/timelapse retention <days>\n/timelapse camera <id> <true|false>\n/timelapse generate [YYYY-MM-DD]",
+            status.enabled,
             cfg.send_in_daily_report,
-            cfg.interval_minutes,
+            status.interval_minutes,
             next_slot,
             cfg.target_duration_per_camera_seconds,
             cfg.retention_days,
+            status.total_frames,
             camera_lines.join("\n"),
         );
         self.notifier.send_text_message(msg, vec![chat_id]).await;
@@ -1372,23 +1377,9 @@ CURRENT CONFIG
     async fn config_timelapse_cmd(
         &self,
         chat_id: ChatId,
-        enable: Option<bool>,
-        send_in_daily_report: Option<bool>,
-        interval_minutes: Option<u64>,
-        target_duration_secs: Option<u64>,
-        retention_days: Option<u64>,
+        update: app_core::domain::config::TimelapseConfigUpdate,
     ) -> anyhow::Result<()> {
-        match self
-            .config_service
-            .set_timelapse_config(
-                enable,
-                send_in_daily_report,
-                interval_minutes,
-                target_duration_secs,
-                retention_days,
-            )
-            .await
-        {
+        match self.config_service.set_timelapse_config(update).await {
             Ok(updated) => {
                 self.send_success(
                     &format!(
@@ -1441,7 +1432,7 @@ CURRENT CONFIG
         date: Option<String>,
     ) -> anyhow::Result<()> {
         let target_date = match date {
-            Some(ref raw) => match NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+            Some(ref raw) => match app_core::domain::timelapse::parse_timelapse_date(raw) {
                 Ok(parsed) => parsed,
                 Err(_) => {
                     self.send_error("Invalid date format. Use YYYY-MM-DD.", chat_id)
@@ -1762,6 +1753,103 @@ mod tests {
         assert_eq!(videos.len(), 1);
         assert!(videos[0].1.as_deref().unwrap().contains("2026-12-06"));
         assert!(temp_dir.join("videos/2026-12-06.mp4").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn timelapse_status_cmd_reports_today_status_and_frame_counts() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_cmd_tl_status_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 300,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+                timelapse: TimelapseConfig {
+                    enable: true,
+                    interval_minutes: 30,
+                    ..Default::default()
+                },
+            },
+            store,
+        ));
+        repo.add_camera(CameraData {
+            id: 1,
+            name: "Front".to_string(),
+            address: "uuid:1".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Api,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            timelapse_enabled: true,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                event_subscription_failures: 0,
+                api_snapshot_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let today_str = Local::now().format("%Y-%m-%d").to_string();
+        let snap_dir = temp_dir.join("snapshots").join(&today_str).join("1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("080000.jpg"), b"jpg1").unwrap();
+        std::fs::write(snap_dir.join("083000.jpg"), b"jpg2").unwrap();
+
+        let notifier = Arc::new(MockNotifier::default());
+        let camera_service = Arc::new(CameraService::new(repo.clone()));
+        let media_service = Arc::new(MediaService::new(
+            repo.clone(),
+            Arc::new(Mutex::new(DummyDetector)),
+        ));
+        let config_service = Arc::new(ConfigService::new(repo.clone()));
+        let timelapse_service = Arc::new(TimelapseService::with_encoder(
+            repo.clone(),
+            media_service.clone(),
+            &temp_dir,
+            Arc::new(MockEncoder),
+        ));
+
+        let processor = AppCommandProcessor::new(
+            repo,
+            notifier.clone(),
+            camera_service,
+            media_service,
+            config_service,
+            timelapse_service,
+        );
+
+        processor.timelapse_status_cmd(100).await.unwrap();
+        let texts = notifier.texts.lock().await;
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("Enabled: true"));
+        assert!(texts[0].contains("Interval: 30 min (next slot:"));
+        assert!(!texts[0].contains("next slot: disabled"));
+        assert!(texts[0].contains("1 (Front): on (2 frames today)"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

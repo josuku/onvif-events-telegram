@@ -259,11 +259,40 @@ pub struct TimelapseConfig {
     pub retention_days: u64,
 }
 
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TimelapseConfigUpdate {
+    pub enable: Option<bool>,
+    pub send_in_daily_report: Option<bool>,
+    pub interval_minutes: Option<u64>,
+    pub target_duration_per_camera_seconds: Option<u64>,
+    pub retention_days: Option<u64>,
+}
+
 impl TimelapseConfig {
     pub const MIN_INTERVAL_MINUTES: u64 = 5;
     pub const MAX_INTERVAL_MINUTES: u64 = 180;
     pub const MIN_TARGET_DURATION_SECONDS: u64 = 3;
     pub const MAX_TARGET_DURATION_SECONDS: u64 = 60;
+
+    /// Applies any populated fields from `update` onto this config.
+    pub fn apply_update(&mut self, update: &TimelapseConfigUpdate) {
+        if let Some(v) = update.enable {
+            self.enable = v;
+        }
+        if let Some(v) = update.send_in_daily_report {
+            self.send_in_daily_report = v;
+        }
+        if let Some(v) = update.interval_minutes {
+            self.interval_minutes = v;
+        }
+        if let Some(v) = update.target_duration_per_camera_seconds {
+            self.target_duration_per_camera_seconds = v;
+        }
+        if let Some(v) = update.retention_days {
+            self.retention_days = v;
+        }
+    }
 
     /// Validates runtime bounds for capture interval (`5..=180` min) and per-camera duration (`3..=60` s).
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -779,5 +808,26 @@ mod tests {
             ..Default::default()
         };
         assert!(high_duration.validate().is_err());
+    }
+
+    #[test]
+    fn test_timelapse_config_apply_update_applies_partial_overrides() {
+        let mut cfg = TimelapseConfig::default();
+        cfg.apply_update(&TimelapseConfigUpdate {
+            enable: Some(true),
+            interval_minutes: Some(15),
+            retention_days: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            cfg,
+            TimelapseConfig {
+                enable: true,
+                send_in_daily_report: true,
+                interval_minutes: 15,
+                target_duration_per_camera_seconds: 10,
+                retention_days: 0,
+            }
+        );
     }
 }
