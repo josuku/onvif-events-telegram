@@ -4,6 +4,7 @@ import { DetectorComponent } from './components/detector.js';
 import { EventsComponent } from './components/events.js';
 import { RecordingsComponent } from './components/recordings.js';
 import { SettingsComponent } from './components/settings.js';
+import { TimelapsesComponent } from './components/timelapses.js';
 
 export class App {
   constructor() {
@@ -16,6 +17,7 @@ export class App {
     this.eventsComp = new EventsComponent(this);
     this.detectorComp = new DetectorComponent(this);
     this.recordingsComp = new RecordingsComponent(this);
+    this.timelapsesComp = new TimelapsesComponent(this);
     this.settingsComp = new SettingsComponent(this);
 
     this.initTheme();
@@ -23,6 +25,7 @@ export class App {
     this.initLifecycle();
     this.initAuth();
     this.initConfirmation();
+    this.initDialogLightDismissFallback();
 
     // Boot
     this.start();
@@ -65,7 +68,7 @@ export class App {
 
   handleHashChange() {
     const hash = window.location.hash.replace('#', '');
-    if (!hash || !['cameras', 'events', 'detector', 'recordings', 'settings'].includes(hash)) {
+    if (!hash || !['cameras', 'events', 'detector', 'recordings', 'timelapses', 'settings'].includes(hash)) {
       return;
     }
     if (this.suppressHashTarget === hash) {
@@ -86,6 +89,7 @@ export class App {
     window.addEventListener('beforeunload', () => {
       this.camerasComp.handleBeforeUnload();
       this.recordingsComp.handleTabLeave();
+      this.timelapsesComp.handleTabLeave();
     });
   }
 
@@ -105,6 +109,9 @@ export class App {
     }
     if (previousTab === 'recordings' && tabId !== 'recordings') {
       this.recordingsComp.handleTabLeave();
+    }
+    if (previousTab === 'timelapses' && tabId !== 'timelapses') {
+      this.timelapsesComp.handleTabLeave();
     }
 
     // Update tab buttons
@@ -133,6 +140,8 @@ export class App {
       this.detectorComp.load();
     } else if (tabId === 'recordings') {
       this.recordingsComp.load(this.camerasComp.cameras);
+    } else if (tabId === 'timelapses') {
+      this.timelapsesComp.load();
     } else if (tabId === 'settings') {
       this.settingsComp.load();
     }
@@ -157,6 +166,7 @@ export class App {
     window.addEventListener('auth:required', () => {
       this.camerasComp.stopAllLive();
       this.recordingsComp.handleAuthReset();
+      this.timelapsesComp.handleAuthReset();
       loginError.classList.add('hidden');
       loginDialog.showModal();
     });
@@ -182,10 +192,33 @@ export class App {
 
     logoutBtn?.addEventListener('click', async () => {
       this.camerasComp.stopAllLive();
+      this.timelapsesComp.handleAuthReset();
       await api.logout();
       this.showToast('Logged out successfully', 'info');
       loginDialog.showModal();
     });
+  }
+
+  initDialogLightDismissFallback() {
+    if (typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) {
+      return;
+    }
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = outside(e, dialog);
+      });
+      dialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && outside(e, dialog)) {
+          dialog.close();
+        }
+        pressedOutside = false;
+      });
+    }
   }
 
   // --- Confirmation Dialog ---
@@ -194,9 +227,13 @@ export class App {
     const okBtn = document.getElementById('confirm-ok-btn');
     const cancelBtn = document.getElementById('confirm-cancel-btn');
 
+    dialog?.addEventListener('close', () => {
+      dialog.returnValue = '';
+      this.confirmCallback = null;
+    });
+
     cancelBtn?.addEventListener('click', () => {
       dialog.close();
-      this.confirmCallback = null;
     });
 
     okBtn?.addEventListener('click', () => {

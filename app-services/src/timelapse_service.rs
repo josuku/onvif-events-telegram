@@ -1,8 +1,15 @@
 use crate::media_service::MediaService;
-use api_camera::{TimelapseCameraInput, TimelapseEncodeResult, TimelapseFrameInput};
-use app_core::{ChatId, domain::daily_report::DailyReportRecord, traits::notifier::Notifier};
+pub use api_camera::{TimelapseCameraInput, TimelapseEncodeResult, TimelapseFrameInput};
+use app_core::{
+    ChatId,
+    domain::{
+        daily_report::DailyReportRecord,
+        timelapse::{TimelapseCameraProgress, TimelapseTodayStatus, next_aligned_capture_slot},
+    },
+    traits::notifier::Notifier,
+};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use repository::memory_repository::MemoryRepository;
 use std::{
     collections::HashMap,
@@ -315,16 +322,21 @@ impl TimelapseService {
     }
 
     pub async fn delete_timelapse_video(&self, date_str: &str) -> anyhow::Result<bool> {
+        let date_lock = self.lock_for_date(date_str).await;
+        let _guard = date_lock.lock().await;
+
         let db = self.repository.db_store();
         let existing_path = db
             .get_daily_report_record(date_str)?
             .and_then(|r| r.timelapse_video_path)
             .map(PathBuf::from);
+        let had_db_video = existing_path.is_some();
 
+        let mut removed_file = false;
         let default_path = self.video_path_for_date(date_str);
         for path in existing_path.into_iter().chain(std::iter::once(default_path)) {
             match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
+                Ok(()) => removed_file = true,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     warn!("Failed deleting timelapse video {:?}: {}", path, err);
@@ -332,7 +344,76 @@ impl TimelapseService {
             }
         }
 
-        db.clear_daily_timelapse_metadata(date_str)
+        db.clear_daily_timelapse_metadata(date_str)?;
+        Ok(had_db_video || removed_file)
+    }
+
+    pub fn list_timelapses(&self) -> anyhow::Result<Vec<DailyReportRecord>> {
+        self.repository.db_store().list_daily_timelapses()
+    }
+
+    pub async fn get_today_status(&self) -> anyhow::Result<TimelapseTodayStatus> {
+        self.get_today_status_at(Local::now()).await
+    }
+
+    pub async fn get_today_status_at(
+        &self,
+        local_now: DateTime<Local>,
+    ) -> anyhow::Result<TimelapseTodayStatus> {
+        let config = self.repository.get_config().await.timelapse;
+        let cameras = self.repository.get_sorted_cameras().await;
+        let date_str = local_now.format("%Y-%m-%d").to_string();
+        let date_snap_dir = self.snapshot_dir_for_date(&date_str);
+
+        let next_capture_at = if config.enable {
+            Some(
+                next_aligned_capture_slot(local_now, config.interval_minutes)
+                    .with_timezone(&Utc),
+            )
+        } else {
+            None
+        };
+
+        let mut progress = Vec::with_capacity(cameras.len());
+        let mut total_frames: u32 = 0;
+        for cam in cameras {
+            let cam_dir = date_snap_dir.join(cam.id.to_string());
+            let frame_count = list_sorted_jpeg_files(&cam_dir).await?.len() as u32;
+            total_frames = total_frames.saturating_add(frame_count);
+            progress.push(TimelapseCameraProgress {
+                camera_id: cam.id,
+                camera_name: cam.name,
+                timelapse_enabled: cam.timelapse_enabled,
+                frame_count,
+            });
+        }
+
+        Ok(TimelapseTodayStatus {
+            date: date_str,
+            enabled: config.enable,
+            interval_minutes: config.interval_minutes,
+            next_capture_at,
+            total_frames,
+            cameras: progress,
+        })
+    }
+
+    pub async fn get_timelapse_video_path(&self, date_str: &str) -> anyhow::Result<Option<PathBuf>> {
+        let Some(record) = self.repository.db_store().get_daily_report_record(date_str)? else {
+            return Ok(None);
+        };
+        let Some(path_str) = record.timelapse_video_path else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(path_str);
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            return Ok(Some(path));
+        }
+        let fallback_path = self.video_path_for_date(date_str);
+        if fallback_path != path && tokio::fs::try_exists(&fallback_path).await.unwrap_or(false) {
+            return Ok(Some(fallback_path));
+        }
+        Ok(None)
     }
 
     /// Splits a generated timelapse MP4 if it exceeds Telegram's 49 MB ceiling,
@@ -500,10 +581,7 @@ impl TimelapseService {
     }
 }
 
-async fn collect_chronological_frames(
-    cam_dir: &Path,
-    date_str: &str,
-) -> anyhow::Result<Vec<TimelapseFrameInput>> {
+async fn list_sorted_jpeg_files(cam_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !tokio::fs::try_exists(cam_dir).await.unwrap_or(false) {
         return Ok(Vec::new());
     }
@@ -526,6 +604,14 @@ async fn collect_chronological_frames(
     }
 
     files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(files)
+}
+
+async fn collect_chronological_frames(
+    cam_dir: &Path,
+    date_str: &str,
+) -> anyhow::Result<Vec<TimelapseFrameInput>> {
+    let files = list_sorted_jpeg_files(cam_dir).await?;
 
     let frames = files
         .into_iter()
@@ -1111,6 +1197,88 @@ mod tests {
         assert!(store.is_daily_report_sent("2026-12-01").unwrap());
         let rec = store.get_daily_report_record("2026-12-01").unwrap().unwrap();
         assert_eq!(rec.timelapse_video_path, None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn today_status_list_video_lookup_and_delete_behave_accurately() {
+        let temp_dir = unique_test_dir("oet_tl_status_list");
+        let (store, repo, _encoder, service) = make_service_with_mock_encoder(&temp_dir, 0).await;
+        let dummy = Arc::new(MockOnvifCamera::new(Ok(vec![]), Ok(vec![])));
+        repo.add_camera(make_camera(2, "Backyard", false, dummy.clone()))
+            .await
+            .unwrap();
+        repo.add_camera(make_camera(1, "Porch", true, dummy))
+            .await
+            .unwrap();
+
+        let now = Local.with_ymd_and_hms(2026, 12, 7, 14, 12, 0).unwrap();
+        let cam1_dir = temp_dir.join("snapshots/2026-12-07/1");
+        let cam2_dir = temp_dir.join("snapshots/2026-12-07/2");
+        std::fs::create_dir_all(&cam1_dir).unwrap();
+        std::fs::create_dir_all(&cam2_dir).unwrap();
+        std::fs::write(cam1_dir.join("090000.jpg"), b"jpg1").unwrap();
+        std::fs::write(cam1_dir.join("093000.jpeg"), b"jpg2").unwrap();
+        std::fs::write(cam1_dir.join("ignore.txt"), b"txt").unwrap();
+        std::fs::write(cam2_dir.join("100000.jpg"), b"jpg3").unwrap();
+
+        let status = service.get_today_status_at(now).await.unwrap();
+        assert_eq!(status.date, "2026-12-07");
+        assert!(status.enabled);
+        assert_eq!(status.interval_minutes, 30);
+        assert_eq!(
+            status.next_capture_at,
+            Some(
+                Local
+                    .with_ymd_and_hms(2026, 12, 7, 14, 30, 0)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
+            )
+        );
+        assert_eq!(status.total_frames, 3);
+        assert_eq!(status.cameras.len(), 2);
+        assert_eq!(status.cameras[0].camera_id, 1);
+        assert_eq!(status.cameras[0].frame_count, 2);
+        assert!(status.cameras[0].timelapse_enabled);
+        assert_eq!(status.cameras[1].camera_id, 2);
+        assert_eq!(status.cameras[1].frame_count, 1);
+        assert!(!status.cameras[1].timelapse_enabled);
+
+        // When disabled, next_capture_at is None
+        let mut cfg = repo.get_config().await;
+        cfg.timelapse.enable = false;
+        repo.config_timelapse(cfg.timelapse, 0).await;
+        let disabled_status = service.get_today_status_at(now).await.unwrap();
+        assert!(!disabled_status.enabled);
+        assert_eq!(disabled_status.next_capture_at, None);
+
+        // Generate today's video and mark yesterday's report sent without video
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        service
+            .generate_timelapse_with_today(today, today)
+            .await
+            .unwrap()
+            .unwrap();
+        let sent_at = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 2).unwrap();
+        store.mark_daily_report_sent("2026-12-06", sent_at).unwrap();
+
+        let listed = service.list_timelapses().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].report_date, "2026-12-07");
+
+        assert!(service.get_timelapse_video_path("2026-12-07").await.unwrap().is_some());
+        assert!(service.get_timelapse_video_path("2026-12-06").await.unwrap().is_none());
+
+        // Deleting a date with only report_sent_at (no video) returns false and keeps sent_at
+        assert!(!service.delete_timelapse_video("2026-12-06").await.unwrap());
+        assert!(store.is_daily_report_sent("2026-12-06").unwrap());
+
+        // Deleting a generated video removes the file, clears metadata, and returns true
+        assert!(service.delete_timelapse_video("2026-12-07").await.unwrap());
+        assert!(!service.video_path_for_date("2026-12-07").exists());
+        assert!(service.get_timelapse_video_path("2026-12-07").await.unwrap().is_none());
+        assert!(!service.delete_timelapse_video("2026-12-07").await.unwrap());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

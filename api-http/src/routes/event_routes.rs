@@ -403,13 +403,21 @@ mod tests {
             token_expiration_hours: 1,
         }));
 
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            dir.join("timelapse"),
+        ));
+
         AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         }
     }
 

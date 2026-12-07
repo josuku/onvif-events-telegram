@@ -382,13 +382,20 @@ mod tests {
             jwt_secret: "test-jwt-secret".to_string(),
             token_expiration_hours: 1,
         }));
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_cfg_test_tl"),
+        ));
         let state = AppState {
             auth_service: auth_service.clone(),
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         };
         let token = auth_service
             .login(&LoginRequest {
@@ -473,13 +480,20 @@ mod tests {
             jwt_secret: "test-jwt-secret".to_string(),
             token_expiration_hours: 1,
         }));
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_cfg_test_tl"),
+        ));
         let state = AppState {
             auth_service: auth_service.clone(),
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         };
         let token = auth_service
             .login(&LoginRequest {

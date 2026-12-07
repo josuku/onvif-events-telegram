@@ -27,6 +27,6 @@ pub use stream_manager::{
     StreamQuality, StreamStatusEvent, StreamStatusState, StreamSubscription,
 };
 pub use timelapse_service::{
-    FfmpegTimelapseEncoder, TimelapseCaptureSummary, TimelapseEncoder, TimelapseRetentionResult,
-    TimelapseService,
+    FfmpegTimelapseEncoder, TimelapseCameraInput, TimelapseCaptureSummary, TimelapseEncodeResult,
+    TimelapseEncoder, TimelapseFrameInput, TimelapseRetentionResult, TimelapseService,
 };

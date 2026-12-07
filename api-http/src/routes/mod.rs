@@ -6,6 +6,7 @@ pub mod config_routes;
 pub mod event_routes;
 pub mod media_routes;
 pub mod stream_routes;
+pub mod timelapse_routes;
 
 pub(crate) fn local_naive_to_utc(naive: NaiveDateTime) -> DateTime<Utc> {
     Local
