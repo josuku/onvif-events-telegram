@@ -138,7 +138,7 @@ impl TelegramBot {
                             Some(camera_event.r#type),
                             &camera_event.objects,
                         );
-                        if camera_event.bypass_notification_throttle {
+                        if camera_event.should_bypass_notification_throttle() {
                             for chat_id in camera_event.camera.subscriptors.clone() {
                                 let _ = notifier
                                     .send_picture_message(

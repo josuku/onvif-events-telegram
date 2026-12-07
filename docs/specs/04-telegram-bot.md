@@ -71,7 +71,7 @@ Provide interactive camera management, live snapshots, on-demand/background YOLO
 
 ### 5. Throttling & Daily Report
 
-- `TelegramNotifier::send_text_with_picture_message()` enforces `between_seconds` per `(camera_id, chat_id)` unless `bypass_notification_throttle` is `true` (used by multi-channel extra RTSP detections).
+- `TelegramNotifier::send_text_with_picture_message()` enforces `between_seconds` per `(camera_id, chat_id)` unless `should_bypass_notification_throttle()` is `true` (always `true` for `CameraEventType::Tamper` events and for multi-channel extra RTSP detections).
 - `manage_daily_report()` checks on every polling iteration whether the local calendar date (`chrono::Local`) has rolled over since `last_polling`. If so, it sends per-camera detection counts, connection state, and `time_ago` sync age to subscribed chats, then clears `today_notifications`.
 
 ## Verification

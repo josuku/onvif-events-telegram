@@ -32,8 +32,8 @@ Discover ONVIF cameras on the local network, maintain resilient `PullPoint` even
 - It probes the subscription with `PullMessages { message_limit: 0, timeout: 1s }` using `AuthType::UsernameToken`, falling back to `AuthType::Digest` if rejected.
 - `get_event_message()` polls `PullMessages { message_limit: 256, timeout: 1s }`.
 - Supported event topics in `parse_event_type()`:
-  - `tns1:RuleEngine/CellMotionDetector/Motion` with `SimpleItem` `IsMotion == "true"` → `CameraEventType::Motion`
-  - `tns1:RuleEngine/TamperDetector/Tamper` with `SimpleItem` `IsTamper == "true"` → `CameraEventType::Tamper`
+  - `tns1:RuleEngine/TamperDetector/Tamper` with truthy `SimpleItem` `IsTamper` (`"true"` / `"1"`, case-insensitive) → `CameraEventType::Tamper` (takes precedence over `Motion` when both arrive in the same `PullMessagesResponse` batch so `Motion` cannot shadow `Tamper`)
+  - `tns1:RuleEngine/CellMotionDetector/Motion` with truthy `SimpleItem` `IsMotion` (`"true"` / `"1"`, case-insensitive) → `CameraEventType::Motion`
 - Event timestamps pass through `correct_fixed_offset_bug()`: if the difference from host UTC is an integer number of hours (±`5` minutes tolerance), the timestamp is shifted by that whole-hour offset to fix cameras reporting local time as UTC.
 
 ### 4. Backoff, Error Alerts & Subscription Renewal

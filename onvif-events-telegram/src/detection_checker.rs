@@ -186,18 +186,21 @@ async fn check_camera(
         Vec::new()
     };
 
-    let mut should_notify = false;
-    for chat_id in camera.subscriptors.clone() {
-        let last_notification_time = repository
-            .get_last_notification_time(camera.id, chat_id)
-            .await;
+    let bypass_notification_throttle = onvif_event.r#type.bypasses_notification_throttle();
+    let mut should_notify = bypass_notification_throttle;
+    if !should_notify {
+        for chat_id in camera.subscriptors.clone() {
+            let last_notification_time = repository
+                .get_last_notification_time(camera.id, chat_id)
+                .await;
 
-        if last_notification_time.is_none()
-            || chrono::Utc::now().timestamp() - last_notification_time.unwrap().timestamp()
-                > config.between_seconds.try_into().unwrap()
-        {
-            should_notify = true;
-            break;
+            if last_notification_time.is_none()
+                || chrono::Utc::now().timestamp() - last_notification_time.unwrap().timestamp()
+                    > config.between_seconds.try_into().unwrap()
+            {
+                should_notify = true;
+                break;
+            }
         }
     }
 
@@ -207,7 +210,7 @@ async fn check_camera(
         camera: camera.clone(),
         snapshot,
         objects: objects.clone(),
-        bypass_notification_throttle: false,
+        bypass_notification_throttle,
     }));
 
     if config.detector.enable && camera.multi_channel_detection && should_notify {

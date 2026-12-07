@@ -59,6 +59,10 @@ impl CameraEventType {
             CameraEventType::ManualDetection => "manual_detection",
         }
     }
+
+    pub fn bypasses_notification_throttle(&self) -> bool {
+        matches!(self, CameraEventType::Tamper)
+    }
 }
 
 impl std::str::FromStr for CameraEventType {
@@ -97,6 +101,12 @@ pub struct CameraEvent {
     pub snapshot: Vec<u8>, // TODO try with Arc<Vec<u8>> less memory
     pub objects: Vec<Object>,
     pub bypass_notification_throttle: bool,
+}
+
+impl CameraEvent {
+    pub fn should_bypass_notification_throttle(&self) -> bool {
+        self.bypass_notification_throttle || self.r#type.bypasses_notification_throttle()
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -458,5 +468,101 @@ mod tests {
         assert_eq!(json["begin"], "2026-12-04T08:00:00Z");
         assert_eq!(json["end"], "2026-12-04T08:05:00Z");
         assert_eq!(json["duration_secs"], 300);
+    }
+
+    struct DummyOnvifClient;
+
+    #[async_trait::async_trait]
+    impl OnvifCameraClient for DummyOnvifClient {
+        async fn get_snapshot_uri(&self) -> anyhow::Result<String> {
+            unimplemented!()
+        }
+        async fn get_rtsp_uri(&self) -> anyhow::Result<String> {
+            unimplemented!()
+        }
+        async fn get_rtsp_channels(&self) -> anyhow::Result<Vec<(String, String)>> {
+            unimplemented!()
+        }
+        async fn snapshot(&self) -> anyhow::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn snapshot_via_rtsp(&self) -> anyhow::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn snapshot_via_rtsp_uri(&self, _rtsp_uri: &str) -> anyhow::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn get_event_message(&self) -> anyhow::Result<Option<OnvifCameraEvent>> {
+            unimplemented!()
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn get_connection_data(&self) -> CameraConnectionData {
+            CameraConnectionData {
+                uri: "http://127.0.0.1".to_string(),
+                username: String::new(),
+                password: String::new(),
+            }
+        }
+        async fn create_user_and_fix_snapshot_uri(
+            &self,
+            _camera_uri: &str,
+            _orig_snapshot_uri: &str,
+        ) -> anyhow::Result<String> {
+            unimplemented!()
+        }
+        async fn unsubscribe(&self) {}
+        async fn renew_subscription(&self, _termination_time: &str) {}
+        async fn get_device_info(&self) -> anyhow::Result<DeviceInfo> {
+            unimplemented!()
+        }
+    }
+
+    fn make_camera_event(
+        event_type: CameraEventType,
+        bypass_notification_throttle: bool,
+    ) -> CameraEvent {
+        CameraEvent {
+            r#type: event_type,
+            timestamp: Utc::now(),
+            camera: CameraData {
+                id: 1,
+                name: "Cam".to_string(),
+                address: "uuid:1".to_string(),
+                snapshot_uri: None,
+                snapshot_method: SnapshotMethod::Api,
+                rtsp_uri: None,
+                multi_channel_detection: false,
+                device_info: None,
+                onvif_client: Arc::new(DummyOnvifClient),
+                api_camera_client: None,
+                subscriptors: vec![123],
+                status: CameraStatus {
+                    last_polling: None,
+                    last_error: None,
+                    last_error_notified: false,
+                    last_notification_by_chat_id: HashMap::new(),
+                    today_notifications: Vec::new(),
+                    event_subscription_failures: 0,
+                    api_snapshot_failures: 0,
+                },
+            },
+            snapshot: Vec::new(),
+            objects: Vec::new(),
+            bypass_notification_throttle,
+        }
+    }
+
+    #[test]
+    fn tamper_bypasses_notification_throttle_policy() {
+        assert!(CameraEventType::Tamper.bypasses_notification_throttle());
+        assert!(!CameraEventType::Motion.bypasses_notification_throttle());
+        assert!(!CameraEventType::ManualDetection.bypasses_notification_throttle());
+
+        assert!(make_camera_event(CameraEventType::Tamper, false).should_bypass_notification_throttle());
+        assert!(make_camera_event(CameraEventType::Motion, true).should_bypass_notification_throttle());
+        assert!(!make_camera_event(CameraEventType::Motion, false).should_bypass_notification_throttle());
+        assert!(!make_camera_event(CameraEventType::ManualDetection, false).should_bypass_notification_throttle());
     }
 }

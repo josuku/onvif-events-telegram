@@ -626,38 +626,48 @@ async fn create_event_pull_message_client(
     }
 }
 
-fn has_item(msg: &NotificationMessageHolderType, name: &str, value: &str) -> bool {
+fn is_truthy_onvif_bool(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true") || value == "1"
+}
+
+fn has_truthy_item(msg: &NotificationMessageHolderType, name: &str) -> bool {
     msg.message
         .msg
         .data
         .simple_item
         .iter()
-        .any(|si| si.name == name && si.value == value)
+        .any(|si| si.name == name && is_truthy_onvif_bool(&si.value))
 }
 
 fn parse_event_type(msg: &PullMessagesResponse) -> Option<CameraEventType> {
+    let mut saw_motion = false;
+
     for notification in &msg.notification_message {
         let topic = notification.topic.inner_text.as_str();
 
-        if topic == "tns1:RuleEngine/CellMotionDetector/Motion"
-            && has_item(notification, "IsMotion", "true")
-        {
-            return Some(CameraEventType::Motion);
-        }
-
-        // maybe is repeated with upper Motion detection
-        // if topic == "tns1:VideoSource/MotionAlarm" && has_item(msg, "State", "true") {
-        //     return Some(CameraEventType::Motion);
-        // }
-
         if topic == "tns1:RuleEngine/TamperDetector/Tamper"
-            // && has_item(notification, "IsTamper", "true") // not always is fired (tested with Dahua)
+            && has_truthy_item(notification, "IsTamper")
         {
             return Some(CameraEventType::Tamper);
         }
+
+        if topic == "tns1:RuleEngine/CellMotionDetector/Motion"
+            && has_truthy_item(notification, "IsMotion")
+        {
+            saw_motion = true;
+        }
+
+        // maybe is repeated with upper Motion detection
+        // if topic == "tns1:VideoSource/MotionAlarm" && has_truthy_item(notification, "State") {
+        //     saw_motion = true;
+        // }
     }
 
-    None
+    if saw_motion {
+        Some(CameraEventType::Motion)
+    } else {
+        None
+    }
 }
 
 fn strip_credentials(uri: &str) -> String {
@@ -849,5 +859,159 @@ fn correct_fixed_offset_bug(raw_timestamp: DateTime<Utc>) -> DateTime<Utc> {
         corrected
     } else {
         raw_timestamp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use schema::b_2::{
+        notification_message_holder_type::{DataType, MessageType, MessageTypeInner},
+        SimpleItemType, TopicExpressionType,
+    };
+
+    fn make_notification(topic: &str, items: &[(&str, &str)]) -> NotificationMessageHolderType {
+        NotificationMessageHolderType {
+            topic: TopicExpressionType {
+                inner_text: topic.to_string(),
+                ..Default::default()
+            },
+            message: MessageType {
+                msg: MessageTypeInner {
+                    data: DataType {
+                        simple_item: items
+                            .iter()
+                            .map(|(name, value)| SimpleItemType {
+                                name: (*name).to_string(),
+                                value: (*value).to_string(),
+                            })
+                            .collect(),
+                    },
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        }
+    }
+
+    fn make_response(notifications: Vec<NotificationMessageHolderType>) -> PullMessagesResponse {
+        PullMessagesResponse {
+            notification_message: notifications,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn xmeye_initialized_tamper_false_is_ignored() {
+        let msg = make_response(vec![
+            make_notification(
+                "tns1:RuleEngine/CellMotionDetector/Motion",
+                &[("IsMotion", "false")],
+            ),
+            make_notification("tns1:VideoSource/MotionAlarm", &[("State", "false")]),
+            make_notification(
+                "tns1:RuleEngine/TamperDetector/Tamper",
+                &[("IsTamper", "false")],
+            ),
+            make_notification("tns1:Device/Trigger/DigitalInput", &[("LogicalState", "false")]),
+        ]);
+
+        assert_eq!(parse_event_type(&msg), None);
+    }
+
+    #[test]
+    fn dahua_tamper_clear_false_is_ignored() {
+        let msg = make_response(vec![make_notification(
+            "tns1:RuleEngine/TamperDetector/Tamper",
+            &[("IsTamper", "false")],
+        )]);
+
+        assert_eq!(parse_event_type(&msg), None);
+    }
+
+    #[test]
+    fn tamper_true_is_not_shadowed_by_preceding_motion_true() {
+        let msg = make_response(vec![
+            make_notification(
+                "tns1:RuleEngine/CellMotionDetector/Motion",
+                &[("IsMotion", "true")],
+            ),
+            make_notification(
+                "tns1:RuleEngine/TamperDetector/Tamper",
+                &[("IsTamper", "true")],
+            ),
+        ]);
+
+        assert_eq!(parse_event_type(&msg), Some(CameraEventType::Tamper));
+    }
+
+    #[test]
+    fn tamper_false_does_not_override_motion_true() {
+        let msg = make_response(vec![
+            make_notification(
+                "tns1:RuleEngine/TamperDetector/Tamper",
+                &[("IsTamper", "false")],
+            ),
+            make_notification(
+                "tns1:RuleEngine/CellMotionDetector/Motion",
+                &[("IsMotion", "true")],
+            ),
+        ]);
+
+        assert_eq!(parse_event_type(&msg), Some(CameraEventType::Motion));
+    }
+
+    #[test]
+    fn tamper_true_variants_detected() {
+        for truthy in ["true", "True", "1"] {
+            let msg = make_response(vec![make_notification(
+                "tns1:RuleEngine/TamperDetector/Tamper",
+                &[("IsTamper", truthy)],
+            )]);
+            assert_eq!(
+                parse_event_type(&msg),
+                Some(CameraEventType::Tamper),
+                "expected Tamper for IsTamper={truthy}"
+            );
+        }
+
+        for falsy in ["false", "False", "0"] {
+            let msg = make_response(vec![make_notification(
+                "tns1:RuleEngine/TamperDetector/Tamper",
+                &[("IsTamper", falsy)],
+            )]);
+            assert_eq!(
+                parse_event_type(&msg),
+                None,
+                "expected None for IsTamper={falsy}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_true_detected_and_false_ignored() {
+        for truthy in ["true", "True", "1"] {
+            let msg = make_response(vec![make_notification(
+                "tns1:RuleEngine/CellMotionDetector/Motion",
+                &[("IsMotion", truthy)],
+            )]);
+            assert_eq!(
+                parse_event_type(&msg),
+                Some(CameraEventType::Motion),
+                "expected Motion for IsMotion={truthy}"
+            );
+        }
+
+        for falsy in ["false", "False", "0"] {
+            let msg = make_response(vec![make_notification(
+                "tns1:RuleEngine/CellMotionDetector/Motion",
+                &[("IsMotion", falsy)],
+            )]);
+            assert_eq!(
+                parse_event_type(&msg),
+                None,
+                "expected None for IsMotion={falsy}"
+            );
+        }
     }
 }
