@@ -496,7 +496,7 @@ impl TimelapseService {
 
         let records = self.repository.db_store().list_daily_timelapses()?;
         for record in records {
-            let Ok(rec_date) = NaiveDate::parse_from_str(&record.report_date, "%Y-%m-%d") else {
+            let Ok(rec_date) = app_core::domain::timelapse::parse_timelapse_date(&record.report_date) else {
                 continue;
             };
             if rec_date < cutoff {
@@ -533,7 +533,7 @@ impl TimelapseService {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if let Ok(file_date) = NaiveDate::parse_from_str(stem, "%Y-%m-%d")
+                if let Ok(file_date) = app_core::domain::timelapse::parse_timelapse_date(stem)
                     && file_date < cutoff
                     && tokio::fs::remove_file(&path).await.is_ok()
                 {
@@ -554,7 +554,7 @@ impl TimelapseService {
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if let Ok(dir_date) = NaiveDate::parse_from_str(name, "%Y-%m-%d")
+                if let Ok(dir_date) = app_core::domain::timelapse::parse_timelapse_date(name)
                     && dir_date < today
                     && dir_date < cutoff
                 {

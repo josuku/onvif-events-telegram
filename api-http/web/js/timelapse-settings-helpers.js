@@ -6,25 +6,37 @@ export const TIMELAPSE_LIMITS = {
   intervalPresets: [15, 30, 60],
 };
 
+function parseStrictInteger(value) {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? value : Number.NaN;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^-?\d+$/.test(trimmed)) {
+      return Number.NaN;
+    }
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
 export function normalizeTimelapseConfig(raw = {}) {
   const cfg = raw && typeof raw === 'object' ? raw : {};
+  const interval = parseStrictInteger(cfg.interval_minutes);
+  const targetDuration = parseStrictInteger(cfg.target_duration_per_camera_seconds);
+  const retentionDays = parseStrictInteger(cfg.retention_days);
   return {
     enable: Boolean(cfg.enable ?? false),
     send_in_daily_report: cfg.send_in_daily_report === undefined ? true : Boolean(cfg.send_in_daily_report),
-    interval_minutes: Number.isFinite(Number(cfg.interval_minutes))
-      ? Number(cfg.interval_minutes)
-      : 30,
-    target_duration_per_camera_seconds: Number.isFinite(Number(cfg.target_duration_per_camera_seconds))
-      ? Number(cfg.target_duration_per_camera_seconds)
-      : 10,
-    retention_days: Number.isFinite(Number(cfg.retention_days))
-      ? Number(cfg.retention_days)
-      : 7,
+    interval_minutes: Number.isInteger(interval) ? interval : 30,
+    target_duration_per_camera_seconds: Number.isInteger(targetDuration) ? targetDuration : 10,
+    retention_days: Number.isInteger(retentionDays) ? retentionDays : 7,
   };
 }
 
 export function validateTimelapseSettings(input = {}) {
-  const interval = Number(input.interval_minutes);
+  const interval = parseStrictInteger(input.interval_minutes);
   if (
     !Number.isInteger(interval) ||
     interval < TIMELAPSE_LIMITS.minIntervalMinutes ||
@@ -37,7 +49,7 @@ export function validateTimelapseSettings(input = {}) {
     };
   }
 
-  const targetDuration = Number(input.target_duration_per_camera_seconds);
+  const targetDuration = parseStrictInteger(input.target_duration_per_camera_seconds);
   if (
     !Number.isInteger(targetDuration) ||
     targetDuration < TIMELAPSE_LIMITS.minTargetDurationSeconds ||
@@ -50,7 +62,7 @@ export function validateTimelapseSettings(input = {}) {
     };
   }
 
-  const retentionDays = Number(input.retention_days);
+  const retentionDays = parseStrictInteger(input.retention_days);
   if (!Number.isInteger(retentionDays) || retentionDays < 0) {
     return {
       valid: false,

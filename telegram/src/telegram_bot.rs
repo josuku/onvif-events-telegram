@@ -1,5 +1,10 @@
 use app_core::{
-    domain::{event_bus::EventBus, object::string_to_object_classes},
+    domain::{
+        config::TimelapseConfigUpdate,
+        event_bus::EventBus,
+        object::string_to_object_classes,
+        timelapse::parse_timelapse_date,
+    },
     make_caption, make_error,
     traits::{command_processor::CommandProcessor, notifier::Notifier},
     CameraId,
@@ -315,24 +320,8 @@ async fn process_command(
                     .timelapse_status_cmd(chat_id)
                     .await
                     .map_err(anyhow_to_response_error)?,
-                TimelapseSubcommand::Enable(v) => command_processor
-                    .config_timelapse_cmd(chat_id, Some(v), None, None, None, None)
-                    .await
-                    .map_err(anyhow_to_response_error)?,
-                TimelapseSubcommand::Send(v) => command_processor
-                    .config_timelapse_cmd(chat_id, None, Some(v), None, None, None)
-                    .await
-                    .map_err(anyhow_to_response_error)?,
-                TimelapseSubcommand::Interval(mins) => command_processor
-                    .config_timelapse_cmd(chat_id, None, None, Some(mins), None, None)
-                    .await
-                    .map_err(anyhow_to_response_error)?,
-                TimelapseSubcommand::Duration(secs) => command_processor
-                    .config_timelapse_cmd(chat_id, None, None, None, Some(secs), None)
-                    .await
-                    .map_err(anyhow_to_response_error)?,
-                TimelapseSubcommand::Retention(days) => command_processor
-                    .config_timelapse_cmd(chat_id, None, None, None, None, Some(days))
+                TimelapseSubcommand::Config(update) => command_processor
+                    .config_timelapse_cmd(chat_id, update)
                     .await
                     .map_err(anyhow_to_response_error)?,
                 TimelapseSubcommand::Camera(camera_id, enable) => command_processor
@@ -1153,16 +1142,22 @@ fn parse_duration_string(s: &str) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelapseSubcommand {
     Status,
-    Enable(bool),
-    Send(bool),
-    Interval(u64),
-    Duration(u64),
-    Retention(u64),
+    Config(TimelapseConfigUpdate),
     Camera(CameraId, bool),
     Generate(Option<String>),
 }
 
 const TIMELAPSE_USAGE: &str = "usage: /timelapse <status | enable <true|false> | send <true|false> | interval <5-180> | duration <3-60> | retention <days> | camera <camera_id> <true|false> | generate [YYYY-MM-DD]>";
+
+fn parse_timelapse_bool(raw: &str) -> Result<bool, String> {
+    raw.parse::<bool>()
+        .map_err(|_| format!("invalid boolean '{raw}'\n{TIMELAPSE_USAGE}"))
+}
+
+fn parse_timelapse_u64(raw: &str, label: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid {label} '{raw}'\n{TIMELAPSE_USAGE}"))
+}
 
 pub fn parse_timelapse_subcommand(params: &str) -> Result<TimelapseSubcommand, String> {
     let tokens: Vec<&str> = params.split_whitespace().collect();
@@ -1172,53 +1167,38 @@ pub fn parse_timelapse_subcommand(params: &str) -> Result<TimelapseSubcommand, S
 
     match cmd.to_ascii_lowercase().as_str() {
         "status" if args.is_empty() => Ok(TimelapseSubcommand::Status),
-        "enable" if args.len() == 1 => {
-            let val = args[0]
-                .parse::<bool>()
-                .map_err(|_| format!("invalid boolean '{}'\n{}", args[0], TIMELAPSE_USAGE))?;
-            Ok(TimelapseSubcommand::Enable(val))
-        }
-        "send" if args.len() == 1 => {
-            let val = args[0]
-                .parse::<bool>()
-                .map_err(|_| format!("invalid boolean '{}'\n{}", args[0], TIMELAPSE_USAGE))?;
-            Ok(TimelapseSubcommand::Send(val))
-        }
-        "interval" if args.len() == 1 => {
-            let mins = args[0]
-                .parse::<u64>()
-                .map_err(|_| format!("invalid interval '{}'\n{}", args[0], TIMELAPSE_USAGE))?;
-            Ok(TimelapseSubcommand::Interval(mins))
-        }
-        "duration" if args.len() == 1 => {
-            let secs = args[0]
-                .parse::<u64>()
-                .map_err(|_| format!("invalid duration '{}'\n{}", args[0], TIMELAPSE_USAGE))?;
-            Ok(TimelapseSubcommand::Duration(secs))
-        }
-        "retention" if args.len() == 1 => {
-            let days = args[0]
-                .parse::<u64>()
-                .map_err(|_| format!("invalid retention '{}'\n{}", args[0], TIMELAPSE_USAGE))?;
-            Ok(TimelapseSubcommand::Retention(days))
-        }
+        "enable" if args.len() == 1 => Ok(TimelapseSubcommand::Config(TimelapseConfigUpdate {
+            enable: Some(parse_timelapse_bool(args[0])?),
+            ..Default::default()
+        })),
+        "send" if args.len() == 1 => Ok(TimelapseSubcommand::Config(TimelapseConfigUpdate {
+            send_in_daily_report: Some(parse_timelapse_bool(args[0])?),
+            ..Default::default()
+        })),
+        "interval" if args.len() == 1 => Ok(TimelapseSubcommand::Config(TimelapseConfigUpdate {
+            interval_minutes: Some(parse_timelapse_u64(args[0], "interval")?),
+            ..Default::default()
+        })),
+        "duration" if args.len() == 1 => Ok(TimelapseSubcommand::Config(TimelapseConfigUpdate {
+            target_duration_per_camera_seconds: Some(parse_timelapse_u64(args[0], "duration")?),
+            ..Default::default()
+        })),
+        "retention" if args.len() == 1 => Ok(TimelapseSubcommand::Config(TimelapseConfigUpdate {
+            retention_days: Some(parse_timelapse_u64(args[0], "retention")?),
+            ..Default::default()
+        })),
         "camera" if args.len() == 2 => {
             let camera_id = args[0]
                 .parse::<CameraId>()
-                .map_err(|_| format!("invalid camera_id '{}'\n{}", args[0], TIMELAPSE_USAGE))?;
-            let enable = args[1]
-                .parse::<bool>()
-                .map_err(|_| format!("invalid boolean '{}'\n{}", args[1], TIMELAPSE_USAGE))?;
-            Ok(TimelapseSubcommand::Camera(camera_id, enable))
+                .map_err(|_| format!("invalid camera_id '{}'\n{TIMELAPSE_USAGE}", args[0]))?;
+            Ok(TimelapseSubcommand::Camera(
+                camera_id,
+                parse_timelapse_bool(args[1])?,
+            ))
         }
         "generate" if args.len() <= 1 => {
             if let Some(date_str) = args.first() {
-                chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|_| {
-                    format!(
-                        "invalid date '{}' (expected YYYY-MM-DD)\n{}",
-                        date_str, TIMELAPSE_USAGE
-                    )
-                })?;
+                parse_timelapse_date(date_str).map_err(|err| format!("{err}\n{TIMELAPSE_USAGE}"))?;
                 Ok(TimelapseSubcommand::Generate(Some((*date_str).to_string())))
             } else {
                 Ok(TimelapseSubcommand::Generate(None))
@@ -1361,27 +1341,45 @@ mod tests {
         );
         assert_eq!(
             parse_timelapse_subcommand("enable true").unwrap(),
-            TimelapseSubcommand::Enable(true)
+            TimelapseSubcommand::Config(TimelapseConfigUpdate {
+                enable: Some(true),
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_timelapse_subcommand("enable false").unwrap(),
-            TimelapseSubcommand::Enable(false)
+            TimelapseSubcommand::Config(TimelapseConfigUpdate {
+                enable: Some(false),
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_timelapse_subcommand("send false").unwrap(),
-            TimelapseSubcommand::Send(false)
+            TimelapseSubcommand::Config(TimelapseConfigUpdate {
+                send_in_daily_report: Some(false),
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_timelapse_subcommand("interval 15").unwrap(),
-            TimelapseSubcommand::Interval(15)
+            TimelapseSubcommand::Config(TimelapseConfigUpdate {
+                interval_minutes: Some(15),
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_timelapse_subcommand("duration 20").unwrap(),
-            TimelapseSubcommand::Duration(20)
+            TimelapseSubcommand::Config(TimelapseConfigUpdate {
+                target_duration_per_camera_seconds: Some(20),
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_timelapse_subcommand("retention 0").unwrap(),
-            TimelapseSubcommand::Retention(0)
+            TimelapseSubcommand::Config(TimelapseConfigUpdate {
+                retention_days: Some(0),
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_timelapse_subcommand("camera 3 false").unwrap(),
@@ -1400,6 +1398,7 @@ mod tests {
         assert!(parse_timelapse_subcommand("interval abc").is_err());
         assert!(parse_timelapse_subcommand("camera 3").is_err());
         assert!(parse_timelapse_subcommand("generate not-a-date").is_err());
+        assert!(parse_timelapse_subcommand("generate 2026-1-5").is_err());
         assert!(parse_timelapse_subcommand("unknown").is_err());
     }
 }

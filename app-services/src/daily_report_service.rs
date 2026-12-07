@@ -59,27 +59,7 @@ impl DailyReportService {
         &self,
         now: DateTime<Tz>,
     ) -> Result<bool> {
-        let _guard = self.process_lock.lock().await;
-        let Some(yesterday) = now.date_naive().pred_opt() else {
-            return Ok(false);
-        };
-        let yesterday_str = yesterday.format("%Y-%m-%d").to_string();
-        let now_utc = now.with_timezone(&Utc);
-
-        if self
-            .repository
-            .db_store()
-            .seed_daily_report_baseline_if_empty(&yesterday_str, now_utc)?
-        {
-            info!(
-                "Seeded initial daily report baseline for {} (waiting until next local midnight)",
-                yesterday_str
-            );
-            return Ok(false);
-        }
-
-        self.process_pending_report_locked(&now, yesterday, &yesterday_str)
-            .await
+        self.run_daily_report_check_at(now, true).await
     }
 
     /// Checks whether yesterday's local calendar day still needs a daily report and
@@ -91,6 +71,14 @@ impl DailyReportService {
     pub async fn process_pending_report_at<Tz: TimeZone>(
         &self,
         now: DateTime<Tz>,
+    ) -> Result<bool> {
+        self.run_daily_report_check_at(now, false).await
+    }
+
+    async fn run_daily_report_check_at<Tz: TimeZone>(
+        &self,
+        now: DateTime<Tz>,
+        log_seed: bool,
     ) -> Result<bool> {
         let _guard = self.process_lock.lock().await;
         let Some(yesterday) = now.date_naive().pred_opt() else {
@@ -104,11 +92,35 @@ impl DailyReportService {
             .db_store()
             .seed_daily_report_baseline_if_empty(&yesterday_str, now_utc)?
         {
+            if log_seed {
+                info!(
+                    "Seeded initial daily report baseline for {} (waiting until next local midnight)",
+                    yesterday_str
+                );
+            }
             return Ok(false);
         }
 
         self.process_pending_report_locked(&now, yesterday, &yesterday_str)
             .await
+    }
+
+    async fn cleanup_skipped_ephemeral_timelapse(
+        &self,
+        retention_days: u64,
+        has_timelapse: bool,
+        date_str: &str,
+    ) {
+        if retention_days == 0
+            && has_timelapse
+            && let Some(tl) = &self.timelapse_service
+            && let Err(err) = tl.delete_timelapse_video(date_str).await
+        {
+            warn!(
+                "Failed deleting immediate-retention timelapse for {}: {}",
+                date_str, err
+            );
+        }
     }
 
     async fn process_pending_report_locked<Tz: TimeZone>(
@@ -156,12 +168,12 @@ impl DailyReportService {
         };
 
         if chat_ids.is_empty() {
-            if tl_cfg.retention_days == 0
-                && let Some(tl) = &self.timelapse_service
-                && timelapse_record.is_some()
-            {
-                let _ = tl.delete_timelapse_video(yesterday_str).await;
-            }
+            self.cleanup_skipped_ephemeral_timelapse(
+                tl_cfg.retention_days,
+                timelapse_record.is_some(),
+                yesterday_str,
+            )
+            .await;
             db.mark_daily_report_sent(yesterday_str, now_utc)?;
             return Ok(false);
         }
@@ -192,8 +204,13 @@ impl DailyReportService {
                             yesterday_str, err
                         );
                     }
-                } else if tl_cfg.retention_days == 0 {
-                    let _ = tl.delete_timelapse_video(yesterday_str).await;
+                } else {
+                    self.cleanup_skipped_ephemeral_timelapse(
+                        tl_cfg.retention_days,
+                        true,
+                        yesterday_str,
+                    )
+                    .await;
                 }
             }
 

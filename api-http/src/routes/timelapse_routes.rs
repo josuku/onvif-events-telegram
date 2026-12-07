@@ -6,6 +6,7 @@ use crate::{
     routes::media_routes::serve_mp4_with_range_opts,
     state::AppState,
 };
+use app_core::domain::timelapse::parse_timelapse_date;
 use axum::{
     Json,
     body::Bytes,
@@ -13,24 +14,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use chrono::{Local, NaiveDate};
+use chrono::Local;
 use tracing::error;
-
-pub(crate) fn parse_strict_timelapse_date(raw: &str) -> Result<NaiveDate, String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() != 10
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !bytes[..4].iter().all(|b| b.is_ascii_digit())
-        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
-    {
-        return Err(format!("invalid date '{raw}' (expected YYYY-MM-DD)"));
-    }
-    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-        .map_err(|_| format!("invalid date '{raw}' (expected YYYY-MM-DD)"))
-}
 
 fn bad_request(message: String) -> (StatusCode, Json<GenericMessageResponse>) {
     (
@@ -122,7 +107,7 @@ pub async fn generate_timelapse(
     };
 
     let target_date = match req.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => parse_strict_timelapse_date(raw).map_err(bad_request)?,
+        Some(raw) => parse_timelapse_date(raw).map_err(|err| bad_request(err.to_string()))?,
         None => Local::now().date_naive(),
     };
     let date_str = target_date.format("%Y-%m-%d").to_string();
@@ -172,7 +157,7 @@ pub async fn stream_timelapse_video(
     Query(query): Query<TimelapseVideoQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, (StatusCode, Json<GenericMessageResponse>)> {
-    let parsed_date = parse_strict_timelapse_date(&date).map_err(bad_request)?;
+    let parsed_date = parse_timelapse_date(&date).map_err(|err| bad_request(err.to_string()))?;
     let date_str = parsed_date.format("%Y-%m-%d").to_string();
 
     let video_path = state
@@ -236,7 +221,7 @@ pub async fn delete_timelapse(
     State(state): State<AppState>,
     Path(date): Path<String>,
 ) -> Result<Json<GenericMessageResponse>, (StatusCode, Json<GenericMessageResponse>)> {
-    let parsed_date = parse_strict_timelapse_date(&date).map_err(bad_request)?;
+    let parsed_date = parse_timelapse_date(&date).map_err(|err| bad_request(err.to_string()))?;
     let date_str = parsed_date.format("%Y-%m-%d").to_string();
 
     match state.timelapse_service.delete_timelapse_video(&date_str).await {

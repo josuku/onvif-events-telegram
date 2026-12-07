@@ -1,5 +1,5 @@
 use crate::{CameraId, domain::config::TimelapseConfig};
-use chrono::{DateTime, Duration, LocalResult, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_FRAME_HOLD_SECS: f64 = 0.05;
@@ -21,6 +21,24 @@ pub struct TimelapseTodayStatus {
     pub next_capture_at: Option<DateTime<Utc>>,
     pub total_frames: u32,
     pub cameras: Vec<TimelapseCameraProgress>,
+}
+
+/// Strictly parses a local calendar date in `YYYY-MM-DD` format (4-digit year,
+/// 2-digit month, 2-digit day, ignoring surrounding whitespace).
+pub fn parse_timelapse_date(raw: &str) -> anyhow::Result<NaiveDate> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(|b| b.is_ascii_digit())
+        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        anyhow::bail!("invalid date '{raw}' (expected YYYY-MM-DD)");
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("invalid date '{raw}' (expected YYYY-MM-DD)"))
 }
 
 /// Computes per-frame hold duration in seconds, clamped to `[0.05, 2.0]`,
@@ -168,5 +186,34 @@ mod tests {
         assert!((frame_hold_duration_secs(60, 10) - 2.0).abs() < 1e-9);
         assert!((frame_hold_duration_secs(3, 10) - 0.3).abs() < 1e-9);
         assert!((frame_hold_duration_secs(0, 10) - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_timelapse_date_enforces_strict_yyyy_mm_dd() {
+        assert_eq!(
+            parse_timelapse_date("2026-12-07").unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()
+        );
+        assert_eq!(
+            parse_timelapse_date("  2026-02-28 ").unwrap(),
+            NaiveDate::from_ymd_opt(2026, 2, 28).unwrap()
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "2026-1-5",
+            "2026-12-7",
+            "2026/12/07",
+            "2026-02-30",
+            "not-a-date",
+            "2026-12-07T00:00:00",
+            "+2026-12-07",
+        ] {
+            assert!(
+                parse_timelapse_date(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
     }
 }

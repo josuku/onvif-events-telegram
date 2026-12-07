@@ -149,6 +149,18 @@ pub struct UpdateTimelapseConfigRequest {
     pub retention_days: Option<u64>,
 }
 
+impl From<UpdateTimelapseConfigRequest> for app_core::domain::config::TimelapseConfigUpdate {
+    fn from(req: UpdateTimelapseConfigRequest) -> Self {
+        Self {
+            enable: req.enable,
+            send_in_daily_report: req.send_in_daily_report,
+            interval_minutes: req.interval_minutes,
+            target_duration_per_camera_seconds: req.target_duration_per_camera_seconds,
+            retention_days: req.retention_days,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Default)]
 pub struct PurgeEventsRequest {
     #[serde(default)]
