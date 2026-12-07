@@ -90,7 +90,7 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 | Term | Code Symbol | Definition |
 |------|-------------|------------|
 | **Notification Throttle** | `between_seconds` | Per-`(camera_id, chat_id)` cooldown enforced by `TelegramNotifier` to prevent alert floods during sustained motion. |
-| **Daily Report** | `manage_daily_report()` | Summary message sent to subscribed Telegram chats whenever local calendar date rolls over. |
+| **Daily Report** | `manage_daily_report()` | Restart-resilient summary message sent to subscribed Telegram chats after local calendar date rollover, aggregating persisted `events` and `event_objects` from SQLite for the previous local day (with optional `Daily Timelapse` video attachment). |
 | **Memory Repository** | `MemoryRepository` | `tokio::sync::Mutex`-guarded in-memory cache of cameras, clients, subscriptions, and active `BotConfig`. |
 | **DB Store** | `DbStore` | Synchronous SQLite persistence wrapper (`./repo_store.db`, `std::sync::Mutex<Connection>`) backing `MemoryRepository` and event history. |
 | **Config Precedence** | `default_config` vs `settings` | `config.yaml` provides immutable `default_config`; SQLite `settings (id = 1)` overrides active `BotConfig` across restarts until `/resetconfig`. |
@@ -98,3 +98,14 @@ Canonical Ubiquitous Language across code, documentation, Telegram bot, REST API
 | **Event Persister** | `EventPersister` | Independent `EventBus` subscriber that writes incoming `CameraEvent` records to SQLite and JPEG snapshots to `events.snapshots_dir`. |
 | **Event Retention Policy** | `max_storage_mb` / `max_age_days` | FIFO cleanup rules enforced periodically to bound snapshot disk usage and database growth. |
 | **Cleanup Mode** | `CleanupMode` (`DeleteAll` \| `DeleteSnapshotOnly`) | Retention action on expired events: remove both DB row and JPEG file (`DeleteAll`, default) or delete only the JPEG file (`DeleteSnapshotOnly`). |
+
+---
+
+## Daily Timelapse
+
+| Term | Code Symbol | Definition |
+|------|-------------|------------|
+| **Daily Timelapse** | `TimelapseService` / `DailyTimelapse` | Single daily `1280x720` H.264 MP4 formed by sequentially concatenating per-camera time-lapse segments (ordered by `CameraId`) with discrete `drawtext` camera/timestamp overlays. |
+| **Timelapse Capture** | `timelapse_enabled` / `interval_minutes` | Dedicated 24-hour periodic still capture (local clock-aligned, `5..=180` min, default `30`, completely independent of ONVIF/YOLO event snapshots) persisted on disk under `<timelapse.dir>/snapshots/YYYY-MM-DD/<camera_id>/`. |
+| **Timelapse Target Duration** | `target_duration_per_camera_seconds` | Configurable playback duration per camera segment (default `10s`, range `3..=60`) used to compute per-frame hold time clamped to `[0.05s, 2.0s]`. |
+| **Timelapse Retention** | `retention_days` / `timelapse.dir` | Storage lifecycle rule that deletes a completed day's raw snapshots after its MP4 is built and retains generated MP4 videos for `retention_days` (default `7`; `0` deletes immediately after Telegram delivery). |

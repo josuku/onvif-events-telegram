@@ -17,6 +17,7 @@ This directory records significant architectural and protocol-level decisions ma
 | [ADR-009](./ADR-009-live-rtsp-web-streaming.md) | Live RTSP Web Streaming via Multiplexed Binary WebSocket & Shared FFmpeg Fan-out | Accepted (Pending Impl) | 2026-11-29 |
 | [ADR-010](./ADR-010-event-history-persistence-and-retention.md) | Event History Persistence, Snapshot Storage, and Retention | Accepted | 2026-12-03 |
 | [ADR-011](./ADR-011-recording-playback-windowing-and-cache.md) | Hybrid Windowed H.264 MP4 Recording Playback, Bounded Cache, and Day Timeline | Accepted (Implemented) | 2026-12-04 |
+| [ADR-012](./ADR-012-daily-report-sqlite-and-timelapse.md) | SQLite-Backed Daily Report and Concatenated Daily Timelapse | Accepted (Pending Impl) | 2026-12-07 |
 
 ---
 
