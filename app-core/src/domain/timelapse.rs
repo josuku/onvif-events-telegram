@@ -1,8 +1,27 @@
-use crate::domain::config::TimelapseConfig;
-use chrono::{DateTime, Duration, LocalResult, NaiveTime, TimeZone, Timelike};
+use crate::{CameraId, domain::config::TimelapseConfig};
+use chrono::{DateTime, Duration, LocalResult, NaiveTime, TimeZone, Timelike, Utc};
+use serde::{Deserialize, Serialize};
 
 pub const MIN_FRAME_HOLD_SECS: f64 = 0.05;
 pub const MAX_FRAME_HOLD_SECS: f64 = 2.0;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelapseCameraProgress {
+    pub camera_id: CameraId,
+    pub camera_name: String,
+    pub timelapse_enabled: bool,
+    pub frame_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelapseTodayStatus {
+    pub date: String,
+    pub enabled: bool,
+    pub interval_minutes: u64,
+    pub next_capture_at: Option<DateTime<Utc>>,
+    pub total_frames: u32,
+    pub cameras: Vec<TimelapseCameraProgress>,
+}
 
 /// Computes per-frame hold duration in seconds, clamped to `[0.05, 2.0]`,
 /// for a camera's target segment duration and captured frame count.

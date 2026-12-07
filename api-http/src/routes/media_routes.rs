@@ -361,16 +361,29 @@ async fn serve_mp4_with_range(
     path: &std::path::Path,
     range_header: Option<&str>,
 ) -> std::io::Result<Response> {
+    serve_mp4_with_range_opts(path, range_header, None, "private, max-age=300").await
+}
+
+pub(crate) async fn serve_mp4_with_range_opts(
+    path: &std::path::Path,
+    range_header: Option<&str>,
+    content_disposition: Option<&str>,
+    cache_control: &str,
+) -> std::io::Result<Response> {
     let mut file = tokio::fs::File::open(path).await?;
     let file_len = file.metadata().await?.len();
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
+    if let Ok(cache_val) = HeaderValue::from_str(cache_control) {
+        headers.insert(header::CACHE_CONTROL, cache_val);
+    }
+    if let Some(disposition) = content_disposition
+        && let Ok(disp_val) = HeaderValue::from_str(disposition)
+    {
+        headers.insert(header::CONTENT_DISPOSITION, disp_val);
+    }
 
     match parse_byte_range(range_header, file_len) {
         ByteRangeDecision::Full => {
@@ -962,13 +975,21 @@ mod tests {
             None => MediaService::new(repo.clone(), Arc::new(Mutex::new(DummyDetector))),
         };
 
+        let media_service = Arc::new(media_service);
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_media_test_tl"),
+        ));
+
         let state = AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(media_service),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo.clone())),
             stream_manager: Arc::new(StreamManager::new(repo, StreamingConfig::default())),
             event_service: Arc::new(EventService::new(store, std::env::temp_dir())),
+            timelapse_service,
         };
         (state, token)
     }

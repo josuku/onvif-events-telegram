@@ -616,13 +616,21 @@ mod tests {
             token_expiration_hours: 1,
         }));
 
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_stream_test_tl"),
+        ));
+
         let state = AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         };
         (state, factory)
     }
@@ -871,16 +879,23 @@ mod tests {
             jwt_secret: "test-jwt-secret".to_string(),
             token_expiration_hours: 1,
         }));
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_stream_test_tl2"),
+        ));
         let state = AppState {
             auth_service,
             camera_service: Arc::new(CameraService::with_stream_manager(
                 repo.clone(),
                 stream_manager.clone(),
             )),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         };
 
         let app = create_router(state);
@@ -1251,13 +1266,21 @@ mod tests {
             token_expiration_hours: 1,
         }));
 
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_stream_test_tl3"),
+        ));
+
         AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         }
     }
 

@@ -107,6 +107,7 @@ async fn main() {
         config_service: config_service.clone(),
         stream_manager,
         event_service: event_service.clone(),
+        timelapse_service: timelapse_service.clone(),
     };
 
     let http_config = config.http.clone();
