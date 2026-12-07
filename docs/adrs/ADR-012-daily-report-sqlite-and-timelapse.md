@@ -1,6 +1,6 @@
 # ADR-012: SQLite-Backed Daily Report and Concatenated Daily Timelapse
 
-- **Status**: Accepted (Pending Impl)
+- **Status**: Accepted (Implemented)
 - **Date**: 2026-12-07
 
 ## Context
