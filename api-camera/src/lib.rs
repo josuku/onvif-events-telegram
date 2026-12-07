@@ -6,12 +6,17 @@ use chrono::{DateTime, Duration, Utc};
 pub mod dahua_rpc_api_client;
 pub mod dvrip_xmeye_client;
 pub mod hikvision_isapi_client;
+pub mod timelapse;
+
+pub use timelapse::{
+    TimelapseCameraInput, TimelapseEncodeResult, TimelapseFrameInput, encode_timelapse_mp4,
+};
 
 const MAX_FILES: usize = 5;
 pub const MAX_DOWNLOAD_SECONDS: i64 = 600; // 10 minutes
 pub const MAX_FILE_SIZE_BYTES: u64 = 49 * 1024 * 1024; // 49 MB to be safely within Telegram's 50 MB limit
 const FFPROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(crate) const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 static AVAILABLE_H264_ENCODERS: tokio::sync::OnceCell<Vec<H264Encoder>> =
     tokio::sync::OnceCell::const_new();
@@ -352,7 +357,7 @@ where
     Err(err)
 }
 
-async fn run_h264_transcode_with_fallback<F>(
+pub(crate) async fn run_h264_transcode_with_fallback<F>(
     output: &Path,
     timeout: std::time::Duration,
     build_args: F,

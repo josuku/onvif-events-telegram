@@ -564,6 +564,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -575,6 +576,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -591,7 +593,6 @@ mod tests {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: vec![],
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },
@@ -615,13 +616,21 @@ mod tests {
             token_expiration_hours: 1,
         }));
 
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_stream_test_tl"),
+        ));
+
         let state = AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         };
         (state, factory)
     }
@@ -819,6 +828,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -830,6 +840,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: None,
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -846,7 +857,6 @@ mod tests {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: vec![],
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },
@@ -869,16 +879,23 @@ mod tests {
             jwt_secret: "test-jwt-secret".to_string(),
             token_expiration_hours: 1,
         }));
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_stream_test_tl2"),
+        ));
         let state = AppState {
             auth_service,
             camera_service: Arc::new(CameraService::with_stream_manager(
                 repo.clone(),
                 stream_manager.clone(),
             )),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         };
 
         let app = create_router(state);
@@ -1210,6 +1227,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -1226,7 +1244,6 @@ mod tests {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: vec![],
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },
@@ -1249,13 +1266,21 @@ mod tests {
             token_expiration_hours: 1,
         }));
 
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_stream_test_tl3"),
+        ));
+
         AppState {
             auth_service,
             camera_service: Arc::new(CameraService::new(repo.clone())),
-            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            media_service,
             config_service: Arc::new(ConfigService::new(repo)),
             stream_manager,
             event_service,
+            timelapse_service,
         }
     }
 
@@ -1320,6 +1345,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
 
         let state = build_yolo_test_state(
@@ -1410,6 +1436,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
 
         let streaming_config = StreamingConfig {
@@ -1466,6 +1493,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
 
         let state = build_yolo_test_state(
@@ -1580,6 +1608,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -1591,6 +1620,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -1607,7 +1637,6 @@ mod tests {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: vec![],
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },

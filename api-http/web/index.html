@@ -38,8 +38,12 @@
         <span>YOLO Detector</span>
       </button>
       <button class="nav-tab" role="tab" aria-selected="false" data-tab="recordings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/></svg>
         <span>Recordings</span>
+      </button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-tab="timelapses">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+        <span>Timelapses</span>
       </button>
       <button class="nav-tab" role="tab" aria-selected="false" data-tab="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -522,7 +526,66 @@
       </details>
     </section>
 
-    <!-- Tab 4: General Settings -->
+    <!-- Tab 5: Daily Timelapses -->
+    <section id="tab-timelapses" class="tab-panel" role="tabpanel" aria-label="Timelapses">
+      <div class="panel-header">
+        <div>
+          <h1 class="panel-title">Daily Timelapses</h1>
+          <p class="panel-subtitle">Today's periodic capture progress, on-demand generation, and stored daily MP4 summaries.</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" id="refresh-timelapses-btn" class="btn btn-secondary">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="generate-today-timelapse-btn" class="btn btn-primary">
+            <span id="generate-today-timelapse-spinner" class="spinner clip-btn-spinner hidden" aria-hidden="true"></span>
+            <span id="generate-today-timelapse-label">Generate Today's Timelapse</span>
+          </button>
+        </div>
+      </div>
+
+      <article id="timelapse-today-card" class="timelapse-today-card">
+        <div class="timelapse-today-header">
+          <div class="timelapse-today-heading">
+            <h2>Today's Capture Progress</h2>
+            <span id="timelapse-today-enabled-badge" class="badge badge-muted">Disabled</span>
+          </div>
+          <dl class="timelapse-today-summary">
+            <div class="timelapse-today-metric">
+              <dt>Date</dt>
+              <dd id="timelapse-today-date">—</dd>
+            </div>
+            <div class="timelapse-today-metric">
+              <dt>Interval</dt>
+              <dd id="timelapse-today-interval">30m</dd>
+            </div>
+            <div class="timelapse-today-metric">
+              <dt>Next Slot</dt>
+              <dd id="timelapse-today-next-capture">—</dd>
+            </div>
+            <div class="timelapse-today-metric">
+              <dt>Captured Today</dt>
+              <dd id="timelapse-today-total-frames">0</dd>
+            </div>
+          </dl>
+        </div>
+        <div id="timelapse-today-cameras" class="timelapse-today-cameras">
+          <!-- Rendered via JS -->
+        </div>
+      </article>
+
+      <div id="timelapses-grid" class="timelapses-grid">
+        <!-- Rendered via JS -->
+      </div>
+      <div id="timelapses-empty" class="empty-state hidden">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+        <h2>No daily timelapses generated yet</h2>
+        <p>Enable Daily Timelapse in Settings or generate today's video once periodic frames have been captured.</p>
+      </div>
+    </section>
+
+    <!-- Tab 6: General Settings -->
     <section id="tab-settings" class="tab-panel" role="tabpanel" aria-labelledby="General Settings">
       <div class="panel-header">
         <div>
@@ -620,6 +683,60 @@
                 <option value="delete_snapshot_only">Delete snapshot only (keep event record)</option>
               </select>
               <p class="field-hint">Choose whether expired events remove the full record or only the JPEG snapshot file.</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="settings-card" id="settings-timelapse-card">
+          <div class="card-header">
+            <h3>Daily Timelapse</h3>
+          </div>
+          <div class="card-body">
+            <div class="setting-toggle-row">
+              <div>
+                <label for="cfg-timelapse-enable" class="setting-toggle-title">Enable Daily Timelapse</label>
+                <p class="field-hint">Capture clock-aligned frames 24h a day and assemble a single daily MP4 across enabled cameras.</p>
+              </div>
+              <label class="switch-wrapper">
+                <input type="checkbox" id="cfg-timelapse-enable" name="timelapse_enable" role="switch">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+
+            <div class="setting-toggle-row">
+              <div>
+                <label for="cfg-timelapse-send-in-report" class="setting-toggle-title">Send in Daily Report</label>
+                <p class="field-hint">Attach the daily timelapse video when sending the midnight Telegram daily report.</p>
+              </div>
+              <label class="switch-wrapper">
+                <input type="checkbox" id="cfg-timelapse-send-in-report" name="timelapse_send_in_daily_report" role="switch">
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-timelapse-interval-minutes">Capture Interval (minutes)</label>
+              <div class="timelapse-interval-row">
+                <input type="number" id="cfg-timelapse-interval-minutes" name="timelapse_interval_minutes" class="form-input" min="5" max="180" step="1" aria-describedby="cfg-timelapse-interval-hint">
+                <div class="timelapse-preset-group" role="group" aria-label="Interval presets">
+                  <button type="button" class="btn btn-secondary btn-sm timelapse-preset-btn" data-interval="15" aria-pressed="false">15m</button>
+                  <button type="button" class="btn btn-secondary btn-sm timelapse-preset-btn" data-interval="30" aria-pressed="false">30m</button>
+                  <button type="button" class="btn btn-secondary btn-sm timelapse-preset-btn" data-interval="60" aria-pressed="false">60m</button>
+                </div>
+              </div>
+              <p id="cfg-timelapse-interval-hint" class="field-hint">Valid range: 5 to 180 minutes, aligned to local clock boundaries (:00, :15, :30, :45...).</p>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-timelapse-target-duration">Target Duration per Camera (seconds)</label>
+              <input type="number" id="cfg-timelapse-target-duration" name="timelapse_target_duration_per_camera_seconds" class="form-input" min="3" max="60" step="1" aria-describedby="cfg-timelapse-duration-hint">
+              <p id="cfg-timelapse-duration-hint" class="field-hint">Valid range: 3 to 60 seconds per camera segment (per-frame hold clamped to 0.05s–2.0s).</p>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-timelapse-retention-days">Video Retention (days)</label>
+              <input type="number" id="cfg-timelapse-retention-days" name="timelapse_retention_days" class="form-input" min="0" max="3650" step="1" aria-describedby="cfg-timelapse-retention-hint">
+              <p id="cfg-timelapse-retention-hint" class="field-hint">Days to keep generated MP4 files (0 = delete MP4 immediately after Telegram delivery).</p>
             </div>
           </div>
         </article>
@@ -892,17 +1009,71 @@
     </div>
   </dialog>
 
-  <!-- Confirmation Dialog -->
-  <dialog id="confirm-dialog" class="app-dialog confirm-dialog">
+  <!-- Daily Timelapse Video Modal -->
+  <dialog id="timelapse-video-dialog" class="app-dialog timelapse-video-dialog" closedby="any" aria-labelledby="timelapse-modal-title">
     <div class="dialog-header">
-      <h3 id="confirm-dialog-title">Confirm Action</h3>
+      <div class="dialog-title-group">
+        <h1 id="timelapse-modal-title">Daily Timelapse</h1>
+        <span id="timelapse-modal-subtitle" class="dialog-subtitle"></span>
+      </div>
+      <button type="button" id="timelapse-modal-close-btn" class="dialog-close-btn" aria-label="Close dialog" autofocus>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+
+    <div class="dialog-content">
+      <div class="timelapse-modal-viewport">
+        <video id="timelapse-modal-video" class="timelapse-modal-video" controls preload="metadata" playsinline></video>
+      </div>
+      <div id="timelapse-modal-error" class="alert alert-danger hidden" role="status" aria-live="polite">
+        <span id="timelapse-modal-error-msg">Unable to load timelapse video.</span>
+      </div>
+      <dl class="event-detail-meta timelapse-modal-meta">
+        <div class="event-detail-meta-item">
+          <dt>Cameras</dt>
+          <dd id="timelapse-modal-cameras">0</dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>Frames</dt>
+          <dd id="timelapse-modal-frames">0</dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>Duration</dt>
+          <dd id="timelapse-modal-duration">0s</dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>File Size</dt>
+          <dd id="timelapse-modal-size">0 B</dd>
+        </div>
+        <div class="event-detail-meta-item">
+          <dt>Daily Report</dt>
+          <dd id="timelapse-modal-report-status">—</dd>
+        </div>
+      </dl>
+    </div>
+
+    <div class="dialog-footer">
+      <div class="dialog-footer-left">
+        <button type="button" id="timelapse-modal-delete-btn" class="btn btn-danger">Delete</button>
+      </div>
+      <div class="dialog-footer-right">
+        <a id="timelapse-modal-download-link" class="btn btn-secondary" href="#" download>Download MP4</a>
+        <button type="button" id="timelapse-modal-footer-close-btn" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Confirmation Dialog -->
+  <dialog id="confirm-dialog" class="app-dialog confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <div class="dialog-header">
+      <h1 id="confirm-dialog-title">Confirm Action</h1>
     </div>
     <div class="dialog-content">
       <p id="confirm-dialog-message">Are you sure you want to proceed?</p>
     </div>
     <div class="dialog-footer">
-      <button id="confirm-cancel-btn" class="btn btn-secondary">Cancel</button>
-      <button id="confirm-ok-btn" class="btn btn-danger">Confirm</button>
+      <button type="button" id="confirm-cancel-btn" class="btn btn-secondary" autofocus>Cancel</button>
+      <button type="button" id="confirm-ok-btn" class="btn btn-danger">Confirm</button>
     </div>
   </dialog>
 

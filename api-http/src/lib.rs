@@ -3,7 +3,7 @@ use crate::{
     dto::*,
     routes::{
         auth_routes::*, camera_routes::*, config_routes::*, event_routes::*, media_routes::*,
-        stream_routes::*,
+        stream_routes::*, timelapse_routes::*,
     },
     state::AppState,
 };
@@ -81,6 +81,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::camera_routes::set_snapshot_method,
         crate::routes::camera_routes::set_multi_channel_detection,
         crate::routes::camera_routes::fix_snapshot_uri,
+        crate::routes::camera_routes::set_camera_timelapse,
         crate::routes::media_routes::get_snapshot,
         crate::routes::media_routes::detect_objects,
         crate::routes::media_routes::get_recording_summary,
@@ -103,6 +104,12 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::config_routes::update_manual_detection_config,
         crate::routes::config_routes::update_polling_config,
         crate::routes::config_routes::update_events_config,
+        crate::routes::config_routes::update_timelapse_config,
+        crate::routes::timelapse_routes::list_timelapses,
+        crate::routes::timelapse_routes::get_today_timelapse_status,
+        crate::routes::timelapse_routes::generate_timelapse,
+        crate::routes::timelapse_routes::stream_timelapse_video,
+        crate::routes::timelapse_routes::delete_timelapse,
     ),
     components(
         schemas(
@@ -116,6 +123,7 @@ impl utoipa::Modify for SecurityAddon {
             SetCredentialsRequest,
             SetSnapshotMethodRequest,
             SetMultiChannelDetectionRequest,
+            SetCameraTimelapseRequest,
             DetectedObjectResponse,
             DetectionResponse,
             EventResponse,
@@ -123,6 +131,11 @@ impl utoipa::Modify for SecurityAddon {
             EventStats,
             PurgeResult,
             PurgeEventsRequest,
+            DailyTimelapseResponse,
+            TimelapseCameraProgressResponse,
+            TimelapseTodayResponse,
+            GenerateTimelapseRequest,
+            GenerateTimelapseResponse,
             Recording,
             RecordingPlaybackPrefetchRequest,
             RecordingSegment,
@@ -131,12 +144,14 @@ impl utoipa::Modify for SecurityAddon {
             UpdateManualDetectionConfigRequest,
             UpdatePollingConfigRequest,
             UpdateEventsRetentionConfigRequest,
+            UpdateTimelapseConfigRequest,
             GenericMessageResponse,
             BotConfig,
             CameraEventType,
             DetectorConfig,
             ManualDetectionConfig,
             EventRetentionConfig,
+            TimelapseConfig,
             CleanupMode,
             ObjectClass,
         )
@@ -146,6 +161,7 @@ impl utoipa::Modify for SecurityAddon {
         (name = "Cameras", description = "Camera management endpoints"),
         (name = "Media", description = "Snapshots and YOLO detection endpoints"),
         (name = "Events", description = "Persisted camera detection event history"),
+        (name = "Timelapses", description = "Daily timelapse status, generation, streaming, and management"),
         (name = "Config", description = "Application and detector configuration")
     ),
     modifiers(&SecurityAddon),
@@ -202,6 +218,10 @@ pub fn create_router(state: AppState) -> Router {
             "/api/v1/cameras/{id}/fix-snapshot-uri",
             axum::routing::post(fix_snapshot_uri),
         )
+        .route(
+            "/api/v1/cameras/{id}/timelapse",
+            axum::routing::patch(set_camera_timelapse),
+        )
         // Media routes
         .route(
             "/api/v1/cameras/{id}/snapshot",
@@ -257,6 +277,24 @@ pub fn create_router(state: AppState) -> Router {
             "/api/v1/events/{id}/snapshot",
             axum::routing::get(get_event_snapshot),
         )
+        // Timelapse routes
+        .route("/api/v1/timelapses", axum::routing::get(list_timelapses))
+        .route(
+            "/api/v1/timelapses/today",
+            axum::routing::get(get_today_timelapse_status),
+        )
+        .route(
+            "/api/v1/timelapses/generate",
+            axum::routing::post(generate_timelapse),
+        )
+        .route(
+            "/api/v1/timelapses/{date}/video",
+            axum::routing::get(stream_timelapse_video),
+        )
+        .route(
+            "/api/v1/timelapses/{date}",
+            axum::routing::delete(delete_timelapse),
+        )
         // Config routes
         .route("/api/v1/config", axum::routing::get(get_config))
         .route("/api/v1/config/reset", axum::routing::post(reset_config))
@@ -279,6 +317,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/v1/config/events",
             axum::routing::patch(update_events_config),
+        )
+        .route(
+            "/api/v1/config/timelapse",
+            axum::routing::patch(update_timelapse_config),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

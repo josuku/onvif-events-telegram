@@ -12,9 +12,9 @@ use app_core::{
     },
     CameraId, ChatId, MessageId,
 };
-use app_services::{CameraService, ConfigService, MediaService};
+use app_services::{CameraService, ConfigService, MediaService, TimelapseService};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use onvif::onvif_rs_discovery_client::OnvifDiscoveryClient;
 use repository::memory_repository::MemoryRepository;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub struct AppCommandProcessor {
     pub camera_service: Arc<CameraService>,
     pub media_service: Arc<MediaService>,
     pub config_service: Arc<ConfigService>,
+    pub timelapse_service: Arc<TimelapseService>,
 }
 
 impl AppCommandProcessor {
@@ -35,6 +36,7 @@ impl AppCommandProcessor {
         camera_service: Arc<CameraService>,
         media_service: Arc<MediaService>,
         config_service: Arc<ConfigService>,
+        timelapse_service: Arc<TimelapseService>,
     ) -> Self {
         Self {
             repository,
@@ -42,6 +44,7 @@ impl AppCommandProcessor {
             camera_service,
             media_service,
             config_service,
+            timelapse_service,
         }
     }
 
@@ -477,6 +480,7 @@ CURRENT CONFIG
 🎯 Detector min confidence: {}
 🔎 Detection types: {}
 👁️ Manual detection enabled: {} (every {}s, types: {})
+🎞️ Daily timelapse: enabled={}, send_in_daily_report={}, interval={}m, target={}s/cam, retention={}d
 * available types: {}
 "#,
             config.polling_seconds,
@@ -490,6 +494,11 @@ CURRENT CONFIG
             config.manual_detection.enable,
             config.manual_detection.interval_seconds,
             object_classes_to_string(&config.manual_detection.types),
+            config.timelapse.enable,
+            config.timelapse.send_in_daily_report,
+            config.timelapse.interval_minutes,
+            config.timelapse.target_duration_per_camera_seconds,
+            config.timelapse.retention_days,
             object_classes_to_string(&available_types),
         );
         self.notifier
@@ -752,7 +761,7 @@ CURRENT CONFIG
                         }
                         match self
                             .notifier
-                            .send_video_message(&part_str, chat_id, Some(message_id))
+                            .send_video_message(&part_str, chat_id, Some(message_id), None)
                             .await
                         {
                             Ok(_) => {
@@ -1185,7 +1194,10 @@ CURRENT CONFIG
                                 )
                                 .await;
                         }
-                        match notifier.send_video_message(&part_str, chat_id, None).await {
+                        match notifier
+                            .send_video_message(&part_str, chat_id, None, None)
+                            .await
+                        {
                             Ok(_) => {
                                 tracing::info!("deleting file {part_str:?} after send");
                                 tokio::fs::remove_file(&part_str).await.ok();
@@ -1317,5 +1329,528 @@ CURRENT CONFIG
         );
         self.notifier.send_text_message(msg, vec![chat_id]).await;
         Ok(())
+    }
+
+    async fn timelapse_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()> {
+        let cfg = self.config_service.get_config().await.timelapse;
+        let status = self.timelapse_service.get_today_status().await?;
+        let next_slot = status
+            .next_capture_at
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "disabled".to_string());
+
+        let camera_lines: Vec<String> = if status.cameras.is_empty() {
+            vec!["  (no cameras registered)".to_string()]
+        } else {
+            status
+                .cameras
+                .iter()
+                .map(|c| {
+                    let state = if c.timelapse_enabled { "on" } else { "off" };
+                    format!(
+                        "  • {} ({}): {} ({} frames today)",
+                        c.camera_id, c.camera_name, state, c.frame_count
+                    )
+                })
+                .collect()
+        };
+
+        let msg = format!(
+            "🎞️ DAILY TIMELAPSE STATUS\n• Enabled: {}\n• Send in Daily Report: {}\n• Interval: {} min (next slot: {})\n• Target duration: {}s per camera\n• Retention: {} days\n• Today's frames: {}\n• Cameras:\n{}\n\nCommands:\n/timelapse enable <true|false>\n/timelapse send <true|false>\n/timelapse interval <5-180>\n/timelapse duration <3-60>\n/timelapse retention <days>\n/timelapse camera <id> <true|false>\n/timelapse generate [YYYY-MM-DD]",
+            status.enabled,
+            cfg.send_in_daily_report,
+            status.interval_minutes,
+            next_slot,
+            cfg.target_duration_per_camera_seconds,
+            cfg.retention_days,
+            status.total_frames,
+            camera_lines.join("\n"),
+        );
+        self.notifier.send_text_message(msg, vec![chat_id]).await;
+        Ok(())
+    }
+
+    async fn config_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        update: app_core::domain::config::TimelapseConfigUpdate,
+    ) -> anyhow::Result<()> {
+        match self.config_service.set_timelapse_config(update).await {
+            Ok(updated) => {
+                self.send_success(
+                    &format!(
+                        "Timelapse config updated: enable={}, send_in_daily_report={}, interval={}m, duration={}s/cam, retention={}d",
+                        updated.enable,
+                        updated.send_in_daily_report,
+                        updated.interval_minutes,
+                        updated.target_duration_per_camera_seconds,
+                        updated.retention_days,
+                    ),
+                    chat_id,
+                )
+                .await;
+            }
+            Err(err) => {
+                self.send_error(&err.to_string(), chat_id).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_camera_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        camera_id: CameraId,
+        enable: bool,
+    ) -> anyhow::Result<()> {
+        match self
+            .camera_service
+            .set_timelapse_enabled(camera_id, enable)
+            .await
+        {
+            Ok(_) => {
+                self.send_success(
+                    &format!("Timelapse set to '{}' for camera {}", enable, camera_id),
+                    chat_id,
+                )
+                .await;
+            }
+            Err(err) => {
+                self.send_error(&err.to_string(), chat_id).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn generate_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        date: Option<String>,
+    ) -> anyhow::Result<()> {
+        let target_date = match date {
+            Some(ref raw) => match app_core::domain::timelapse::parse_timelapse_date(raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    self.send_error("Invalid date format. Use YYYY-MM-DD.", chat_id)
+                        .await;
+                    return Ok(());
+                }
+            },
+            None => Local::now().date_naive(),
+        };
+
+        let handle = self.spawn_generate_timelapse(chat_id, target_date);
+        if cfg!(test) {
+            let _ = handle.await;
+        }
+        Ok(())
+    }
+}
+
+impl AppCommandProcessor {
+    fn spawn_generate_timelapse(
+        &self,
+        chat_id: ChatId,
+        target_date: NaiveDate,
+    ) -> tokio::task::JoinHandle<()> {
+        let timelapse_service = self.timelapse_service.clone();
+        let config_service = self.config_service.clone();
+        let notifier = self.notifier.clone();
+        let date_str = target_date.format("%Y-%m-%d").to_string();
+
+        tokio::spawn(async move {
+            notifier
+                .send_text_message(
+                    format!("⏳ Generating daily timelapse for {date_str}..."),
+                    vec![chat_id],
+                )
+                .await;
+
+            match timelapse_service.generate_timelapse(target_date).await {
+                Ok(None) => {
+                    notifier
+                        .send_text_message(
+                            format!("ℹ️ No timelapse frames captured for {date_str}."),
+                            vec![chat_id],
+                        )
+                        .await;
+                }
+                Ok(Some(record)) => {
+                    let retention_days = config_service.get_config().await.timelapse.retention_days;
+                    if let Err(err) = timelapse_service
+                        .deliver_timelapse_video(&*notifier, &record, &[chat_id], retention_days)
+                        .await
+                    {
+                        notifier
+                            .send_text_message(
+                                format!("❌ Failed delivering timelapse for {date_str}: {err}"),
+                                vec![chat_id],
+                            )
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    notifier
+                        .send_text_message(
+                            format!("❌ Failed generating timelapse for {date_str}: {err}"),
+                            vec![chat_id],
+                        )
+                        .await;
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_core::{
+        domain::{
+            camera::{
+                CameraConnectionData, CameraStatus, DeviceInfo, OnvifCameraEvent, SnapshotMethod,
+            },
+            config::{BotConfig, DetectorConfig, TimelapseConfig},
+            object::Object,
+        },
+        traits::{object_detector::ObjectDetector, onvif_camera_client::OnvifCameraClient},
+    };
+    use app_services::TimelapseEncoder;
+    use repository::db_store::DbStore;
+    use std::collections::HashMap;
+    use tokio::sync::Mutex;
+
+    struct DummyDetector;
+    impl ObjectDetector for DummyDetector {
+        fn detect(&mut self, _: &[u8], _: f32, _: &[ObjectClass]) -> anyhow::Result<Vec<Object>> {
+            Ok(vec![])
+        }
+    }
+
+    struct DummyOnvifClient;
+    #[async_trait]
+    impl OnvifCameraClient for DummyOnvifClient {
+        async fn get_snapshot_uri(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn get_rtsp_uri(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn get_rtsp_channels(&self) -> anyhow::Result<Vec<(String, String)>> {
+            Ok(vec![])
+        }
+        async fn snapshot(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn snapshot_via_rtsp_uri(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(vec![])
+        }
+        async fn get_event_message(&self) -> anyhow::Result<Option<OnvifCameraEvent>> {
+            Ok(None)
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn get_connection_data(&self) -> CameraConnectionData {
+            CameraConnectionData {
+                uri: "http://127.0.0.1/onvif".to_string(),
+                username: String::new(),
+                password: String::new(),
+            }
+        }
+        async fn create_user_and_fix_snapshot_uri(&self, _: &str, _: &str) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        async fn unsubscribe(&self) {}
+        async fn renew_subscription(&self, _: &str) {}
+        async fn get_device_info(&self) -> anyhow::Result<DeviceInfo> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[derive(Default)]
+    struct MockNotifier {
+        texts: Mutex<Vec<String>>,
+        videos: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl Notifier for MockNotifier {
+        async fn send_text_message(&self, message: String, _chat_ids: Vec<ChatId>) {
+            self.texts.lock().await.push(message);
+        }
+        async fn send_picture_message(
+            &self,
+            _: &str,
+            _: Vec<u8>,
+            _: ChatId,
+            _: CameraId,
+            _: &DateTime<Utc>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn send_text_with_picture_message(
+            &self,
+            _: String,
+            _: Vec<u8>,
+            _: Vec<ChatId>,
+            _: CameraId,
+            _: &DateTime<Utc>,
+        ) {
+        }
+        async fn send_video_message(
+            &self,
+            video_path: &str,
+            _chat_id: ChatId,
+            _message_id: Option<MessageId>,
+            caption: Option<&str>,
+        ) -> anyhow::Result<()> {
+            self.videos
+                .lock()
+                .await
+                .push((video_path.to_string(), caption.map(str::to_string)));
+            Ok(())
+        }
+        async fn send_text_message_with_buttons(
+            &self,
+            _: String,
+            _: Vec<Vec<(String, String)>>,
+            _: ChatId,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct MockEncoder;
+    #[async_trait]
+    impl TimelapseEncoder for MockEncoder {
+        async fn encode_timelapse(
+            &self,
+            cameras: &[api_camera::TimelapseCameraInput],
+            output_path: &std::path::Path,
+            _target_duration_per_camera_seconds: u64,
+        ) -> anyhow::Result<api_camera::TimelapseEncodeResult> {
+            if let Some(parent) = output_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(output_path, b"mp4").await?;
+            let frame_count: u32 = cameras.iter().map(|c| c.frames.len() as u32).sum();
+            Ok(api_camera::TimelapseEncodeResult {
+                video_path: output_path.to_path_buf(),
+                camera_count: cameras.len() as u32,
+                frame_count,
+                duration_secs: 10.0,
+                file_size_bytes: 3,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_timelapse_cmd_validates_date_and_delivers_video() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_cmd_tl_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 300,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+                timelapse: TimelapseConfig {
+                    enable: true,
+                    retention_days: 7,
+                    ..Default::default()
+                },
+            },
+            store,
+        ));
+        repo.add_camera(CameraData {
+            id: 1,
+            name: "Front".to_string(),
+            address: "uuid:1".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Api,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            timelapse_enabled: true,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                event_subscription_failures: 0,
+                api_snapshot_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let notifier = Arc::new(MockNotifier::default());
+        let camera_service = Arc::new(CameraService::new(repo.clone()));
+        let media_service = Arc::new(MediaService::new(
+            repo.clone(),
+            Arc::new(Mutex::new(DummyDetector)),
+        ));
+        let config_service = Arc::new(ConfigService::new(repo.clone()));
+        let timelapse_service = Arc::new(TimelapseService::with_encoder(
+            repo.clone(),
+            media_service.clone(),
+            &temp_dir,
+            Arc::new(MockEncoder),
+        ));
+
+        let processor = AppCommandProcessor::new(
+            repo,
+            notifier.clone(),
+            camera_service,
+            media_service,
+            config_service,
+            timelapse_service,
+        );
+
+        // Invalid date reports error without generating
+        processor
+            .generate_timelapse_cmd(100, Some("not-a-date".to_string()))
+            .await
+            .unwrap();
+        assert!(notifier.texts.lock().await[0].contains("Invalid date format"));
+
+        // Valid date with captured frame generates & sends video with caption
+        let snap_dir = temp_dir.join("snapshots/2026-12-06/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("120000.jpg"), b"jpg").unwrap();
+
+        processor
+            .generate_timelapse_cmd(100, Some("2026-12-06".to_string()))
+            .await
+            .unwrap();
+
+        let videos = notifier.videos.lock().await;
+        assert_eq!(videos.len(), 1);
+        assert!(videos[0].1.as_deref().unwrap().contains("2026-12-06"));
+        assert!(temp_dir.join("videos/2026-12-06.mp4").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn timelapse_status_cmd_reports_today_status_and_frame_counts() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_cmd_tl_status_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 300,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+                timelapse: TimelapseConfig {
+                    enable: true,
+                    interval_minutes: 30,
+                    ..Default::default()
+                },
+            },
+            store,
+        ));
+        repo.add_camera(CameraData {
+            id: 1,
+            name: "Front".to_string(),
+            address: "uuid:1".to_string(),
+            snapshot_uri: None,
+            snapshot_method: SnapshotMethod::Api,
+            rtsp_uri: None,
+            multi_channel_detection: false,
+            timelapse_enabled: true,
+            device_info: None,
+            onvif_client: Arc::new(DummyOnvifClient),
+            api_camera_client: None,
+            subscriptors: vec![],
+            status: CameraStatus {
+                last_polling: None,
+                last_error: None,
+                last_error_notified: false,
+                last_notification_by_chat_id: HashMap::new(),
+                event_subscription_failures: 0,
+                api_snapshot_failures: 0,
+            },
+        })
+        .await
+        .unwrap();
+
+        let today_str = Local::now().format("%Y-%m-%d").to_string();
+        let snap_dir = temp_dir.join("snapshots").join(&today_str).join("1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("080000.jpg"), b"jpg1").unwrap();
+        std::fs::write(snap_dir.join("083000.jpg"), b"jpg2").unwrap();
+
+        let notifier = Arc::new(MockNotifier::default());
+        let camera_service = Arc::new(CameraService::new(repo.clone()));
+        let media_service = Arc::new(MediaService::new(
+            repo.clone(),
+            Arc::new(Mutex::new(DummyDetector)),
+        ));
+        let config_service = Arc::new(ConfigService::new(repo.clone()));
+        let timelapse_service = Arc::new(TimelapseService::with_encoder(
+            repo.clone(),
+            media_service.clone(),
+            &temp_dir,
+            Arc::new(MockEncoder),
+        ));
+
+        let processor = AppCommandProcessor::new(
+            repo,
+            notifier.clone(),
+            camera_service,
+            media_service,
+            config_service,
+            timelapse_service,
+        );
+
+        processor.timelapse_status_cmd(100).await.unwrap();
+        let texts = notifier.texts.lock().await;
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("Enabled: true"));
+        assert!(texts[0].contains("Interval: 30 min (next slot:"));
+        assert!(!texts[0].contains("next slot: disabled"));
+        assert!(texts[0].contains("1 (Front): on (2 frames today)"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

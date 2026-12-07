@@ -42,7 +42,7 @@ impl std::str::FromStr for SnapshotMethod {
     }
 }
 
-#[derive(Clone, Debug, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CameraEventType {
@@ -125,6 +125,7 @@ pub struct CameraData {
     pub snapshot_method: SnapshotMethod,
     pub rtsp_uri: Option<String>,
     pub multi_channel_detection: bool, // only works with rtsp snapshot
+    pub timelapse_enabled: bool,
     pub device_info: Option<DeviceInfo>,
     pub onvif_client: Arc<dyn OnvifCameraClient>,
     pub api_camera_client: Option<Arc<dyn ApiCameraClient>>,
@@ -146,12 +147,14 @@ impl CameraData {
 - Uri: {:?}
 - Credentials: {}
 - Multi-channel detection: {}
+- Timelapse enabled: {}
 - Subscriptors: {}"#,
             self.id,
             self.name,
             conn_data.uri,
             credentials,
             self.multi_channel_detection,
+            self.timelapse_enabled,
             self.subscriptors.len(),
         )
     }
@@ -179,6 +182,7 @@ impl CameraData {
     - SnapshotUri: {}
     - RtspUri: {}
     - Multi-channel detection: {}
+    - Timelapse enabled: {}
     "#,
                 self.id,
                 self.name,
@@ -194,6 +198,7 @@ impl CameraData {
                 self.snapshot_uri.as_deref().unwrap_or_default(),
                 self.rtsp_uri.as_deref().unwrap_or_default(),
                 self.multi_channel_detection,
+                self.timelapse_enabled,
             )
         } else {
             format!(
@@ -206,6 +211,7 @@ impl CameraData {
     - SnapshotUri: {}
     - RtspUri: {}
     - Multi-channel detection: {}
+    - Timelapse enabled: {}
     - Subscriptors: {}"#,
                 self.id,
                 self.name,
@@ -216,6 +222,7 @@ impl CameraData {
                 self.snapshot_uri.as_deref().unwrap_or_default(),
                 self.rtsp_uri.as_deref().unwrap_or_default(),
                 self.multi_channel_detection,
+                self.timelapse_enabled,
                 self.subscriptors.len(),
             )
         }
@@ -228,7 +235,6 @@ pub struct CameraStatus {
     pub last_error: Option<DateTime<Utc>>,
     pub last_error_notified: bool,
     pub last_notification_by_chat_id: HashMap<ChatId, chrono::DateTime<Utc>>,
-    pub today_notifications: Vec<DateTime<Utc>>,
     pub event_subscription_failures: u32,
     pub api_snapshot_failures: u32,
 }
@@ -534,6 +540,7 @@ mod tests {
                 snapshot_method: SnapshotMethod::Api,
                 rtsp_uri: None,
                 multi_channel_detection: false,
+                timelapse_enabled: true,
                 device_info: None,
                 onvif_client: Arc::new(DummyOnvifClient),
                 api_camera_client: None,
@@ -543,7 +550,6 @@ mod tests {
                     last_error: None,
                     last_error_notified: false,
                     last_notification_by_chat_id: HashMap::new(),
-                    today_notifications: Vec::new(),
                     event_subscription_failures: 0,
                     api_snapshot_failures: 0,
                 },

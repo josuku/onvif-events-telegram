@@ -711,6 +711,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store.clone(),
         ));
@@ -723,6 +724,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Api,
             rtsp_uri: Some("rtsp://127.0.0.1:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: client.clone(),
             api_camera_client: None,
@@ -732,7 +734,6 @@ mod tests {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: vec![],
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },

@@ -1,4 +1,7 @@
-use crate::{CameraId, ChatId, MessageId, domain::object::ObjectClass};
+use crate::{
+    CameraId, ChatId, MessageId,
+    domain::{config::TimelapseConfigUpdate, object::ObjectClass},
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use thiserror::Error;
@@ -125,6 +128,23 @@ pub trait CommandProcessor: Send + Sync {
         types: Option<Vec<ObjectClass>>,
     ) -> anyhow::Result<()>;
     async fn get_manual_detection_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()>;
+    async fn timelapse_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()>;
+    async fn config_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        update: TimelapseConfigUpdate,
+    ) -> anyhow::Result<()>;
+    async fn set_camera_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        camera_id: CameraId,
+        enable: bool,
+    ) -> anyhow::Result<()>;
+    async fn generate_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        date: Option<String>,
+    ) -> anyhow::Result<()>;
 }
 
 #[derive(Error, Debug)]

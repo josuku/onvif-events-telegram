@@ -1,7 +1,9 @@
 use app_core::domain::{
     config::CleanupMode,
+    daily_report::DailyReportRecord,
     event::StoredEvent,
     object::ObjectClass,
+    timelapse::{TimelapseCameraProgress, TimelapseTodayStatus},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ pub struct CameraResponse {
     pub snapshot_uri: Option<String>,
     pub rtsp_uri: Option<String>,
     pub multi_channel_detection: bool,
+    pub timelapse_enabled: bool,
     pub subscriptors_count: usize,
     pub manufacturer: Option<String>,
     pub model: Option<String>,
@@ -39,6 +42,7 @@ impl From<app_services::CameraDto> for CameraResponse {
             snapshot_uri: dto.snapshot_uri,
             rtsp_uri: dto.rtsp_uri,
             multi_channel_detection: dto.multi_channel_detection,
+            timelapse_enabled: dto.timelapse_enabled,
             subscriptors_count: dto.subscriptors_count,
             manufacturer: dto.manufacturer,
             model: dto.model,
@@ -73,6 +77,11 @@ pub struct SetSnapshotMethodRequest {
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
 pub struct SetMultiChannelDetectionRequest {
+    pub enable: bool,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct SetCameraTimelapseRequest {
     pub enable: bool,
 }
 
@@ -129,6 +138,27 @@ pub struct UpdateEventsRetentionConfigRequest {
     pub max_storage_mb: Option<u64>,
     pub max_age_days: Option<u64>,
     pub cleanup_mode: Option<CleanupMode>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct UpdateTimelapseConfigRequest {
+    pub enable: Option<bool>,
+    pub send_in_daily_report: Option<bool>,
+    pub interval_minutes: Option<u64>,
+    pub target_duration_per_camera_seconds: Option<u64>,
+    pub retention_days: Option<u64>,
+}
+
+impl From<UpdateTimelapseConfigRequest> for app_core::domain::config::TimelapseConfigUpdate {
+    fn from(req: UpdateTimelapseConfigRequest) -> Self {
+        Self {
+            enable: req.enable,
+            send_in_daily_report: req.send_in_daily_report,
+            interval_minutes: req.interval_minutes,
+            target_duration_per_camera_seconds: req.target_duration_per_camera_seconds,
+            retention_days: req.retention_days,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Default)]
@@ -338,4 +368,93 @@ pub struct EventListResponse {
     pub page: u32,
     pub limit: u32,
     pub total_pages: u32,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct DailyTimelapseResponse {
+    pub date: String,
+    pub camera_count: u32,
+    pub frame_count: u32,
+    pub duration_secs: f64,
+    pub file_size_bytes: u64,
+    pub report_sent_at: Option<DateTime<Utc>>,
+}
+
+impl From<DailyReportRecord> for DailyTimelapseResponse {
+    fn from(record: DailyReportRecord) -> Self {
+        Self {
+            date: record.report_date,
+            camera_count: record.camera_count,
+            frame_count: record.frame_count,
+            duration_secs: record.duration_secs,
+            file_size_bytes: record.file_size_bytes,
+            report_sent_at: record.report_sent_at,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct TimelapseCameraProgressResponse {
+    pub camera_id: i64,
+    pub camera_name: String,
+    pub timelapse_enabled: bool,
+    pub frame_count: u32,
+}
+
+impl From<TimelapseCameraProgress> for TimelapseCameraProgressResponse {
+    fn from(p: TimelapseCameraProgress) -> Self {
+        Self {
+            camera_id: p.camera_id,
+            camera_name: p.camera_name,
+            timelapse_enabled: p.timelapse_enabled,
+            frame_count: p.frame_count,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct TimelapseTodayResponse {
+    pub date: String,
+    pub enabled: bool,
+    pub interval_minutes: u64,
+    pub next_capture_at: Option<DateTime<Utc>>,
+    pub total_frames: u32,
+    pub cameras: Vec<TimelapseCameraProgressResponse>,
+}
+
+impl From<TimelapseTodayStatus> for TimelapseTodayResponse {
+    fn from(status: TimelapseTodayStatus) -> Self {
+        Self {
+            date: status.date,
+            enabled: status.enabled,
+            interval_minutes: status.interval_minutes,
+            next_capture_at: status.next_capture_at,
+            total_frames: status.total_frames,
+            cameras: status
+                .cameras
+                .into_iter()
+                .map(TimelapseCameraProgressResponse::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Default)]
+pub struct GenerateTimelapseRequest {
+    #[serde(default)]
+    pub date: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct GenerateTimelapseResponse {
+    pub generated: bool,
+    pub date: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timelapse: Option<DailyTimelapseResponse>,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct TimelapseVideoQuery {
+    pub download: Option<bool>,
 }

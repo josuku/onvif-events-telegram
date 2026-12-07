@@ -3,7 +3,7 @@ use app_core::{
     CameraId, ChatId,
     domain::{
         camera::{CameraConnectionData, CameraData, CameraStatus, DeviceInfo, SnapshotMethod},
-        config::{BotConfig, CleanupMode},
+        config::{BotConfig, CleanupMode, TimelapseConfig},
         discovery_device::DiscoveryDevice,
         object::ObjectClass,
     },
@@ -14,7 +14,10 @@ use onvif::onvif_rs_camera_client::{
     create_onvif_camera_client, create_onvif_camera_client_with_rtsp_hint,
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::{Mutex, Notify},
+    time::timeout,
+};
 use tracing::{error, info, warn};
 use url::Url;
 
@@ -26,6 +29,7 @@ pub struct MemoryRepository {
     default_config: Mutex<BotConfig>,
     repo_store: Arc<DbStore>,
     daily_report_subscriptors: Mutex<Vec<ChatId>>,
+    config_notify: Arc<Notify>,
 }
 
 impl MemoryRepository {
@@ -36,7 +40,16 @@ impl MemoryRepository {
             default_config: Mutex::new(bot_config),
             repo_store,
             daily_report_subscriptors: Mutex::new(Vec::new()),
+            config_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn config_changed_notifier(&self) -> Arc<Notify> {
+        self.config_notify.clone()
+    }
+
+    pub fn db_store(&self) -> &Arc<DbStore> {
+        &self.repo_store
     }
 
     pub async fn load_from_store(&self) -> anyhow::Result<()> {
@@ -73,6 +86,7 @@ impl MemoryRepository {
                     .unwrap_or(SnapshotMethod::Api),
                 rtsp_uri: camera.rtsp_uri,
                 multi_channel_detection: camera.multi_channel_detection,
+                timelapse_enabled: camera.timelapse_enabled,
                 onvif_client: client,
                 api_camera_client: None,
                 device_info: None,
@@ -82,7 +96,6 @@ impl MemoryRepository {
                     last_error: None,
                     last_error_notified: false,
                     last_notification_by_chat_id: HashMap::new(),
-                    today_notifications: Vec::new(),
                     event_subscription_failures: 0,
                     api_snapshot_failures: 0,
                 },
@@ -174,16 +187,8 @@ impl MemoryRepository {
                 .status
                 .last_notification_by_chat_id
                 .insert(chat_id, now);
-            camera.status.today_notifications.push(now);
         } else {
             error!("camera {} not found", camera_id);
-        }
-    }
-
-    pub async fn clear_today_notifications(&self) {
-        let mut cameras = self.cameras.lock().await;
-        for (_, camera) in cameras.iter_mut() {
-            camera.status.today_notifications.clear();
         }
     }
 
@@ -367,7 +372,8 @@ impl MemoryRepository {
         let mut config = self.config.lock().await;
         let default_config = self.default_config.lock().await;
         self.repo_store.delete_config();
-        *config = default_config.clone()
+        *config = default_config.clone();
+        self.config_notify.notify_waiters();
     }
 
     pub async fn config_polling_seconds(&self, seconds: u64, chat_id: ChatId) {
@@ -454,6 +460,13 @@ impl MemoryRepository {
             config.events.cleanup_mode = mode;
         }
         self.repo_store.update_config(chat_id, &config);
+    }
+
+    pub async fn config_timelapse(&self, timelapse: TimelapseConfig, chat_id: ChatId) {
+        let mut config = self.config.lock().await;
+        config.timelapse = timelapse;
+        self.repo_store.update_config(chat_id, &config);
+        self.config_notify.notify_waiters();
     }
 
     pub async fn get_detector_types(&self) -> Vec<ObjectClass> {
@@ -617,6 +630,23 @@ impl MemoryRepository {
         Ok(())
     }
 
+    pub async fn update_timelapse_enabled(
+        &self,
+        camera_id: CameraId,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let mut cameras = self.cameras.lock().await;
+        match cameras.get_mut(&camera_id) {
+            Some(camera) => {
+                camera.timelapse_enabled = enabled;
+                self.repo_store
+                    .update_timelapse_enabled(camera_id, enabled);
+            }
+            None => bail!("cannot find camera {}", camera_id),
+        }
+        Ok(())
+    }
+
     pub async fn update_rtsp_uri_from_camera(
         &self,
         camera_id: CameraId,
@@ -679,6 +709,7 @@ impl MemoryRepository {
                     snapshot_method: SnapshotMethod::Api,
                     rtsp_uri,
                     multi_channel_detection: false,
+                    timelapse_enabled: true,
                     onvif_client: Arc::new(client),
                     api_camera_client: None,
                     device_info: None,
@@ -688,7 +719,6 @@ impl MemoryRepository {
                         last_error: None,
                         last_error_notified: false,
                         last_notification_by_chat_id: HashMap::new(),
-                        today_notifications: Vec::new(),
                         event_subscription_failures: 0,
                         api_snapshot_failures: 0,
                     },

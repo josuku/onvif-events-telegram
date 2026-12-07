@@ -3,7 +3,10 @@ use app_core::{
     CameraId, ChatId, EventId, SubscriptionId,
     domain::{
         camera::{CameraConnectionData, CameraEventType},
-        config::{BotConfig, DetectorConfig, EventRetentionConfig, ManualDetectionConfig},
+        config::{
+            BotConfig, DetectorConfig, EventRetentionConfig, ManualDetectionConfig, TimelapseConfig,
+        },
+        daily_report::{DailyCameraEventSummary, DailyReportRecord},
         event::{EventFilter, EventPage, NewStoredEvent, StoredEvent},
         object::{BoundingBox, Object, ObjectClass, object_classes_to_string, string_to_object_classes},
     },
@@ -26,6 +29,7 @@ pub struct DbCamera {
     pub snapshot_method: String,
     pub rtsp_uri: Option<String>,
     pub multi_channel_detection: bool,
+    pub timelapse_enabled: bool,
     pub subscriptors: Vec<ChatId>,
 }
 
@@ -97,7 +101,8 @@ impl DbStore {
                 snapshot_uri TEXT NULL,
                 snapshot_method TEXT NOT NULL DEFAULT 'api',
                 rtsp_uri TEXT NULL,
-                multi_channel_detection BOOLEAN NOT NULL DEFAULT 0
+                multi_channel_detection BOOLEAN NOT NULL DEFAULT 0,
+                timelapse_enabled BOOLEAN NOT NULL DEFAULT 1
             );
         ";
         connection.execute(query, ()).unwrap();
@@ -110,6 +115,10 @@ impl DbStore {
         let _ = connection.execute("ALTER TABLE cameras ADD COLUMN rtsp_uri TEXT NULL", ());
         let _ = connection.execute(
             "ALTER TABLE cameras ADD COLUMN multi_channel_detection BOOLEAN NOT NULL DEFAULT 0",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE cameras ADD COLUMN timelapse_enabled BOOLEAN NOT NULL DEFAULT 1",
             (),
         );
 
@@ -148,6 +157,11 @@ impl DbStore {
                 events_max_storage_mb INTEGER NOT NULL DEFAULT 1024,
                 events_max_age_days INTEGER NOT NULL DEFAULT 30,
                 events_cleanup_mode TEXT NOT NULL DEFAULT 'delete_all',
+                timelapse_enable BOOLEAN NOT NULL DEFAULT 0,
+                timelapse_send_in_daily_report BOOLEAN NOT NULL DEFAULT 1,
+                timelapse_interval_minutes INTEGER NOT NULL DEFAULT 30,
+                timelapse_target_duration_secs INTEGER NOT NULL DEFAULT 10,
+                timelapse_retention_days INTEGER NOT NULL DEFAULT 7,
                 updated_by_chat_id INTEGER NOT NULL
             );
         ";
@@ -175,6 +189,26 @@ impl DbStore {
         );
         let _ = connection.execute(
             "ALTER TABLE settings ADD COLUMN events_cleanup_mode TEXT NOT NULL DEFAULT 'delete_all'",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN timelapse_enable BOOLEAN NOT NULL DEFAULT 0",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN timelapse_send_in_daily_report BOOLEAN NOT NULL DEFAULT 1",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN timelapse_interval_minutes INTEGER NOT NULL DEFAULT 30",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN timelapse_target_duration_secs INTEGER NOT NULL DEFAULT 10",
+            (),
+        );
+        let _ = connection.execute(
+            "ALTER TABLE settings ADD COLUMN timelapse_retention_days INTEGER NOT NULL DEFAULT 7",
             (),
         );
 
@@ -206,6 +240,15 @@ impl DbStore {
                 CREATE INDEX IF NOT EXISTS idx_events_type_timestamp ON events(event_type, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_event_objects_class_event ON event_objects(object_class, event_id);
                 CREATE INDEX IF NOT EXISTS idx_event_objects_event_id ON event_objects(event_id);
+                CREATE TABLE IF NOT EXISTS daily_reports (
+                    report_date TEXT PRIMARY KEY,
+                    report_sent_at TEXT NULL,
+                    timelapse_video_path TEXT NULL,
+                    camera_count INTEGER NOT NULL DEFAULT 0,
+                    frame_count INTEGER NOT NULL DEFAULT 0,
+                    duration_secs REAL NOT NULL DEFAULT 0.0,
+                    file_size_bytes INTEGER NOT NULL DEFAULT 0
+                );
                 ",
             )
             .unwrap();
@@ -215,7 +258,7 @@ impl DbStore {
         let connection = self.connection.lock().unwrap();
 
         let mut stmt = connection.prepare(
-            "SELECT id, name, uri, address, username, password, snapshot_uri, snapshot_method, rtsp_uri, multi_channel_detection FROM cameras",
+            "SELECT id, name, uri, address, username, password, snapshot_uri, snapshot_method, rtsp_uri, multi_channel_detection, timelapse_enabled FROM cameras",
         )?;
 
         let stored_cameras = stmt.query_map([], |row| {
@@ -232,6 +275,7 @@ impl DbStore {
                     .unwrap_or_else(|_| "api".to_string()),
                 rtsp_uri: row.get("rtsp_uri")?,
                 multi_channel_detection: row.get("multi_channel_detection").unwrap_or(false),
+                timelapse_enabled: row.get("timelapse_enabled").unwrap_or(true),
                 subscriptors: Vec::new(),
             })
         })?;
@@ -377,6 +421,17 @@ impl DbStore {
             .unwrap();
     }
 
+    pub fn update_timelapse_enabled(&self, camera_id: CameraId, enabled: bool) {
+        let connection = self.connection.lock().unwrap();
+
+        connection
+            .execute(
+                "UPDATE cameras SET timelapse_enabled = ?1 WHERE id = ?2",
+                rusqlite::params![enabled, camera_id],
+            )
+            .unwrap();
+    }
+
     pub fn update_rtsp_uri_from_camera(&self, camera_id: CameraId, rtsp_uri: &str) {
         let connection = self.connection.lock().unwrap();
 
@@ -474,14 +529,14 @@ impl DbStore {
         connection
             .execute(
                 "INSERT OR REPLACE INTO settings 
-                        (id, polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, events_max_storage_mb, events_max_age_days, events_cleanup_mode, updated_by_chat_id)
-                      VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15);",
-                (
+                        (id, polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, events_max_storage_mb, events_max_age_days, events_cleanup_mode, timelapse_enable, timelapse_send_in_daily_report, timelapse_interval_minutes, timelapse_target_duration_secs, timelapse_retention_days, updated_by_chat_id)
+                      VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20);",
+                rusqlite::params![
                     bot_config.polling_seconds as i64,
                     bot_config.between_seconds as i64,
                     bot_config.send_errors,
                     bot_config.auto_renewal,
-                    bot_config.recording_clip,
+                    bot_config.recording_clip as i64,
                     bot_config.detector.enable,
                     bot_config.detector.min_confidence,
                     object_classes_to_string(&bot_config.detector.types),
@@ -491,8 +546,13 @@ impl DbStore {
                     bot_config.events.max_storage_mb as i64,
                     bot_config.events.max_age_days as i64,
                     bot_config.events.cleanup_mode.as_str(),
+                    bot_config.timelapse.enable,
+                    bot_config.timelapse.send_in_daily_report,
+                    bot_config.timelapse.interval_minutes as i64,
+                    bot_config.timelapse.target_duration_per_camera_seconds as i64,
+                    bot_config.timelapse.retention_days as i64,
                     chat_id,
-                ),
+                ],
             )
             .unwrap();
     }
@@ -500,7 +560,7 @@ impl DbStore {
     pub fn get_config(&self) -> anyhow::Result<Option<BotConfig>> {
         let connection = self.connection.lock().unwrap();
         let mut stmt = connection.prepare(
-            "SELECT polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, events_max_storage_mb, events_max_age_days, events_cleanup_mode FROM settings WHERE id = 1",
+            "SELECT polling_seconds, between_seconds, send_errors, auto_renewal, recording_clip, detector_enable, detector_min_confidence, detector_types, manual_detection_enable, manual_detection_interval, manual_detection_types, events_max_storage_mb, events_max_age_days, events_cleanup_mode, timelapse_enable, timelapse_send_in_daily_report, timelapse_interval_minutes, timelapse_target_duration_secs, timelapse_retention_days FROM settings WHERE id = 1",
         )?;
         let mut rows = stmt.query_map([], |row| {
             let polling_seconds: i64 = row.get(0)?;
@@ -524,6 +584,20 @@ impl DbStore {
             let events_cleanup_mode: String = row
                 .get(13)
                 .unwrap_or_else(|_| default_retention.cleanup_mode.as_str().to_string());
+            let default_timelapse = TimelapseConfig::default();
+            let timelapse_enable: bool = row.get(14).unwrap_or(default_timelapse.enable);
+            let timelapse_send_in_daily_report: bool = row
+                .get(15)
+                .unwrap_or(default_timelapse.send_in_daily_report);
+            let timelapse_interval_minutes: i64 = row
+                .get(16)
+                .unwrap_or(default_timelapse.interval_minutes as i64);
+            let timelapse_target_duration_secs: i64 = row
+                .get(17)
+                .unwrap_or(default_timelapse.target_duration_per_camera_seconds as i64);
+            let timelapse_retention_days: i64 = row
+                .get(18)
+                .unwrap_or(default_timelapse.retention_days as i64);
             Ok(BotConfig {
                 polling_seconds: polling_seconds as u64,
                 between_seconds: between_seconds as u64,
@@ -544,6 +618,13 @@ impl DbStore {
                     max_storage_mb: events_max_storage_mb.max(0) as u64,
                     max_age_days: events_max_age_days.max(0) as u64,
                     cleanup_mode: events_cleanup_mode.parse().unwrap_or_default(),
+                },
+                timelapse: TimelapseConfig {
+                    enable: timelapse_enable,
+                    send_in_daily_report: timelapse_send_in_daily_report,
+                    interval_minutes: timelapse_interval_minutes.max(1) as u64,
+                    target_duration_per_camera_seconds: timelapse_target_duration_secs.max(1) as u64,
+                    retention_days: timelapse_retention_days.max(0) as u64,
                 },
             })
         })?;
@@ -886,6 +967,275 @@ impl DbStore {
 
         Ok(())
     }
+
+    pub fn get_daily_event_summaries(
+        &self,
+        from_utc: DateTime<Utc>,
+        to_utc: DateTime<Utc>,
+    ) -> anyhow::Result<HashMap<CameraId, DailyCameraEventSummary>> {
+        let from_str = from_utc.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let to_str = to_utc.to_rfc3339_opts(SecondsFormat::Micros, true);
+
+        let connection = self.connection.lock().unwrap();
+        let mut summaries: HashMap<CameraId, DailyCameraEventSummary> = HashMap::new();
+
+        {
+            let mut stmt = connection.prepare(
+                "SELECT camera_id, event_type, COUNT(*)
+                 FROM events
+                 WHERE timestamp >= ?1 AND timestamp < ?2
+                 GROUP BY camera_id, event_type",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![&from_str, &to_str], |row| {
+                let camera_id: CameraId = row.get(0)?;
+                let event_type_raw: String = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                Ok((camera_id, event_type_raw, count))
+            })?;
+
+            for row in rows {
+                let (camera_id, event_type_raw, count) = row?;
+                let count = count.max(0) as u64;
+                if count == 0 {
+                    continue;
+                }
+                let event_type = event_type_raw
+                    .parse::<CameraEventType>()
+                    .unwrap_or(CameraEventType::Motion);
+                let entry = summaries.entry(camera_id).or_insert_with(|| {
+                    DailyCameraEventSummary {
+                        camera_id,
+                        ..Default::default()
+                    }
+                });
+                entry.total_events += count;
+                *entry.by_event_type.entry(event_type).or_insert(0) += count;
+            }
+        }
+
+        {
+            let mut stmt = connection.prepare(
+                "SELECT e.camera_id, eo.object_class, COUNT(*)
+                 FROM event_objects eo
+                 INNER JOIN events e ON e.id = eo.event_id
+                 WHERE e.timestamp >= ?1 AND e.timestamp < ?2
+                 GROUP BY e.camera_id, eo.object_class",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![&from_str, &to_str], |row| {
+                let camera_id: CameraId = row.get(0)?;
+                let class_raw: String = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                Ok((camera_id, class_raw, count))
+            })?;
+
+            let mut object_maps: HashMap<CameraId, HashMap<ObjectClass, u64>> = HashMap::new();
+            for row in rows {
+                let (camera_id, class_raw, count) = row?;
+                let count = count.max(0) as u64;
+                if count == 0 {
+                    continue;
+                }
+                let class = ObjectClass::from(class_raw.as_str());
+                *object_maps
+                    .entry(camera_id)
+                    .or_default()
+                    .entry(class)
+                    .or_insert(0) += count;
+            }
+
+            for (camera_id, map) in object_maps {
+                let entry = summaries.entry(camera_id).or_insert_with(|| {
+                    DailyCameraEventSummary {
+                        camera_id,
+                        ..Default::default()
+                    }
+                });
+                let mut counts: Vec<(ObjectClass, u64)> = map.into_iter().collect();
+                counts.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+                });
+                entry.by_object_class = counts;
+            }
+        }
+
+        Ok(summaries)
+    }
+
+    pub fn seed_daily_report_baseline_if_empty(
+        &self,
+        yesterday_date: &str,
+        seeded_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        let tx = connection.unchecked_transaction()?;
+        let sent_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM daily_reports WHERE report_sent_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if sent_count > 0 {
+            return Ok(false);
+        }
+
+        let ts_str = seeded_at.to_rfc3339_opts(SecondsFormat::Micros, true);
+        tx.execute(
+            "INSERT INTO daily_reports (report_date, report_sent_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(report_date) DO UPDATE SET report_sent_at = COALESCE(daily_reports.report_sent_at, excluded.report_sent_at)",
+            rusqlite::params![yesterday_date, &ts_str],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_latest_sent_daily_report_date(&self) -> anyhow::Result<Option<String>> {
+        let connection = self.connection.lock().unwrap();
+        let latest: Option<String> = connection.query_row(
+            "SELECT MAX(report_date) FROM daily_reports WHERE report_sent_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(latest)
+    }
+
+    pub fn is_daily_report_sent(&self, report_date: &str) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        let exists: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM daily_reports WHERE report_date = ?1 AND report_sent_at IS NOT NULL)",
+            rusqlite::params![report_date],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn mark_daily_report_sent(
+        &self,
+        report_date: &str,
+        sent_at: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let connection = self.connection.lock().unwrap();
+        let ts_str = sent_at.to_rfc3339_opts(SecondsFormat::Micros, true);
+        connection.execute(
+            "INSERT INTO daily_reports (report_date, report_sent_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(report_date) DO UPDATE SET report_sent_at = excluded.report_sent_at",
+            rusqlite::params![report_date, &ts_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_daily_report_record(
+        &self,
+        report_date: &str,
+    ) -> anyhow::Result<Option<DailyReportRecord>> {
+        let connection = self.connection.lock().unwrap();
+        let record = connection
+            .query_row(
+                "SELECT report_date, report_sent_at, timelapse_video_path, camera_count, frame_count, duration_secs, file_size_bytes
+                 FROM daily_reports
+                 WHERE report_date = ?1",
+                rusqlite::params![report_date],
+                map_daily_report_row,
+            )
+            .optional()?;
+        Ok(record)
+    }
+
+    pub fn upsert_daily_timelapse_metadata(
+        &self,
+        report_date: &str,
+        video_path: &str,
+        camera_count: u32,
+        frame_count: u32,
+        duration_secs: f64,
+        file_size_bytes: u64,
+    ) -> anyhow::Result<()> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "INSERT INTO daily_reports (report_date, timelapse_video_path, camera_count, frame_count, duration_secs, file_size_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(report_date) DO UPDATE SET
+                 timelapse_video_path = excluded.timelapse_video_path,
+                 camera_count = excluded.camera_count,
+                 frame_count = excluded.frame_count,
+                 duration_secs = excluded.duration_secs,
+                 file_size_bytes = excluded.file_size_bytes",
+            rusqlite::params![
+                report_date,
+                video_path,
+                camera_count as i64,
+                frame_count as i64,
+                duration_secs,
+                file_size_bytes as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_daily_timelapse_metadata(&self, report_date: &str) -> anyhow::Result<bool> {
+        let connection = self.connection.lock().unwrap();
+        let updated = connection.execute(
+            "UPDATE daily_reports
+             SET timelapse_video_path = NULL,
+                 camera_count = 0,
+                 frame_count = 0,
+                 duration_secs = 0.0,
+                 file_size_bytes = 0
+             WHERE report_date = ?1",
+            rusqlite::params![report_date],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn list_daily_timelapses(&self) -> anyhow::Result<Vec<DailyReportRecord>> {
+        let connection = self.connection.lock().unwrap();
+        let mut stmt = connection.prepare(
+            "SELECT report_date, report_sent_at, timelapse_video_path, camera_count, frame_count, duration_secs, file_size_bytes
+             FROM daily_reports
+             WHERE timelapse_video_path IS NOT NULL
+             ORDER BY report_date DESC",
+        )?;
+        let rows = stmt.query_map([], map_daily_report_row)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+}
+
+fn map_daily_report_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DailyReportRecord> {
+    let report_date: String = row.get(0)?;
+    let sent_at_raw: Option<String> = row.get(1)?;
+    let report_sent_at = match sent_at_raw {
+        Some(raw) => Some(
+            DateTime::parse_from_rfc3339(&raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    let timelapse_video_path: Option<String> = row.get(2)?;
+    let camera_count: i64 = row.get(3)?;
+    let frame_count: i64 = row.get(4)?;
+    let duration_secs: f64 = row.get(5)?;
+    let file_size_bytes: i64 = row.get(6)?;
+    Ok(DailyReportRecord {
+        report_date,
+        report_sent_at,
+        timelapse_video_path,
+        camera_count: camera_count.max(0) as u32,
+        frame_count: frame_count.max(0) as u32,
+        duration_secs,
+        file_size_bytes: file_size_bytes.max(0) as u64,
+    })
 }
 
 fn map_cleanup_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventCleanupTarget> {
@@ -1360,5 +1710,340 @@ mod tests {
             reloaded.events.cleanup_mode,
             CleanupMode::DeleteSnapshotOnly
         );
+    }
+
+    #[test]
+    fn test_db_store_migrates_legacy_cameras_table_and_persists_timelapse_enabled() {
+        let conn = Connection::open_in_memory().unwrap();
+        DbStore::configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cameras (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT,
+                uri TEXT,
+                address TEXT NOT NULL UNIQUE,
+                username TEXT,
+                password TEXT,
+                snapshot_uri TEXT NULL,
+                snapshot_method TEXT NOT NULL DEFAULT 'api',
+                rtsp_uri TEXT NULL,
+                multi_channel_detection BOOLEAN NOT NULL DEFAULT 0
+            );
+            INSERT INTO cameras (name, uri, address, username, password)
+            VALUES ('Front', 'http://192.168.1.10', 'uuid:10', 'admin', 'secret');",
+        )
+        .unwrap();
+
+        let store = DbStore {
+            connection: Mutex::new(conn),
+        };
+        store.create_tables();
+
+        let cameras = store.get_cameras().unwrap();
+        assert_eq!(cameras.len(), 1);
+        assert!(cameras[0].timelapse_enabled);
+
+        store.update_timelapse_enabled(cameras[0].id, false);
+        let updated = store.get_cameras().unwrap();
+        assert!(!updated[0].timelapse_enabled);
+
+        // Newly inserted cameras default to timelapse_enabled = true
+        let new_id = store
+            .insert_camera(
+                "Back",
+                "uuid:11",
+                &CameraConnectionData {
+                    uri: "http://192.168.1.11".to_string(),
+                    username: "admin".to_string(),
+                    password: "secret".to_string(),
+                },
+                &None,
+                &None,
+            )
+            .unwrap();
+        let all = store.get_cameras().unwrap();
+        let inserted = all.iter().find(|c| c.id == new_id).unwrap();
+        assert!(inserted.timelapse_enabled);
+    }
+
+    #[test]
+    fn test_db_store_migrates_legacy_settings_table_and_persists_timelapse_config() {
+        use app_core::domain::config::TimelapseConfig;
+
+        let conn = Connection::open_in_memory().unwrap();
+        DbStore::configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                polling_seconds INTEGER NOT NULL,
+                between_seconds INTEGER NOT NULL,
+                send_errors BOOLEAN NOT NULL,
+                auto_renewal BOOLEAN NOT NULL,
+                recording_clip INTEGER NOT NULL,
+                detector_enable BOOLEAN NOT NULL,
+                detector_min_confidence DECIMAL NOT NULL,
+                detector_types TEXT NOT NULL,
+                manual_detection_enable BOOLEAN NOT NULL DEFAULT 0,
+                manual_detection_interval INTEGER NOT NULL DEFAULT 30,
+                manual_detection_types TEXT NOT NULL DEFAULT '',
+                events_max_storage_mb INTEGER NOT NULL DEFAULT 1024,
+                events_max_age_days INTEGER NOT NULL DEFAULT 30,
+                events_cleanup_mode TEXT NOT NULL DEFAULT 'delete_all',
+                updated_by_chat_id INTEGER NOT NULL
+            );
+            INSERT INTO settings (
+                id, polling_seconds, between_seconds, send_errors, auto_renewal,
+                recording_clip, detector_enable, detector_min_confidence, detector_types,
+                manual_detection_enable, manual_detection_interval, manual_detection_types,
+                events_max_storage_mb, events_max_age_days, events_cleanup_mode,
+                updated_by_chat_id
+            ) VALUES (1, 2, 300, 1, 0, 15, 1, 0.5, 'person', 0, 30, '', 1024, 30, 'delete_all', 0);",
+        )
+        .unwrap();
+
+        let store = DbStore {
+            connection: Mutex::new(conn),
+        };
+        store.create_tables();
+
+        let loaded = store
+            .get_config()
+            .unwrap()
+            .expect("settings row should exist");
+        assert!(!loaded.timelapse.enable);
+        assert!(loaded.timelapse.send_in_daily_report);
+        assert_eq!(loaded.timelapse.interval_minutes, 30);
+        assert_eq!(loaded.timelapse.target_duration_per_camera_seconds, 10);
+        assert_eq!(loaded.timelapse.retention_days, 7);
+
+        let mut updated = loaded.clone();
+        updated.timelapse = TimelapseConfig {
+            enable: true,
+            send_in_daily_report: false,
+            interval_minutes: 15,
+            target_duration_per_camera_seconds: 20,
+            retention_days: 14,
+        };
+        store.update_config(0, &updated);
+
+        let reloaded = store
+            .get_config()
+            .unwrap()
+            .expect("updated settings row should exist");
+        assert_eq!(reloaded.timelapse, updated.timelapse);
+    }
+
+    #[test]
+    fn test_db_store_aggregates_daily_event_summaries_within_half_open_utc_window() {
+        use app_core::domain::daily_report::local_day_utc_window;
+        use chrono::{FixedOffset, NaiveDate};
+
+        let store = DbStore::new_in_memory().unwrap();
+        let tz = FixedOffset::east_opt(2 * 3600).unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let (start_utc, end_utc) = local_day_utc_window(date, &tz).unwrap();
+
+        // Just before start_utc -> belongs to previous day (excluded)
+        store
+            .insert_event(&NewStoredEvent {
+                camera_id: 1,
+                camera_name: "Front".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: start_utc - chrono::Duration::seconds(1),
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![make_obj(ObjectClass::Person)],
+            })
+            .unwrap();
+
+        // Exactly at start_utc -> included
+        store
+            .insert_event(&NewStoredEvent {
+                camera_id: 1,
+                camera_name: "Front".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: start_utc,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![make_obj(ObjectClass::Person), make_obj(ObjectClass::Car)],
+            })
+            .unwrap();
+
+        // Mid-day on same camera -> included
+        store
+            .insert_event(&NewStoredEvent {
+                camera_id: 1,
+                camera_name: "Front".to_string(),
+                event_type: CameraEventType::ManualDetection,
+                timestamp: start_utc + chrono::Duration::hours(10),
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![make_obj(ObjectClass::Person), make_obj(ObjectClass::Person)],
+            })
+            .unwrap();
+
+        // Just before end_utc on camera 2 -> included
+        store
+            .insert_event(&NewStoredEvent {
+                camera_id: 2,
+                camera_name: "Gate".to_string(),
+                event_type: CameraEventType::Tamper,
+                timestamp: end_utc - chrono::Duration::milliseconds(1),
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![],
+            })
+            .unwrap();
+
+        // Exactly at end_utc -> belongs to next day (excluded by half-open [start, end))
+        store
+            .insert_event(&NewStoredEvent {
+                camera_id: 2,
+                camera_name: "Gate".to_string(),
+                event_type: CameraEventType::Motion,
+                timestamp: end_utc,
+                snapshot_path: None,
+                snapshot_size_bytes: 0,
+                objects: vec![make_obj(ObjectClass::Dog)],
+            })
+            .unwrap();
+
+        let summaries = store.get_daily_event_summaries(start_utc, end_utc).unwrap();
+        assert_eq!(summaries.len(), 2);
+
+        let cam1 = summaries.get(&1).expect("camera 1 summary");
+        assert_eq!(cam1.camera_id, 1);
+        assert_eq!(cam1.total_events, 2);
+        assert_eq!(cam1.by_event_type.get(&CameraEventType::Motion), Some(&1));
+        assert_eq!(
+            cam1.by_event_type.get(&CameraEventType::ManualDetection),
+            Some(&1)
+        );
+        assert_eq!(cam1.by_event_type.get(&CameraEventType::Tamper), None);
+        assert_eq!(
+            cam1.by_object_class,
+            vec![(ObjectClass::Person, 3), (ObjectClass::Car, 1)]
+        );
+
+        let cam2 = summaries.get(&2).expect("camera 2 summary");
+        assert_eq!(cam2.camera_id, 2);
+        assert_eq!(cam2.total_events, 1);
+        assert_eq!(cam2.by_event_type.get(&CameraEventType::Tamper), Some(&1));
+        assert!(cam2.by_object_class.is_empty());
+    }
+
+    #[test]
+    fn test_db_store_daily_reports_ledger_seeding_idempotency_and_null_sent_at_handling() {
+        let store = DbStore::new_in_memory().unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 7, 10, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 2).unwrap();
+
+        assert_eq!(store.get_latest_sent_daily_report_date().unwrap(), None);
+        assert!(!store.is_daily_report_sent("2026-12-06").unwrap());
+
+        // Fresh empty database seeds yesterday's baseline once.
+        assert!(store.seed_daily_report_baseline_if_empty("2026-12-06", t1).unwrap());
+        assert!(!store.seed_daily_report_baseline_if_empty("2026-12-07", t2).unwrap());
+        assert_eq!(
+            store.get_latest_sent_daily_report_date().unwrap().as_deref(),
+            Some("2026-12-06")
+        );
+        assert!(store.is_daily_report_sent("2026-12-06").unwrap());
+
+        // A pre-existing row with report_sent_at = NULL (e.g. on-demand preview) does not count as sent.
+        {
+            let conn = store.connection.lock().unwrap();
+            conn.execute(
+                "INSERT INTO daily_reports (report_date, report_sent_at, timelapse_video_path, camera_count, frame_count, duration_secs, file_size_bytes)
+                 VALUES ('2026-12-07', NULL, '/tmp/2026-12-07.mp4', 2, 48, 20.0, 12345)",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(!store.is_daily_report_sent("2026-12-07").unwrap());
+        assert_eq!(
+            store.get_latest_sent_daily_report_date().unwrap().as_deref(),
+            Some("2026-12-06")
+        );
+
+        // Marking 2026-12-07 sent updates report_sent_at while preserving video metadata.
+        store.mark_daily_report_sent("2026-12-07", t2).unwrap();
+        store.mark_daily_report_sent("2026-12-07", t2).unwrap();
+        assert!(store.is_daily_report_sent("2026-12-07").unwrap());
+        assert_eq!(
+            store.get_latest_sent_daily_report_date().unwrap().as_deref(),
+            Some("2026-12-07")
+        );
+        let rec = store.get_daily_report_record("2026-12-07").unwrap().unwrap();
+        assert_eq!(rec.report_sent_at, Some(t2));
+        assert_eq!(
+            rec.timelapse_video_path.as_deref(),
+            Some("/tmp/2026-12-07.mp4")
+        );
+        assert_eq!(rec.camera_count, 2);
+        assert_eq!(rec.frame_count, 48);
+        assert_eq!(rec.file_size_bytes, 12345);
+    }
+
+    #[test]
+    fn test_db_store_daily_timelapse_metadata_upsert_list_and_clear_preserves_sent_at() {
+        let store = DbStore::new_in_memory().unwrap();
+        let sent_at = Utc.with_ymd_and_hms(2026, 12, 7, 0, 0, 2).unwrap();
+        store.mark_daily_report_sent("2026-12-06", sent_at).unwrap();
+
+        // Upsert on already-sent row preserves report_sent_at
+        store
+            .upsert_daily_timelapse_metadata(
+                "2026-12-06",
+                "/data/timelapse/videos/2026-12-06.mp4",
+                3,
+                144,
+                30.5,
+                2_500_000,
+            )
+            .unwrap();
+        let rec06 = store.get_daily_report_record("2026-12-06").unwrap().unwrap();
+        assert_eq!(rec06.report_sent_at, Some(sent_at));
+        assert_eq!(
+            rec06.timelapse_video_path.as_deref(),
+            Some("/data/timelapse/videos/2026-12-06.mp4")
+        );
+        assert_eq!(rec06.camera_count, 3);
+        assert_eq!(rec06.frame_count, 144);
+        assert!((rec06.duration_secs - 30.5).abs() < 1e-6);
+        assert_eq!(rec06.file_size_bytes, 2_500_000);
+
+        // Upsert on unsent row (e.g. today's on-demand build) leaves report_sent_at = None
+        store
+            .upsert_daily_timelapse_metadata(
+                "2026-12-07",
+                "/data/timelapse/videos/2026-12-07.mp4",
+                2,
+                20,
+                10.0,
+                900_000,
+            )
+            .unwrap();
+        assert!(!store.is_daily_report_sent("2026-12-07").unwrap());
+
+        // List returns newest first
+        let list = store.list_daily_timelapses().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].report_date, "2026-12-07");
+        assert_eq!(list[1].report_date, "2026-12-06");
+
+        // Clearing metadata removes video info while preserving report_sent_at
+        assert!(store.clear_daily_timelapse_metadata("2026-12-06").unwrap());
+        let cleared = store.get_daily_report_record("2026-12-06").unwrap().unwrap();
+        assert_eq!(cleared.report_sent_at, Some(sent_at));
+        assert_eq!(cleared.timelapse_video_path, None);
+        assert_eq!(cleared.camera_count, 0);
+        assert_eq!(cleared.frame_count, 0);
+        assert_eq!(cleared.file_size_bytes, 0);
+        assert!(store.is_daily_report_sent("2026-12-06").unwrap());
+
+        let list_after = store.list_daily_timelapses().unwrap();
+        assert_eq!(list_after.len(), 1);
+        assert_eq!(list_after[0].report_date, "2026-12-07");
     }
 }

@@ -3,6 +3,8 @@
  * Supports JWT authentication, Bearer tokens, and reactive error interception.
  */
 
+import { buildTimelapseVideoUrl } from './timelapse-helpers.js';
+
 export function parsePlaybackTimingHeaders(headers) {
   if (!headers || typeof headers.get !== 'function') {
     return { windowSeconds: undefined, prefetchLeadSeconds: undefined };
@@ -24,6 +26,7 @@ export class ApiClient {
   }
 
   getToken() {
+    if (typeof localStorage === 'undefined') return null;
     return localStorage.getItem(this.tokenKey);
   }
 
@@ -150,6 +153,13 @@ export class ApiClient {
     return await this.request(`/api/v1/cameras/${id}/name`, {
       method: 'PUT',
       body: { name },
+    });
+  }
+
+  async setCameraTimelapse(id, enable) {
+    return await this.request(`/api/v1/cameras/${id}/timelapse`, {
+      method: 'PATCH',
+      body: { enable: Boolean(enable) },
     });
   }
 
@@ -339,6 +349,51 @@ export class ApiClient {
     return await this.request('/api/v1/config/events', {
       method: 'PATCH',
       body: config,
+    });
+  }
+
+  async updateTimelapseConfig(config) {
+    return await this.request('/api/v1/config/timelapse', {
+      method: 'PATCH',
+      body: config,
+    });
+  }
+
+  // --- Daily Timelapse APIs ---
+  async getTimelapses() {
+    return await this.request('/api/v1/timelapses');
+  }
+
+  async getTodayTimelapseStatus() {
+    return await this.request('/api/v1/timelapses/today');
+  }
+
+  async generateTimelapse(date = null) {
+    const body = date ? { date } : {};
+    return await this.request('/api/v1/timelapses/generate', {
+      method: 'POST',
+      body,
+    });
+  }
+
+  async deleteTimelapse(date) {
+    return await this.request(`/api/v1/timelapses/${encodeURIComponent(date)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  getTimelapseVideoUrl(date, options = {}) {
+    return buildTimelapseVideoUrl(date, {
+      ...options,
+      token: this.getToken(),
+      download: Boolean(options.download),
+    });
+  }
+
+  getTimelapseDownloadUrl(date) {
+    return buildTimelapseVideoUrl(date, {
+      token: this.getToken(),
+      download: true,
     });
   }
 }

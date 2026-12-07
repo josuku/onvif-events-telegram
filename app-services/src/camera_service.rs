@@ -74,6 +74,7 @@ impl CameraService {
             snapshot_uri: camera.snapshot_uri.clone(),
             rtsp_uri: camera.rtsp_uri.clone(),
             multi_channel_detection: camera.multi_channel_detection,
+            timelapse_enabled: camera.timelapse_enabled,
             subscriptors_count: camera.subscriptors.len(),
             manufacturer: device_info.as_ref().map(|d| d.manufacturer.clone()),
             model: device_info.as_ref().map(|d| d.model.clone()),
@@ -108,6 +109,7 @@ impl CameraService {
             snapshot_method: SnapshotMethod::Api,
             rtsp_uri,
             multi_channel_detection: false,
+            timelapse_enabled: true,
             onvif_client: Arc::new(client),
             api_camera_client: None,
             device_info: None,
@@ -117,7 +119,6 @@ impl CameraService {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: Vec::new(),
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },
@@ -184,6 +185,20 @@ impl CameraService {
         );
         self.repository
             .update_multi_channel_detection(camera_id, enable)
+            .await
+    }
+
+    pub async fn set_timelapse_enabled(
+        &self,
+        camera_id: CameraId,
+        enabled: bool,
+    ) -> Result<()> {
+        info!(
+            "Setting timelapse_enabled for camera id {}: {}",
+            camera_id, enabled
+        );
+        self.repository
+            .update_timelapse_enabled(camera_id, enabled)
             .await
     }
 
@@ -356,6 +371,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -374,6 +390,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.50:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: client,
             api_camera_client: None,
@@ -383,7 +400,6 @@ mod tests {
                 last_error: None,
                 last_error_notified: false,
                 last_notification_by_chat_id: HashMap::new(),
-                today_notifications: vec![],
                 event_subscription_failures: 0,
                 api_snapshot_failures: 0,
             },
@@ -449,5 +465,17 @@ mod tests {
 
         service.delete_camera(1).await.unwrap();
         assert_eq!(stream_manager.active_worker_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_set_timelapse_enabled_updates_dto_and_sqlite() {
+        let (_repo, _factory, _stream_manager, service) = setup_service_with_camera().await;
+
+        assert!(service.get_camera_dto(1).await.unwrap().timelapse_enabled);
+        service.set_timelapse_enabled(1, false).await.unwrap();
+        assert!(!service.get_camera_dto(1).await.unwrap().timelapse_enabled);
+        service.set_timelapse_enabled(1, true).await.unwrap();
+        assert!(service.get_camera_dto(1).await.unwrap().timelapse_enabled);
+        assert!(service.set_timelapse_enabled(999, false).await.is_err());
     }
 }

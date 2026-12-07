@@ -5,7 +5,7 @@ mod manual_detection_checker;
 mod subscription_manager;
 
 use crate::app_command_processor::AppCommandProcessor;
-use crate::daily_report::manage_daily_report;
+use crate::daily_report::start_daily_report_loop;
 use crate::detection_checker::check_for_detections_in_cameras;
 use crate::manual_detection_checker::start_manual_detection_loop;
 use crate::subscription_manager::{close_subscriptions, renew_subscriptions};
@@ -71,6 +71,16 @@ async fn main() {
         config.http.recording_playback.clone(),
     ));
     let config_service = Arc::new(app_services::ConfigService::new(repository.clone()));
+    let timelapse_service = Arc::new(app_services::TimelapseService::new(
+        repository.clone(),
+        media_service.clone(),
+        &config.timelapse.dir,
+    ));
+    let daily_report_service = Arc::new(app_services::DailyReportService::with_timelapse(
+        repository.clone(),
+        notifier.clone(),
+        timelapse_service.clone(),
+    ));
 
     let app_command_processor: Arc<dyn CommandProcessor> = Arc::new(AppCommandProcessor::new(
         repository.clone(),
@@ -78,6 +88,7 @@ async fn main() {
         camera_service.clone(),
         media_service.clone(),
         config_service.clone(),
+        timelapse_service.clone(),
     ));
 
     let telegram_bot = Arc::new(TelegramBot::new(
@@ -96,6 +107,7 @@ async fn main() {
         config_service: config_service.clone(),
         stream_manager,
         event_service: event_service.clone(),
+        timelapse_service: timelapse_service.clone(),
     };
 
     let http_config = config.http.clone();
@@ -105,8 +117,11 @@ async fn main() {
         _ = start_http_server(http_state, http_config) => (),
         _ = start_event_persister(event_persister) => (),
         _ = start_event_retention_worker(event_service, repository.clone()) => (),
-        _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
+        _ = start_polling(repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
+        _ = start_daily_report_loop(daily_report_service, repository.clone()) => (),
         _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector, media_service.clone()) => (),
+        _ = start_timelapse_capture_loop(timelapse_service.clone(), repository.clone()) => (),
+        _ = start_timelapse_retention_worker(timelapse_service, repository.clone()) => (),
         _ = renew_subscriptions(repository.clone()) => (),
         _ = shutdown_signal() => {
             close_subscriptions(repository).await;
@@ -168,6 +183,73 @@ async fn start_event_retention_worker(
     }
 }
 
+async fn start_timelapse_capture_loop(
+    timelapse_service: Arc<app_services::TimelapseService>,
+    repository: Arc<MemoryRepository>,
+) {
+    let config_notify = repository.config_changed_notifier();
+    loop {
+        let notified = config_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let tl_cfg = repository.get_config().await.timelapse;
+        if !tl_cfg.enable {
+            notified.await;
+            continue;
+        }
+
+        let now = chrono::Local::now();
+        let next_slot = app_core::domain::timelapse::next_aligned_capture_slot(
+            now,
+            tl_cfg.interval_minutes,
+        );
+        let wait_duration = (next_slot - now)
+            .to_std()
+            .unwrap_or_else(|_| std::time::Duration::from_secs(1));
+
+        info!(
+            "Next timelapse capture slot at {} (in {}s, interval={}m)",
+            next_slot.format("%Y-%m-%d %H:%M:%S"),
+            wait_duration.as_secs(),
+            tl_cfg.interval_minutes
+        );
+
+        tokio::select! {
+            _ = tokio::time::sleep(wait_duration) => {
+                if repository.get_config().await.timelapse.enable {
+                    let summary = timelapse_service.capture_scheduled_snapshots().await;
+                    info!(
+                        "Timelapse capture slot complete: attempted={} captured={} failed={}",
+                        summary.attempted, summary.captured, summary.failed
+                    );
+                }
+            }
+            _ = &mut notified => {
+                info!("Timelapse config changed; recalculating next capture slot");
+            }
+        }
+    }
+}
+
+const TIMELAPSE_RETENTION_INTERVAL_SECS: u64 = 3600;
+
+async fn start_timelapse_retention_worker(
+    timelapse_service: Arc<app_services::TimelapseService>,
+    repository: Arc<MemoryRepository>,
+) {
+    loop {
+        let retention_days = repository.get_config().await.timelapse.retention_days;
+        if let Err(err) = timelapse_service.enforce_retention(retention_days).await {
+            error!("Timelapse retention cleanup failed: {}", err);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_secs(
+            TIMELAPSE_RETENTION_INTERVAL_SECS,
+        ))
+        .await;
+    }
+}
+
 fn read_config() -> AppConfig {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
@@ -183,13 +265,11 @@ async fn start_bot(telegram_bot: Arc<TelegramBot>) {
 }
 
 async fn start_polling(
-    notifier: Arc<dyn Notifier>,
     repository: Arc<MemoryRepository>,
     event_bus: Arc<EventBus>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
     media_service: Arc<app_services::MediaService>,
 ) {
-    let mut last_polling = chrono::Local::now();
     loop {
         check_for_detections_in_cameras(
             repository.clone(),
@@ -198,9 +278,6 @@ async fn start_polling(
             media_service.clone(),
         )
         .await;
-        manage_daily_report(notifier.clone(), repository.clone(), last_polling).await;
-
-        last_polling = chrono::Local::now();
 
         tokio::time::sleep(tokio::time::Duration::from_secs(
             repository.get_config().await.polling_seconds,
@@ -292,6 +369,11 @@ mod tests {
         assert_eq!(
             cfg.bot_config.events.cleanup_mode,
             app_core::domain::config::CleanupMode::DeleteAll
+        );
+        assert_eq!(cfg.timelapse.dir, "./data/timelapse");
+        assert_eq!(
+            cfg.bot_config.timelapse,
+            app_core::domain::config::TimelapseConfig::default()
         );
     }
 }

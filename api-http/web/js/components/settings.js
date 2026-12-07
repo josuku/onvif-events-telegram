@@ -1,4 +1,8 @@
 import { api } from '../api.js';
+import {
+  normalizeTimelapseConfig,
+  validateTimelapseSettings,
+} from '../timelapse-settings-helpers.js';
 
 export class SettingsComponent {
   constructor(app) {
@@ -12,6 +16,12 @@ export class SettingsComponent {
     this.maxStorageMbInput = document.getElementById('cfg-events-max-storage-mb');
     this.maxAgeDaysInput = document.getElementById('cfg-events-max-age-days');
     this.cleanupModeSelect = document.getElementById('cfg-events-cleanup-mode');
+    this.timelapseEnableSwitch = document.getElementById('cfg-timelapse-enable');
+    this.timelapseSendSwitch = document.getElementById('cfg-timelapse-send-in-report');
+    this.timelapseIntervalInput = document.getElementById('cfg-timelapse-interval-minutes');
+    this.timelapseTargetDurationInput = document.getElementById('cfg-timelapse-target-duration');
+    this.timelapseRetentionInput = document.getElementById('cfg-timelapse-retention-days');
+    this.timelapsePresetButtons = Array.from(document.querySelectorAll('.timelapse-preset-btn'));
 
     this.initEvents();
   }
@@ -38,6 +48,39 @@ export class SettingsComponent {
         }
       );
     });
+
+    // Timelapse interval quick presets (15m, 30m, 60m)
+    this.timelapsePresetButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = Number(btn.dataset.interval);
+        if (this.timelapseIntervalInput && Number.isFinite(val)) {
+          this.timelapseIntervalInput.value = String(val);
+          this.timelapseIntervalInput.setAttribute('aria-invalid', 'false');
+          this.syncIntervalPresets(val);
+        }
+      });
+    });
+
+    this.timelapseIntervalInput?.addEventListener('input', () => {
+      this.timelapseIntervalInput.setAttribute('aria-invalid', 'false');
+      const rawInterval = this.timelapseIntervalInput.value.trim();
+      this.syncIntervalPresets(rawInterval === '' ? Number.NaN : Number(rawInterval));
+    });
+    this.timelapseTargetDurationInput?.addEventListener('input', () => {
+      this.timelapseTargetDurationInput.setAttribute('aria-invalid', 'false');
+    });
+    this.timelapseRetentionInput?.addEventListener('input', () => {
+      this.timelapseRetentionInput.setAttribute('aria-invalid', 'false');
+    });
+  }
+
+  syncIntervalPresets(activeMinutes) {
+    this.timelapsePresetButtons.forEach((btn) => {
+      const presetVal = Number(btn.dataset.interval);
+      const isActive = presetVal === activeMinutes;
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      btn.classList.toggle('active', isActive);
+    });
   }
 
   async load() {
@@ -60,6 +103,27 @@ export class SettingsComponent {
       if (this.cleanupModeSelect) {
         this.cleanupModeSelect.value = eventsCfg.cleanup_mode || 'delete_all';
       }
+
+      const tlCfg = normalizeTimelapseConfig(config.timelapse);
+      if (this.timelapseEnableSwitch) {
+        this.timelapseEnableSwitch.checked = tlCfg.enable;
+      }
+      if (this.timelapseSendSwitch) {
+        this.timelapseSendSwitch.checked = tlCfg.send_in_daily_report;
+      }
+      if (this.timelapseIntervalInput) {
+        this.timelapseIntervalInput.value = tlCfg.interval_minutes;
+        this.timelapseIntervalInput.setAttribute('aria-invalid', 'false');
+      }
+      if (this.timelapseTargetDurationInput) {
+        this.timelapseTargetDurationInput.value = tlCfg.target_duration_per_camera_seconds;
+        this.timelapseTargetDurationInput.setAttribute('aria-invalid', 'false');
+      }
+      if (this.timelapseRetentionInput) {
+        this.timelapseRetentionInput.value = tlCfg.retention_days;
+        this.timelapseRetentionInput.setAttribute('aria-invalid', 'false');
+      }
+      this.syncIntervalPresets(tlCfg.interval_minutes);
     } catch (err) {
       console.error('Failed to load general settings:', err);
       this.app.showToast(`Error loading settings: ${err.message}`, 'error');
@@ -68,8 +132,6 @@ export class SettingsComponent {
 
   async saveSettings() {
     try {
-      this.app.showToast('Saving general settings...', 'info');
-
       const pollingConfig = {
         polling_seconds: parseInt(this.pollingSecondsInput.value, 10),
         between_seconds: parseInt(this.betweenSecondsInput.value, 10),
@@ -91,9 +153,34 @@ export class SettingsComponent {
         cleanup_mode: this.cleanupModeSelect?.value || 'delete_all',
       };
 
+      const timelapseValidation = validateTimelapseSettings({
+        enable: Boolean(this.timelapseEnableSwitch?.checked),
+        send_in_daily_report: Boolean(this.timelapseSendSwitch?.checked),
+        interval_minutes: this.timelapseIntervalInput?.value ?? 30,
+        target_duration_per_camera_seconds: this.timelapseTargetDurationInput?.value ?? 10,
+        retention_days: this.timelapseRetentionInput?.value ?? 7,
+      });
+
+      if (!timelapseValidation.valid) {
+        const fieldMap = {
+          interval_minutes: this.timelapseIntervalInput,
+          target_duration_per_camera_seconds: this.timelapseTargetDurationInput,
+          retention_days: this.timelapseRetentionInput,
+        };
+        const badEl = fieldMap[timelapseValidation.field];
+        if (badEl) {
+          badEl.setAttribute('aria-invalid', 'true');
+          badEl.focus();
+        }
+        this.app.showToast(timelapseValidation.error, 'error');
+        return;
+      }
+
+      this.app.showToast('Saving general settings...', 'info');
       await Promise.all([
         api.updatePollingConfig(pollingConfig),
         api.updateEventsRetentionConfig(eventsRetentionConfig),
+        api.updateTimelapseConfig(timelapseValidation.value),
       ]);
       this.app.showToast('General settings saved successfully!', 'success');
     } catch (err) {

@@ -1,5 +1,6 @@
 use app_services::{
     AuthService, CameraService, ConfigService, EventService, MediaService, StreamManager,
+    TimelapseService,
 };
 use std::sync::Arc;
 
@@ -11,4 +12,5 @@ pub struct AppState {
     pub config_service: Arc<ConfigService>,
     pub stream_manager: Arc<StreamManager>,
     pub event_service: Arc<EventService>,
+    pub timelapse_service: Arc<TimelapseService>,
 }
