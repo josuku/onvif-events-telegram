@@ -42,7 +42,7 @@ impl std::str::FromStr for SnapshotMethod {
     }
 }
 
-#[derive(Clone, Debug, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CameraEventType {
@@ -228,7 +228,6 @@ pub struct CameraStatus {
     pub last_error: Option<DateTime<Utc>>,
     pub last_error_notified: bool,
     pub last_notification_by_chat_id: HashMap<ChatId, chrono::DateTime<Utc>>,
-    pub today_notifications: Vec<DateTime<Utc>>,
     pub event_subscription_failures: u32,
     pub api_snapshot_failures: u32,
 }
@@ -543,7 +542,6 @@ mod tests {
                     last_error: None,
                     last_error_notified: false,
                     last_notification_by_chat_id: HashMap::new(),
-                    today_notifications: Vec::new(),
                     event_subscription_failures: 0,
                     api_snapshot_failures: 0,
                 },

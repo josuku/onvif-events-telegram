@@ -39,6 +39,10 @@ impl MemoryRepository {
         }
     }
 
+    pub fn db_store(&self) -> &Arc<DbStore> {
+        &self.repo_store
+    }
+
     pub async fn load_from_store(&self) -> anyhow::Result<()> {
         let cameras = match self.repo_store.get_cameras() {
             Ok(cameras) => cameras,
@@ -82,7 +86,6 @@ impl MemoryRepository {
                     last_error: None,
                     last_error_notified: false,
                     last_notification_by_chat_id: HashMap::new(),
-                    today_notifications: Vec::new(),
                     event_subscription_failures: 0,
                     api_snapshot_failures: 0,
                 },
@@ -174,16 +177,8 @@ impl MemoryRepository {
                 .status
                 .last_notification_by_chat_id
                 .insert(chat_id, now);
-            camera.status.today_notifications.push(now);
         } else {
             error!("camera {} not found", camera_id);
-        }
-    }
-
-    pub async fn clear_today_notifications(&self) {
-        let mut cameras = self.cameras.lock().await;
-        for (_, camera) in cameras.iter_mut() {
-            camera.status.today_notifications.clear();
         }
     }
 
@@ -688,7 +683,6 @@ impl MemoryRepository {
                         last_error: None,
                         last_error_notified: false,
                         last_notification_by_chat_id: HashMap::new(),
-                        today_notifications: Vec::new(),
                         event_subscription_failures: 0,
                         api_snapshot_failures: 0,
                     },
