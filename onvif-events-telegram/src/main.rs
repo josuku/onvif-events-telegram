@@ -5,7 +5,7 @@ mod manual_detection_checker;
 mod subscription_manager;
 
 use crate::app_command_processor::AppCommandProcessor;
-use crate::daily_report::manage_daily_report;
+use crate::daily_report::{init_daily_report, manage_daily_report};
 use crate::detection_checker::check_for_detections_in_cameras;
 use crate::manual_detection_checker::start_manual_detection_loop;
 use crate::subscription_manager::{close_subscriptions, renew_subscriptions};
@@ -71,6 +71,10 @@ async fn main() {
         config.http.recording_playback.clone(),
     ));
     let config_service = Arc::new(app_services::ConfigService::new(repository.clone()));
+    let daily_report_service = Arc::new(app_services::DailyReportService::new(
+        repository.clone(),
+        notifier.clone(),
+    ));
 
     let app_command_processor: Arc<dyn CommandProcessor> = Arc::new(AppCommandProcessor::new(
         repository.clone(),
@@ -105,7 +109,7 @@ async fn main() {
         _ = start_http_server(http_state, http_config) => (),
         _ = start_event_persister(event_persister) => (),
         _ = start_event_retention_worker(event_service, repository.clone()) => (),
-        _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
+        _ = start_polling(daily_report_service, repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
         _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector, media_service.clone()) => (),
         _ = renew_subscriptions(repository.clone()) => (),
         _ = shutdown_signal() => {
@@ -183,13 +187,13 @@ async fn start_bot(telegram_bot: Arc<TelegramBot>) {
 }
 
 async fn start_polling(
-    notifier: Arc<dyn Notifier>,
+    daily_report_service: Arc<app_services::DailyReportService>,
     repository: Arc<MemoryRepository>,
     event_bus: Arc<EventBus>,
     object_detector: Arc<Mutex<dyn ObjectDetector>>,
     media_service: Arc<app_services::MediaService>,
 ) {
-    let mut last_polling = chrono::Local::now();
+    init_daily_report(&daily_report_service).await;
     loop {
         check_for_detections_in_cameras(
             repository.clone(),
@@ -198,9 +202,7 @@ async fn start_polling(
             media_service.clone(),
         )
         .await;
-        manage_daily_report(notifier.clone(), repository.clone(), last_polling).await;
-
-        last_polling = chrono::Local::now();
+        manage_daily_report(&daily_report_service).await;
 
         tokio::time::sleep(tokio::time::Duration::from_secs(
             repository.get_config().await.polling_seconds,

@@ -1,6 +1,7 @@
 pub mod auth_service;
 pub mod camera_service;
 pub mod config_service;
+pub mod daily_report_service;
 pub mod dtos;
 pub mod event_persister;
 pub mod event_service;
@@ -11,6 +12,7 @@ pub mod stream_manager;
 pub use auth_service::{AuthError, AuthService};
 pub use camera_service::CameraService;
 pub use config_service::ConfigService;
+pub use daily_report_service::DailyReportService;
 pub use dtos::*;
 pub use event_persister::EventPersister;
 pub use event_service::{EventService, EventServiceError};
