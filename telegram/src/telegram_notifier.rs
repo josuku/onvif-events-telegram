@@ -106,6 +106,7 @@ impl Notifier for TelegramNotifier {
         video_path: &str,
         chat_id: ChatId,
         message_id: Option<MessageId>,
+        caption: Option<&str>,
     ) -> anyhow::Result<()> {
         let bytes = tokio::fs::read(video_path)
             .await
@@ -118,7 +119,6 @@ impl Notifier for TelegramNotifier {
             .to_string();
 
         let file = InputFile::memory(bytes).file_name(file_name);
-        // let file = InputFile::file(video_path);
         let chat_id = teloxide::prelude::ChatId(chat_id);
 
         let client = teloxide::net::default_reqwest_settings()
@@ -128,17 +128,16 @@ impl Notifier for TelegramNotifier {
 
         let bot_to_send_video = Bot::with_client(self.client.token(), client);
 
-        let result = if let Some(message_id) = message_id {
+        let mut request = bot_to_send_video.send_video(chat_id, file);
+        if let Some(message_id) = message_id {
             let message_id = teloxide::types::MessageId(message_id);
-            bot_to_send_video
-                .send_video(chat_id, file)
-                .reply_parameters(ReplyParameters::new(message_id))
-                .await
-        } else {
-            bot_to_send_video.send_video(chat_id, file).await
-        };
+            request = request.reply_parameters(ReplyParameters::new(message_id));
+        }
+        if let Some(caption) = caption {
+            request = request.caption(caption);
+        }
 
-        if let Err(err) = result {
+        if let Err(err) = request.await {
             bail!("{:?}", err)
         }
         Ok(())

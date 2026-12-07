@@ -1,3 +1,4 @@
+use crate::timelapse_service::TimelapseService;
 use anyhow::Result;
 use app_core::{
     CameraId,
@@ -11,7 +12,7 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use repository::memory_repository::MemoryRepository;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const TOP_OBJECT_CLASSES_LIMIT: usize = 5;
 
@@ -20,6 +21,7 @@ const TOP_OBJECT_CLASSES_LIMIT: usize = 5;
 pub struct DailyReportService {
     repository: Arc<MemoryRepository>,
     notifier: Arc<dyn Notifier>,
+    timelapse_service: Option<Arc<TimelapseService>>,
     process_lock: Mutex<()>,
 }
 
@@ -28,6 +30,20 @@ impl DailyReportService {
         Self {
             repository,
             notifier,
+            timelapse_service: None,
+            process_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn with_timelapse(
+        repository: Arc<MemoryRepository>,
+        notifier: Arc<dyn Notifier>,
+        timelapse_service: Arc<TimelapseService>,
+    ) -> Self {
+        Self {
+            repository,
+            notifier,
+            timelapse_service: Some(timelapse_service),
             process_lock: Mutex::new(()),
         }
     }
@@ -117,8 +133,35 @@ impl DailyReportService {
 
         let chat_ids = self.repository.get_daily_report_subscriptors().await;
         let now_utc = now.with_timezone(&Utc);
+        let tl_cfg = self.repository.get_config().await.timelapse;
+
+        let timelapse_record = if tl_cfg.enable
+            && let Some(tl) = &self.timelapse_service
+        {
+            match tl
+                .generate_timelapse_with_today(yesterday, now.date_naive())
+                .await
+            {
+                Ok(record) => record,
+                Err(err) => {
+                    error!(
+                        "Failed generating daily timelapse for {}: {}",
+                        yesterday_str, err
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         if chat_ids.is_empty() {
+            if tl_cfg.retention_days == 0
+                && let Some(tl) = &self.timelapse_service
+                && timelapse_record.is_some()
+            {
+                let _ = tl.delete_timelapse_video(yesterday_str).await;
+            }
             db.mark_daily_report_sent(yesterday_str, now_utc)?;
             return Ok(false);
         }
@@ -128,7 +171,41 @@ impl DailyReportService {
         let report = Self::format_daily_report(yesterday, now_utc, &cameras, &summaries);
 
         info!("Sending daily report for {}", yesterday_str);
-        self.notifier.send_text_message(report, chat_ids).await;
+        self.notifier.send_text_message(report, chat_ids.clone()).await;
+
+        if let Some(tl) = &self.timelapse_service {
+            if tl_cfg.enable
+                && let Some(ref record) = timelapse_record
+            {
+                if tl_cfg.send_in_daily_report {
+                    if let Err(err) = tl
+                        .deliver_timelapse_video(
+                            &*self.notifier,
+                            record,
+                            &chat_ids,
+                            tl_cfg.retention_days,
+                        )
+                        .await
+                    {
+                        error!(
+                            "Failed delivering daily timelapse for {}: {}",
+                            yesterday_str, err
+                        );
+                    }
+                } else if tl_cfg.retention_days == 0 {
+                    let _ = tl.delete_timelapse_video(yesterday_str).await;
+                }
+            }
+
+            if tl_cfg.retention_days > 0
+                && let Err(err) = tl
+                    .enforce_retention_at(tl_cfg.retention_days, now.date_naive())
+                    .await
+            {
+                warn!("Timelapse retention cleanup failed during rollover: {}", err);
+            }
+        }
+
         db.mark_daily_report_sent(yesterday_str, now_utc)?;
         Ok(true)
     }
@@ -296,14 +373,27 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SentVideo {
+        video_path: String,
+        chat_id: ChatId,
+        message_id: Option<MessageId>,
+        caption: Option<String>,
+    }
+
     #[derive(Default)]
     struct MockNotifier {
         sent_texts: Mutex<Vec<(String, Vec<ChatId>)>>,
+        sent_videos: Mutex<Vec<SentVideo>>,
     }
 
     impl MockNotifier {
         async fn sent(&self) -> Vec<(String, Vec<ChatId>)> {
             self.sent_texts.lock().await.clone()
+        }
+
+        async fn sent_videos(&self) -> Vec<SentVideo> {
+            self.sent_videos.lock().await.clone()
         }
     }
 
@@ -336,10 +426,17 @@ mod tests {
 
         async fn send_video_message(
             &self,
-            _: &str,
-            _: ChatId,
-            _: Option<MessageId>,
+            video_path: &str,
+            chat_id: ChatId,
+            message_id: Option<MessageId>,
+            caption: Option<&str>,
         ) -> anyhow::Result<()> {
+            self.sent_videos.lock().await.push(SentVideo {
+                video_path: video_path.to_string(),
+                chat_id,
+                message_id,
+                caption: caption.map(str::to_string),
+            });
             Ok(())
         }
 
@@ -630,5 +727,279 @@ mod tests {
             text.contains("objects: person 10, car 8, dog 6, cat 4, bicycle 2 (+2 more)"),
             "unexpected object truncation formatting:\n{text}"
         );
+    }
+
+    struct DummyDetector;
+    impl app_core::traits::object_detector::ObjectDetector for DummyDetector {
+        fn detect(
+            &mut self,
+            _: &[u8],
+            _: f32,
+            _: &[ObjectClass],
+        ) -> anyhow::Result<Vec<Object>> {
+            Ok(vec![])
+        }
+    }
+
+    struct StubTimelapseEncoder {
+        should_fail: bool,
+    }
+
+    #[async_trait]
+    impl crate::timelapse_service::TimelapseEncoder for StubTimelapseEncoder {
+        async fn encode_timelapse(
+            &self,
+            cameras: &[api_camera::TimelapseCameraInput],
+            output_path: &std::path::Path,
+            _target_duration_per_camera_seconds: u64,
+        ) -> anyhow::Result<api_camera::TimelapseEncodeResult> {
+            if self.should_fail {
+                anyhow::bail!("simulated ffmpeg failure");
+            }
+            if let Some(parent) = output_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(output_path, b"mp4-bytes").await?;
+            let frame_count: u32 = cameras.iter().map(|c| c.frames.len() as u32).sum();
+            let camera_count = cameras.len() as u32;
+            Ok(api_camera::TimelapseEncodeResult {
+                video_path: output_path.to_path_buf(),
+                camera_count,
+                frame_count,
+                duration_secs: (camera_count as f64) * 10.0,
+                file_size_bytes: 9,
+            })
+        }
+    }
+
+    static TEST_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    async fn make_timelapse_report_env(
+        timelapse_cfg: app_core::domain::config::TimelapseConfig,
+        encoder_should_fail: bool,
+    ) -> (
+        std::path::PathBuf,
+        Arc<DbStore>,
+        Arc<MemoryRepository>,
+        Arc<MockNotifier>,
+        Arc<crate::TimelapseService>,
+        DailyReportService,
+    ) {
+        let seq = TEST_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "oet_daily_tl_test_{}_{}_{}",
+            std::process::id(),
+            seq,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let bot_config = BotConfig {
+            polling_seconds: 1,
+            between_seconds: 300,
+            send_errors: false,
+            auto_renewal: false,
+            recording_clip: 15,
+            detector: DetectorConfig {
+                enable: false,
+                min_confidence: 0.5,
+                types: vec![],
+            },
+            manual_detection: Default::default(),
+            events: Default::default(),
+            timelapse: timelapse_cfg,
+        };
+        let repo = Arc::new(MemoryRepository::new(bot_config, store.clone()));
+        let notifier = Arc::new(MockNotifier::default());
+        let media_service = Arc::new(crate::MediaService::new(
+            repo.clone(),
+            Arc::new(Mutex::new(DummyDetector)),
+        ));
+        let encoder = Arc::new(StubTimelapseEncoder {
+            should_fail: encoder_should_fail,
+        });
+        let tl_service = Arc::new(crate::TimelapseService::with_encoder(
+            repo.clone(),
+            media_service,
+            &temp_dir,
+            encoder,
+        ));
+        let report_service =
+            DailyReportService::with_timelapse(repo.clone(), notifier.clone(), tl_service.clone());
+        (temp_dir, store, repo, notifier, tl_service, report_service)
+    }
+
+    #[tokio::test]
+    async fn daily_report_attaches_timelapse_with_caption_when_enabled() {
+        let (temp_dir, store, repo, notifier, _tl, service) = make_timelapse_report_env(
+            app_core::domain::config::TimelapseConfig {
+                enable: true,
+                send_in_daily_report: true,
+                retention_days: 7,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let tz = FixedOffset::east_opt(0).unwrap();
+        repo.add_camera(make_camera(1, "Front", true, None))
+            .await
+            .unwrap();
+        repo.subscribe_to_daily_report(501, true).await;
+        store
+            .seed_daily_report_baseline_if_empty(
+                "2026-12-05",
+                Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap(),
+            )
+            .unwrap();
+
+        let snap_dir = temp_dir.join("snapshots/2026-12-06/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("100000.jpg"), b"jpg").unwrap();
+
+        let rollover = tz.with_ymd_and_hms(2026, 12, 7, 0, 0, 3).unwrap();
+        assert!(service.process_pending_report_at(rollover).await.unwrap());
+
+        assert_eq!(notifier.sent().await.len(), 1);
+        let videos = notifier.sent_videos().await;
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].chat_id, 501);
+        let caption = videos[0].caption.as_deref().unwrap();
+        assert!(caption.contains("2026-12-06"));
+        assert!(caption.contains("1 camera"));
+        assert!(caption.contains("1 frame"));
+
+        // Raw snapshots cleaned up, MP4 retained on disk & DB
+        assert!(!temp_dir.join("snapshots/2026-12-06").exists());
+        assert!(temp_dir.join("videos/2026-12-06.mp4").exists());
+        let rec = store.get_daily_report_record("2026-12-06").unwrap().unwrap();
+        assert!(rec.report_sent_at.is_some());
+        assert!(rec.timelapse_video_path.is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn daily_report_respects_send_in_daily_report_false_and_zero_frames() {
+        let (temp_dir, store, repo, notifier, _tl, service) = make_timelapse_report_env(
+            app_core::domain::config::TimelapseConfig {
+                enable: true,
+                send_in_daily_report: false,
+                retention_days: 7,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let tz = FixedOffset::east_opt(0).unwrap();
+        repo.add_camera(make_camera(1, "Front", true, None))
+            .await
+            .unwrap();
+        repo.subscribe_to_daily_report(502, true).await;
+        store
+            .seed_daily_report_baseline_if_empty(
+                "2026-12-05",
+                Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap(),
+            )
+            .unwrap();
+
+        let snap_dir = temp_dir.join("snapshots/2026-12-06/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("100000.jpg"), b"jpg").unwrap();
+
+        let rollover1 = tz.with_ymd_and_hms(2026, 12, 7, 0, 0, 3).unwrap();
+        assert!(service.process_pending_report_at(rollover1).await.unwrap());
+        assert_eq!(notifier.sent().await.len(), 1);
+        assert!(notifier.sent_videos().await.is_empty());
+        assert!(temp_dir.join("videos/2026-12-06.mp4").exists());
+
+        // Next day with send_in_daily_report=true but 0 frames sends text-only
+        let mut updated_cfg = repo.get_config().await.timelapse;
+        updated_cfg.send_in_daily_report = true;
+        repo.config_timelapse(updated_cfg, 0).await;
+        let rollover2 = tz.with_ymd_and_hms(2026, 12, 8, 0, 0, 3).unwrap();
+        assert!(service.process_pending_report_at(rollover2).await.unwrap());
+        assert_eq!(notifier.sent().await.len(), 2);
+        assert!(notifier.sent_videos().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn daily_report_deletes_mp4_immediately_when_retention_days_is_zero() {
+        let (temp_dir, store, repo, notifier, _tl, service) = make_timelapse_report_env(
+            app_core::domain::config::TimelapseConfig {
+                enable: true,
+                send_in_daily_report: true,
+                retention_days: 0,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let tz = FixedOffset::east_opt(0).unwrap();
+        repo.add_camera(make_camera(1, "Front", true, None))
+            .await
+            .unwrap();
+        repo.subscribe_to_daily_report(503, true).await;
+        store
+            .seed_daily_report_baseline_if_empty(
+                "2026-12-05",
+                Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap(),
+            )
+            .unwrap();
+
+        let snap_dir = temp_dir.join("snapshots/2026-12-06/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("100000.jpg"), b"jpg").unwrap();
+
+        let rollover = tz.with_ymd_and_hms(2026, 12, 7, 0, 0, 3).unwrap();
+        assert!(service.process_pending_report_at(rollover).await.unwrap());
+        assert_eq!(notifier.sent_videos().await.len(), 1);
+        assert!(!temp_dir.join("videos/2026-12-06.mp4").exists());
+        let rec = store.get_daily_report_record("2026-12-06").unwrap().unwrap();
+        assert!(rec.report_sent_at.is_some());
+        assert_eq!(rec.timelapse_video_path, None);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn daily_report_still_sends_text_when_timelapse_encoding_fails() {
+        let (temp_dir, store, repo, notifier, _tl, service) = make_timelapse_report_env(
+            app_core::domain::config::TimelapseConfig {
+                enable: true,
+                send_in_daily_report: true,
+                retention_days: 7,
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let tz = FixedOffset::east_opt(0).unwrap();
+        repo.add_camera(make_camera(1, "Front", true, None))
+            .await
+            .unwrap();
+        repo.subscribe_to_daily_report(504, true).await;
+        store
+            .seed_daily_report_baseline_if_empty(
+                "2026-12-05",
+                Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap(),
+            )
+            .unwrap();
+
+        let snap_dir = temp_dir.join("snapshots/2026-12-06/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("100000.jpg"), b"jpg").unwrap();
+
+        let rollover = tz.with_ymd_and_hms(2026, 12, 7, 0, 0, 3).unwrap();
+        assert!(service.process_pending_report_at(rollover).await.unwrap());
+        assert_eq!(notifier.sent().await.len(), 1);
+        assert!(notifier.sent_videos().await.is_empty());
+        assert!(store.is_daily_report_sent("2026-12-06").unwrap());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
