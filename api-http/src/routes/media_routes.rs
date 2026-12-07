@@ -909,6 +909,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store.clone(),
         ));
@@ -920,6 +921,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: None,
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient),
             api_camera_client: Some(mock_api),

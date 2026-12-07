@@ -564,6 +564,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -575,6 +576,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -818,6 +820,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -829,6 +832,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: None,
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -1208,6 +1212,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {
@@ -1317,6 +1322,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
 
         let state = build_yolo_test_state(
@@ -1407,6 +1413,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
 
         let streaming_config = StreamingConfig {
@@ -1463,6 +1470,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
 
         let state = build_yolo_test_state(
@@ -1577,6 +1585,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -1588,6 +1597,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Rtsp,
             rtsp_uri: Some("rtsp://192.168.1.77:554/stream1".to_string()),
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(DummyOnvifClient {
                 conn: CameraConnectionData {

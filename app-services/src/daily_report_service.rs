@@ -367,6 +367,7 @@ mod tests {
             snapshot_method: SnapshotMethod::Api,
             rtsp_uri: None,
             multi_channel_detection: false,
+            timelapse_enabled: true,
             device_info: None,
             onvif_client: Arc::new(MockOnvifClient { connected }),
             api_camera_client: None,
@@ -410,6 +411,7 @@ mod tests {
             },
             manual_detection: Default::default(),
             events: Default::default(),
+            timelapse: Default::default(),
         };
         let repo = Arc::new(MemoryRepository::new(bot_config, store.clone()));
         let notifier = Arc::new(MockNotifier::default());

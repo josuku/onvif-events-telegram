@@ -19,6 +19,7 @@ pub struct CameraResponse {
     pub snapshot_uri: Option<String>,
     pub rtsp_uri: Option<String>,
     pub multi_channel_detection: bool,
+    pub timelapse_enabled: bool,
     pub subscriptors_count: usize,
     pub manufacturer: Option<String>,
     pub model: Option<String>,
@@ -39,6 +40,7 @@ impl From<app_services::CameraDto> for CameraResponse {
             snapshot_uri: dto.snapshot_uri,
             rtsp_uri: dto.rtsp_uri,
             multi_channel_detection: dto.multi_channel_detection,
+            timelapse_enabled: dto.timelapse_enabled,
             subscriptors_count: dto.subscriptors_count,
             manufacturer: dto.manufacturer,
             model: dto.model,
@@ -73,6 +75,11 @@ pub struct SetSnapshotMethodRequest {
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
 pub struct SetMultiChannelDetectionRequest {
+    pub enable: bool,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct SetCameraTimelapseRequest {
     pub enable: bool,
 }
 
@@ -129,6 +136,15 @@ pub struct UpdateEventsRetentionConfigRequest {
     pub max_storage_mb: Option<u64>,
     pub max_age_days: Option<u64>,
     pub cleanup_mode: Option<CleanupMode>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema, Debug, Clone)]
+pub struct UpdateTimelapseConfigRequest {
+    pub enable: Option<bool>,
+    pub send_in_daily_report: Option<bool>,
+    pub interval_minutes: Option<u64>,
+    pub target_duration_per_camera_seconds: Option<u64>,
+    pub retention_days: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Debug, Clone, Default)]

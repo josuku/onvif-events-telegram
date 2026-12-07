@@ -12,6 +12,7 @@ pub struct CameraDto {
     pub snapshot_uri: Option<String>,
     pub rtsp_uri: Option<String>,
     pub multi_channel_detection: bool,
+    pub timelapse_enabled: bool,
     pub subscriptors_count: usize,
     pub manufacturer: Option<String>,
     pub model: Option<String>,

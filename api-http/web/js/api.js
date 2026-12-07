@@ -153,6 +153,13 @@ export class ApiClient {
     });
   }
 
+  async setCameraTimelapse(id, enable) {
+    return await this.request(`/api/v1/cameras/${id}/timelapse`, {
+      method: 'PATCH',
+      body: { enable: Boolean(enable) },
+    });
+  }
+
   // --- Media & Snapshot APIs ---
   getSnapshotUrl(id, t = Date.now()) {
     const token = this.getToken();
@@ -337,6 +344,13 @@ export class ApiClient {
 
   async updateEventsRetentionConfig(config) {
     return await this.request('/api/v1/config/events', {
+      method: 'PATCH',
+      body: config,
+    });
+  }
+
+  async updateTimelapseConfig(config) {
+    return await this.request('/api/v1/config/timelapse', {
       method: 'PATCH',
       body: config,
     });

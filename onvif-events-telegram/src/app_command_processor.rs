@@ -477,6 +477,7 @@ CURRENT CONFIG
 🎯 Detector min confidence: {}
 🔎 Detection types: {}
 👁️ Manual detection enabled: {} (every {}s, types: {})
+🎞️ Daily timelapse: enabled={}, send_in_daily_report={}, interval={}m, target={}s/cam, retention={}d
 * available types: {}
 "#,
             config.polling_seconds,
@@ -490,6 +491,11 @@ CURRENT CONFIG
             config.manual_detection.enable,
             config.manual_detection.interval_seconds,
             object_classes_to_string(&config.manual_detection.types),
+            config.timelapse.enable,
+            config.timelapse.send_in_daily_report,
+            config.timelapse.interval_minutes,
+            config.timelapse.target_duration_per_camera_seconds,
+            config.timelapse.retention_days,
             object_classes_to_string(&available_types),
         );
         self.notifier
@@ -1316,6 +1322,128 @@ CURRENT CONFIG
             status_str, config.manual_detection.interval_seconds, types_str
         );
         self.notifier.send_text_message(msg, vec![chat_id]).await;
+        Ok(())
+    }
+
+    async fn timelapse_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()> {
+        let cfg = self.config_service.get_config().await.timelapse;
+        let cameras = self.camera_service.get_cameras().await;
+        let next_slot = if cfg.enable {
+            let now = chrono::Local::now();
+            app_core::domain::timelapse::next_aligned_capture_slot(now, cfg.interval_minutes)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        } else {
+            "disabled".to_string()
+        };
+
+        let camera_lines: Vec<String> = if cameras.is_empty() {
+            vec!["  (no cameras registered)".to_string()]
+        } else {
+            cameras
+                .iter()
+                .map(|c| {
+                    let state = if c.timelapse_enabled { "on" } else { "off" };
+                    format!("  • {} ({}): {}", c.id, c.name, state)
+                })
+                .collect()
+        };
+
+        let msg = format!(
+            "🎞️ DAILY TIMELAPSE STATUS\n• Enabled: {}\n• Send in Daily Report: {}\n• Interval: {} min (next slot: {})\n• Target duration: {}s per camera\n• Retention: {} days\n• Cameras:\n{}\n\nCommands:\n/timelapse enable <true|false>\n/timelapse send <true|false>\n/timelapse interval <5-180>\n/timelapse duration <3-60>\n/timelapse retention <days>\n/timelapse camera <id> <true|false>\n/timelapse generate [YYYY-MM-DD]",
+            cfg.enable,
+            cfg.send_in_daily_report,
+            cfg.interval_minutes,
+            next_slot,
+            cfg.target_duration_per_camera_seconds,
+            cfg.retention_days,
+            camera_lines.join("\n"),
+        );
+        self.notifier.send_text_message(msg, vec![chat_id]).await;
+        Ok(())
+    }
+
+    async fn config_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        enable: Option<bool>,
+        send_in_daily_report: Option<bool>,
+        interval_minutes: Option<u64>,
+        target_duration_secs: Option<u64>,
+        retention_days: Option<u64>,
+    ) -> anyhow::Result<()> {
+        match self
+            .config_service
+            .set_timelapse_config(
+                enable,
+                send_in_daily_report,
+                interval_minutes,
+                target_duration_secs,
+                retention_days,
+            )
+            .await
+        {
+            Ok(updated) => {
+                self.send_success(
+                    &format!(
+                        "Timelapse config updated: enable={}, send_in_daily_report={}, interval={}m, duration={}s/cam, retention={}d",
+                        updated.enable,
+                        updated.send_in_daily_report,
+                        updated.interval_minutes,
+                        updated.target_duration_per_camera_seconds,
+                        updated.retention_days,
+                    ),
+                    chat_id,
+                )
+                .await;
+            }
+            Err(err) => {
+                self.send_error(&err.to_string(), chat_id).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_camera_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        camera_id: CameraId,
+        enable: bool,
+    ) -> anyhow::Result<()> {
+        match self
+            .camera_service
+            .set_timelapse_enabled(camera_id, enable)
+            .await
+        {
+            Ok(_) => {
+                self.send_success(
+                    &format!("Timelapse set to '{}' for camera {}", enable, camera_id),
+                    chat_id,
+                )
+                .await;
+            }
+            Err(err) => {
+                self.send_error(&err.to_string(), chat_id).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn generate_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        date: Option<String>,
+    ) -> anyhow::Result<()> {
+        let target = date.unwrap_or_else(|| "today".to_string());
+        self.notifier
+            .send_text_message(
+                format!(
+                    "⏳ On-demand timelapse generation for {} is not yet available (pending Ticket 03).",
+                    target
+                ),
+                vec![chat_id],
+            )
+            .await;
         Ok(())
     }
 }

@@ -6,3 +6,4 @@ pub mod error_message;
 pub mod event;
 pub mod event_bus;
 pub mod object;
+pub mod timelapse;

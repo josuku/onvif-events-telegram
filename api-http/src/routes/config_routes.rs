@@ -2,6 +2,7 @@ use crate::{
     dto::{
         GenericMessageResponse, UpdateDetectorConfigRequest, UpdateEventsRetentionConfigRequest,
         UpdateManualDetectionConfigRequest, UpdatePollingConfigRequest,
+        UpdateTimelapseConfigRequest,
     },
     state::AppState,
 };
@@ -274,6 +275,46 @@ pub async fn update_events_config(
     }))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/api/v1/config/timelapse",
+    tag = "Config",
+    request_body = UpdateTimelapseConfigRequest,
+    responses(
+        (status = 200, description = "Timelapse config updated", body = GenericMessageResponse),
+        (status = 400, description = "Validation failed", body = GenericMessageResponse)
+    )
+)]
+pub async fn update_timelapse_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateTimelapseConfigRequest>,
+) -> Result<Json<GenericMessageResponse>, (StatusCode, Json<GenericMessageResponse>)> {
+    state
+        .config_service
+        .set_timelapse_config(
+            req.enable,
+            req.send_in_daily_report,
+            req.interval_minutes,
+            req.target_duration_per_camera_seconds,
+            req.retention_days,
+        )
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(GenericMessageResponse {
+                    success: false,
+                    message: e.to_string(),
+                }),
+            )
+        })?;
+
+    Ok(Json(GenericMessageResponse {
+        success: true,
+        message: "Timelapse configuration updated successfully".to_string(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{ApiDoc, create_router, state::AppState};
@@ -325,6 +366,7 @@ mod tests {
                 },
                 manual_detection: Default::default(),
                 events: Default::default(),
+                timelapse: Default::default(),
             },
             store,
         ));
@@ -394,5 +436,147 @@ mod tests {
 
         let openapi = ApiDoc::openapi();
         assert!(openapi.paths.paths.contains_key("/api/v1/config/events"));
+    }
+
+    #[tokio::test]
+    async fn test_patch_timelapse_config_validates_persists_and_registers_openapi() {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join("oet_http_config_timelapse_test");
+        let event_service = Arc::new(EventService::new(store.clone(), temp_dir));
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: false,
+                    min_confidence: 0.5,
+                    types: vec![],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+                timelapse: Default::default(),
+            },
+            store,
+        ));
+        let stream_manager = Arc::new(StreamManager::new(
+            repo.clone(),
+            StreamingConfig::default(),
+        ));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(DummyDetector));
+        let auth_service = Arc::new(AuthService::new(AuthConfig {
+            enabled: true,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            jwt_secret: "test-jwt-secret".to_string(),
+            token_expiration_hours: 1,
+        }));
+        let state = AppState {
+            auth_service: auth_service.clone(),
+            camera_service: Arc::new(CameraService::new(repo.clone())),
+            media_service: Arc::new(MediaService::new(repo.clone(), detector)),
+            config_service: Arc::new(ConfigService::new(repo)),
+            stream_manager,
+            event_service,
+        };
+        let token = auth_service
+            .login(&LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+        let app = create_router(state);
+
+        // Invalid interval returns 400 Bad Request
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config/timelapse")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"interval_minutes":4}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid target_duration returns 400 Bad Request
+        let bad_dur_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config/timelapse")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"target_duration_per_camera_seconds":61}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dur_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid PATCH updates and persists
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config/timelapse")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"enable":true,"send_in_daily_report":false,"interval_minutes":15,"target_duration_per_camera_seconds":20,"retention_days":14}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/config")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let cfg: BotConfig =
+            serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(cfg.timelapse.enable);
+        assert!(!cfg.timelapse.send_in_daily_report);
+        assert_eq!(cfg.timelapse.interval_minutes, 15);
+        assert_eq!(cfg.timelapse.target_duration_per_camera_seconds, 20);
+        assert_eq!(cfg.timelapse.retention_days, 14);
+
+        let openapi = ApiDoc::openapi();
+        assert!(openapi.paths.paths.contains_key("/api/v1/config/timelapse"));
+    }
+
+    #[test]
+    fn test_embedded_web_assets_include_daily_timelapse_settings_and_camera_toggle() {
+        let html = crate::WebAssets::get("index.html").expect("index.html embedded");
+        let html_str = std::str::from_utf8(&html.data).unwrap();
+        assert!(html_str.contains("id=\"settings-timelapse-card\""));
+        assert!(html_str.contains("id=\"cfg-timelapse-enable\""));
+        assert!(html_str.contains("id=\"cfg-timelapse-interval-minutes\""));
+
+        let cameras_js = crate::WebAssets::get("js/components/cameras.js").expect("cameras.js embedded");
+        let cameras_str = std::str::from_utf8(&cameras_js.data).unwrap();
+        assert!(cameras_str.contains("camera-timelapse-toggle"));
+        assert!(cameras_str.contains("setCameraTimelapse"));
+
+        assert!(crate::WebAssets::get("js/timelapse-settings-helpers.js").is_some());
     }
 }

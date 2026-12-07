@@ -8,6 +8,7 @@ pub mod event_service;
 pub mod media_service;
 pub mod playback_cache;
 pub mod stream_manager;
+pub mod timelapse_service;
 
 pub use auth_service::{AuthError, AuthService};
 pub use camera_service::CameraService;
@@ -25,3 +26,4 @@ pub use stream_manager::{
     FfmpegFrameSourceFactory, FrameSource, FrameSourceFactory, StreamKey, StreamManager,
     StreamQuality, StreamStatusEvent, StreamStatusState, StreamSubscription,
 };
+pub use timelapse_service::{TimelapseCaptureSummary, TimelapseService};

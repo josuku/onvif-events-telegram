@@ -125,6 +125,27 @@ pub trait CommandProcessor: Send + Sync {
         types: Option<Vec<ObjectClass>>,
     ) -> anyhow::Result<()>;
     async fn get_manual_detection_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()>;
+    async fn timelapse_status_cmd(&self, chat_id: ChatId) -> anyhow::Result<()>;
+    async fn config_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        enable: Option<bool>,
+        send_in_daily_report: Option<bool>,
+        interval_minutes: Option<u64>,
+        target_duration_secs: Option<u64>,
+        retention_days: Option<u64>,
+    ) -> anyhow::Result<()>;
+    async fn set_camera_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        camera_id: CameraId,
+        enable: bool,
+    ) -> anyhow::Result<()>;
+    async fn generate_timelapse_cmd(
+        &self,
+        chat_id: ChatId,
+        date: Option<String>,
+    ) -> anyhow::Result<()>;
 }
 
 #[derive(Error, Debug)]
