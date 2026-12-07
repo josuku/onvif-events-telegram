@@ -71,6 +71,11 @@ async fn main() {
         config.http.recording_playback.clone(),
     ));
     let config_service = Arc::new(app_services::ConfigService::new(repository.clone()));
+    let timelapse_service = Arc::new(app_services::TimelapseService::new(
+        repository.clone(),
+        media_service.clone(),
+        &config.timelapse.dir,
+    ));
 
     let app_command_processor: Arc<dyn CommandProcessor> = Arc::new(AppCommandProcessor::new(
         repository.clone(),
@@ -107,6 +112,7 @@ async fn main() {
         _ = start_event_retention_worker(event_service, repository.clone()) => (),
         _ = start_polling(notifier, repository.clone(), event_bus.clone(), object_detector.clone(), media_service.clone()) => (),
         _ = start_manual_detection_loop(repository.clone(), event_bus.clone(), object_detector, media_service.clone()) => (),
+        _ = start_timelapse_capture_loop(timelapse_service, repository.clone()) => (),
         _ = renew_subscriptions(repository.clone()) => (),
         _ = shutdown_signal() => {
             close_subscriptions(repository).await;
@@ -165,6 +171,55 @@ async fn start_event_retention_worker(
             EVENT_RETENTION_INTERVAL_SECS,
         ))
         .await;
+    }
+}
+
+async fn start_timelapse_capture_loop(
+    timelapse_service: Arc<app_services::TimelapseService>,
+    repository: Arc<MemoryRepository>,
+) {
+    let config_notify = repository.config_changed_notifier();
+    loop {
+        let notified = config_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let tl_cfg = repository.get_config().await.timelapse;
+        if !tl_cfg.enable {
+            notified.await;
+            continue;
+        }
+
+        let now = chrono::Local::now();
+        let next_slot = app_core::domain::timelapse::next_aligned_capture_slot(
+            now,
+            tl_cfg.interval_minutes,
+        );
+        let wait_duration = (next_slot - now)
+            .to_std()
+            .unwrap_or_else(|_| std::time::Duration::from_secs(1));
+
+        info!(
+            "Next timelapse capture slot at {} (in {}s, interval={}m)",
+            next_slot.format("%Y-%m-%d %H:%M:%S"),
+            wait_duration.as_secs(),
+            tl_cfg.interval_minutes
+        );
+
+        tokio::select! {
+            _ = tokio::time::sleep(wait_duration) => {
+                if repository.get_config().await.timelapse.enable {
+                    let summary = timelapse_service.capture_scheduled_snapshots().await;
+                    info!(
+                        "Timelapse capture slot complete: attempted={} captured={} failed={}",
+                        summary.attempted, summary.captured, summary.failed
+                    );
+                }
+            }
+            _ = &mut notified => {
+                info!("Timelapse config changed; recalculating next capture slot");
+            }
+        }
     }
 }
 
@@ -292,6 +347,11 @@ mod tests {
         assert_eq!(
             cfg.bot_config.events.cleanup_mode,
             app_core::domain::config::CleanupMode::DeleteAll
+        );
+        assert_eq!(cfg.timelapse.dir, "./data/timelapse");
+        assert_eq!(
+            cfg.bot_config.timelapse,
+            app_core::domain::config::TimelapseConfig::default()
         );
     }
 }

@@ -81,6 +81,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::camera_routes::set_snapshot_method,
         crate::routes::camera_routes::set_multi_channel_detection,
         crate::routes::camera_routes::fix_snapshot_uri,
+        crate::routes::camera_routes::set_camera_timelapse,
         crate::routes::media_routes::get_snapshot,
         crate::routes::media_routes::detect_objects,
         crate::routes::media_routes::get_recording_summary,
@@ -103,6 +104,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::routes::config_routes::update_manual_detection_config,
         crate::routes::config_routes::update_polling_config,
         crate::routes::config_routes::update_events_config,
+        crate::routes::config_routes::update_timelapse_config,
     ),
     components(
         schemas(
@@ -116,6 +118,7 @@ impl utoipa::Modify for SecurityAddon {
             SetCredentialsRequest,
             SetSnapshotMethodRequest,
             SetMultiChannelDetectionRequest,
+            SetCameraTimelapseRequest,
             DetectedObjectResponse,
             DetectionResponse,
             EventResponse,
@@ -131,12 +134,14 @@ impl utoipa::Modify for SecurityAddon {
             UpdateManualDetectionConfigRequest,
             UpdatePollingConfigRequest,
             UpdateEventsRetentionConfigRequest,
+            UpdateTimelapseConfigRequest,
             GenericMessageResponse,
             BotConfig,
             CameraEventType,
             DetectorConfig,
             ManualDetectionConfig,
             EventRetentionConfig,
+            TimelapseConfig,
             CleanupMode,
             ObjectClass,
         )
@@ -201,6 +206,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/v1/cameras/{id}/fix-snapshot-uri",
             axum::routing::post(fix_snapshot_uri),
+        )
+        .route(
+            "/api/v1/cameras/{id}/timelapse",
+            axum::routing::patch(set_camera_timelapse),
         )
         // Media routes
         .route(
@@ -279,6 +288,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/v1/config/events",
             axum::routing::patch(update_events_config),
+        )
+        .route(
+            "/api/v1/config/timelapse",
+            axum::routing::patch(update_timelapse_config),
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -29,6 +29,8 @@ http:
     cache_ttl_minutes: 30
 events:
   snapshots_dir: ./data/snapshots
+timelapse:
+  dir: ./data/timelapse
 default_config: # can be overriden by bot user
   polling_seconds: 1
   between_seconds: 600
@@ -58,3 +60,9 @@ default_config: # can be overriden by bot user
     max_storage_mb: 1024
     max_age_days: 30
     cleanup_mode: delete_all # delete_all | delete_snapshot_only
+  timelapse:
+    enable: false
+    send_in_daily_report: true
+    interval_minutes: 30 # 5..=180 (local clock-aligned, e.g. 15, 30, 60)
+    target_duration_per_camera_seconds: 10 # 3..=60
+    retention_days: 7 # 0 = delete MP4 immediately after Telegram delivery

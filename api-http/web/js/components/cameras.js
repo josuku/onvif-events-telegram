@@ -1055,6 +1055,26 @@ export class CamerasComponent {
         this.confirmDeleteCamera(cam);
       });
 
+      // Per-camera Daily Timelapse toggle
+      const timelapseToggle = card.querySelector('.camera-timelapse-toggle');
+      timelapseToggle?.addEventListener('change', async (e) => {
+        const nextEnabled = Boolean(e.target.checked);
+        timelapseToggle.disabled = true;
+        try {
+          await api.setCameraTimelapse(cam.id, nextEnabled);
+          cam.timelapse_enabled = nextEnabled;
+          this.app.showToast(
+            `Daily timelapse ${nextEnabled ? 'enabled' : 'disabled'} for ${cam.name}`,
+            'success'
+          );
+        } catch (err) {
+          timelapseToggle.checked = !nextEnabled;
+          this.app.showToast(`Failed to update timelapse setting: ${err.message}`, 'error');
+        } finally {
+          timelapseToggle.disabled = false;
+        }
+      });
+
       // Click on preview image opens dialog (HD live if card is live/connecting, otherwise snapshot)
       card.querySelector('.camera-preview-box')?.addEventListener('click', () => {
         this.openMediaDialog(cam.id, 'preview-click');
@@ -1132,6 +1152,13 @@ export class CamerasComponent {
           <div class="meta-row">
             <span class="meta-label">Snapshot Method</span>
             <span class="meta-value">${this.escapeHtml(cam.snapshot_method?.toUpperCase() || 'API')}</span>
+          </div>
+          <div class="meta-row camera-timelapse-row">
+            <label class="meta-label" for="cam-timelapse-${cam.id}">Daily Timelapse</label>
+            <label class="switch-wrapper">
+              <input type="checkbox" id="cam-timelapse-${cam.id}" class="camera-timelapse-toggle" role="switch" ${cam.timelapse_enabled !== false ? 'checked' : ''} aria-label="Include ${this.escapeHtml(cam.name)} in daily timelapse">
+              <span class="switch-slider"></span>
+            </label>
           </div>
         </div>
 

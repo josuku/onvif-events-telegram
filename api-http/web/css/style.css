@@ -862,6 +862,41 @@ input:checked + .switch-slider::before {
   transform: translateX(1.25rem);
 }
 
+.switch-wrapper input:focus-visible + .switch-slider {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.timelapse-interval-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.timelapse-interval-row .form-input {
+  flex: 1 1 7rem;
+  min-width: 6rem;
+}
+
+.timelapse-preset-group {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.timelapse-preset-btn.active {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.camera-timelapse-row {
+  padding-top: 0.35rem;
+  margin-top: 0.15rem;
+  border-top: 1px solid var(--border-color);
+}
+
 .setting-toggle-row {
   display: flex;
   align-items: center;
