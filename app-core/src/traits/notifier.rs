@@ -6,6 +6,15 @@ use chrono::{DateTime, Utc};
 pub trait Notifier: Send + Sync {
     async fn send_text_message(&self, message: String, chat_ids: Vec<ChatId>);
 
+    async fn send_text_message_checked(
+        &self,
+        message: String,
+        chat_ids: Vec<ChatId>,
+    ) -> anyhow::Result<()> {
+        self.send_text_message(message, chat_ids).await;
+        Ok(())
+    }
+
     async fn send_picture_message(
         &self,
         message: &str,

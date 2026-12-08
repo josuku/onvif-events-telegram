@@ -265,8 +265,16 @@ impl TimelapseService {
         }
 
         if camera_inputs.is_empty() {
-            if date < today && tokio::fs::try_exists(&date_snap_dir).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_dir_all(&date_snap_dir).await;
+            if date < today {
+                if tokio::fs::try_exists(&date_snap_dir).await.unwrap_or(false) {
+                    let _ = tokio::fs::remove_dir_all(&date_snap_dir).await;
+                }
+                if let Some(existing) = self.repository.db_store().get_daily_report_record(&date_str)?
+                    && let Some(ref existing_path) = existing.timelapse_video_path
+                    && tokio::fs::try_exists(existing_path).await.unwrap_or(false)
+                {
+                    return Ok(Some(existing));
+                }
             }
             return Ok(None);
         }

@@ -470,8 +470,14 @@ impl MemoryRepository {
     }
 
     pub async fn get_detector_types(&self) -> Vec<ObjectClass> {
-        let default_config = self.default_config.lock().await;
-        default_config.detector.types.clone()
+        let mut types = {
+            let default_config = self.default_config.lock().await;
+            default_config.detector.types.clone()
+        };
+        if !types.contains(&ObjectClass::Unknown) {
+            types.push(ObjectClass::Unknown);
+        }
+        types
     }
 
     pub async fn update_uri_from_camera(
@@ -766,7 +772,9 @@ impl MemoryRepository {
 
     pub async fn subscribe_to_daily_report(&self, chat_id: ChatId, update_store: bool) {
         let mut subscriptors = self.daily_report_subscriptors.lock().await;
-        subscriptors.push(chat_id);
+        if !subscriptors.contains(&chat_id) {
+            subscriptors.push(chat_id);
+        }
 
         if update_store {
             self.repo_store.insert_daily_report_subscription(chat_id);

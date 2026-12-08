@@ -11,7 +11,8 @@ use crate::{
     run_h264_transcode_with_fallback,
 };
 
-const MAX_FRAMES_PER_CHUNK: usize = 50;
+const MAX_FRAMES_PER_CHUNK: usize = 20;
+const MAX_VF_FILTER_BYTES: usize = 8000;
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,10 +177,54 @@ pub fn build_timelapse_segment_filter(
     filters.join(",")
 }
 
-/// Builds FFmpeg CLI arguments to encode one image concat chunk using `-filter_script:v`.
+/// Resolves relative paths against the current working directory without adding
+/// Windows `\\?\` UNC prefixes (which FFmpeg `concat`/`drawtext` reject).
+fn resolve_absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::path::absolute(path).with_context(|| format!("failed resolving absolute path for {path:?}"))
+}
+
+/// Splits a camera's frames into chunks bounded by both `MAX_FRAMES_PER_CHUNK` and
+/// `MAX_VF_FILTER_BYTES` so inline `-vf` filter chains stay well below OS CLI length limits.
+fn chunk_frames_for_vf<'a>(
+    camera_id: CameraId,
+    camera_name: &str,
+    frames: &'a [TimelapseFrameInput],
+    hold_secs: f64,
+    font_file: Option<&Path>,
+) -> Vec<&'a [TimelapseFrameInput]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < frames.len() {
+        let max_end = (start + MAX_FRAMES_PER_CHUNK).min(frames.len());
+        let mut end = start + 1;
+        while end < max_end {
+            let candidate_len = build_timelapse_segment_filter(
+                camera_id,
+                camera_name,
+                &frames[start..=end],
+                hold_secs,
+                font_file,
+                true,
+            )
+            .len();
+            if candidate_len > MAX_VF_FILTER_BYTES {
+                break;
+            }
+            end += 1;
+        }
+        chunks.push(&frames[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+/// Builds FFmpeg CLI arguments to encode one image concat chunk using inline `-vf`.
 pub fn build_timelapse_segment_ffmpeg_args(
     concat_file: &Path,
-    filter_script: &Path,
+    filter_graph: &str,
     output_segment: &Path,
     encoder: H264Encoder,
 ) -> Vec<String> {
@@ -190,8 +235,8 @@ pub fn build_timelapse_segment_ffmpeg_args(
         "0".into(),
         "-i".into(),
         concat_file.to_string_lossy().into_owned(),
-        "-filter_script:v".into(),
-        filter_script.to_string_lossy().into_owned(),
+        "-vf".into(),
+        filter_graph.to_string(),
         "-fps_mode".into(),
         "vfr".into(),
     ];
@@ -273,7 +318,8 @@ pub async fn encode_timelapse_mp4(
         anyhow::bail!("no timelapse frames to encode");
     }
 
-    let parent_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let abs_output_path = resolve_absolute_path(output_path)?;
+    let parent_dir = abs_output_path.parent().unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent_dir)
         .await
         .with_context(|| format!("failed to create timelapse output dir {parent_dir:?}"))?;
@@ -283,7 +329,7 @@ pub async fn encode_timelapse_mp4(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let stem = output_path
+    let stem = abs_output_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("timelapse");
@@ -304,12 +350,32 @@ pub async fn encode_timelapse_mp4(
     let mut estimated_duration: f64 = 0.0;
 
     for (cam_idx, cam) in ordered_cameras.iter().enumerate() {
-        let hold_secs =
-            frame_hold_duration_secs(target_duration_per_camera_seconds, cam.frames.len());
-        total_frames = total_frames.saturating_add(cam.frames.len() as u32);
-        estimated_duration += cam.frames.len() as f64 * hold_secs;
+        let abs_frames: Vec<TimelapseFrameInput> = cam
+            .frames
+            .iter()
+            .map(|f| {
+                Ok(TimelapseFrameInput {
+                    path: resolve_absolute_path(&f.path)?,
+                    timestamp_label: f.timestamp_label.clone(),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-        for (chunk_idx, chunk_frames) in cam.frames.chunks(MAX_FRAMES_PER_CHUNK).enumerate() {
+        let hold_secs =
+            frame_hold_duration_secs(target_duration_per_camera_seconds, abs_frames.len());
+        total_frames = total_frames.saturating_add(abs_frames.len() as u32);
+        estimated_duration += abs_frames.len() as f64 * hold_secs;
+
+        let font_ref = font_file.as_deref();
+        let chunks = chunk_frames_for_vf(
+            cam.camera_id,
+            &cam.camera_name,
+            &abs_frames,
+            hold_secs,
+            font_ref,
+        );
+
+        for (chunk_idx, chunk_frames) in chunks.into_iter().enumerate() {
             let concat_path = work_dir.join(format!("frames_{cam_idx}_{chunk_idx}.txt"));
             let manifest = build_ffconcat_manifest(chunk_frames, hold_secs);
             tokio::fs::write(&concat_path, manifest)
@@ -317,12 +383,8 @@ pub async fn encode_timelapse_mp4(
                 .with_context(|| format!("failed writing concat file {concat_path:?}"))?;
 
             let seg_path = work_dir.join(format!("seg_{cam_idx}_{chunk_idx}.mp4"));
-            let font_ref = font_file.as_deref();
 
             run_segment_with_drawtext_fallback(&mut use_drawtext, |with_text| {
-                let filter_suffix = if with_text { "dt" } else { "plain" };
-                let filter_path =
-                    work_dir.join(format!("filter_{cam_idx}_{chunk_idx}_{filter_suffix}.txt"));
                 let filter_content = build_timelapse_segment_filter(
                     cam.camera_id,
                     &cam.camera_name,
@@ -334,16 +396,13 @@ pub async fn encode_timelapse_mp4(
                 let concat_path = concat_path.clone();
                 let seg_path = seg_path.clone();
                 async move {
-                    tokio::fs::write(&filter_path, filter_content)
-                        .await
-                        .with_context(|| format!("failed writing filter script {filter_path:?}"))?;
                     run_h264_transcode_with_fallback(
                         &seg_path,
                         FFMPEG_TRANSCODE_TIMEOUT,
                         |encoder| {
                             build_timelapse_segment_ffmpeg_args(
                                 &concat_path,
-                                &filter_path,
+                                &filter_content,
                                 &seg_path,
                                 encoder,
                             )
@@ -380,9 +439,9 @@ pub async fn encode_timelapse_mp4(
         .await
         .unwrap_or(estimated_duration);
 
-    tokio::fs::rename(&tmp_output, output_path)
+    tokio::fs::rename(&tmp_output, &abs_output_path)
         .await
-        .with_context(|| format!("failed renaming {tmp_output:?} -> {output_path:?}"))?;
+        .with_context(|| format!("failed renaming {tmp_output:?} -> {abs_output_path:?}"))?;
     guard.tmp_output = None;
 
     Ok(TimelapseEncodeResult {
@@ -484,13 +543,18 @@ file 'C:/data/timelapse/O'\\''Brien/083000.jpg'
     fn segment_and_final_concat_ffmpeg_args_contain_required_flags() {
         let seg_args = build_timelapse_segment_ffmpeg_args(
             Path::new("/tmp/frames.txt"),
-            Path::new("/tmp/filter.txt"),
+            "scale=1280:720,format=yuv420p",
             Path::new("/tmp/seg0.mp4"),
             H264Encoder::Libx264,
         );
         assert!(seg_args.windows(2).any(|w| w == ["-f", "concat"]));
         assert!(seg_args.windows(2).any(|w| w == ["-safe", "0"]));
-        assert!(seg_args.windows(2).any(|w| w == ["-filter_script:v", "/tmp/filter.txt"]));
+        assert!(
+            seg_args
+                .windows(2)
+                .any(|w| w == ["-vf", "scale=1280:720,format=yuv420p"])
+        );
+        assert!(!seg_args.iter().any(|a| a.contains("filter_script")));
         assert!(seg_args.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(seg_args.windows(2).any(|w| w == ["-preset", "veryfast"]));
         assert!(seg_args.windows(2).any(|w| w == ["-crf", "23"]));
@@ -644,5 +708,75 @@ file 'C:/data/timelapse/O'\\''Brien/083000.jpg'
         assert!(!probe.has_audio);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn encode_timelapse_mp4_succeeds_with_relative_snapshot_and_output_paths() {
+        struct DirCleanup(PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let seq = WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rel_root = PathBuf::from(format!("./.tmp_tl_rel_test_{}_{}", std::process::id(), seq));
+        let _cleanup = DirCleanup(rel_root.clone());
+        let snap_dir = rel_root.join("snapshots/2026-12-07/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+
+        let rel_jpg = snap_dir.join("180000.jpg");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=640x480:d=0.1",
+                "-frames:v",
+                "1",
+                rel_jpg.to_str().unwrap(),
+            ])
+            .output()
+            .expect("ffmpeg must be installed");
+        assert!(status.status.success(), "failed generating relative test jpg");
+
+        let cameras = vec![TimelapseCameraInput {
+            camera_id: 1,
+            camera_name: "Garage".to_string(),
+            frames: vec![TimelapseFrameInput {
+                path: rel_jpg,
+                timestamp_label: "2026-12-07 18:00".to_string(),
+            }],
+        }];
+
+        let rel_output = rel_root.join("videos/2026-12-07.mp4");
+        let result = encode_timelapse_mp4(&cameras, &rel_output, 5)
+            .await
+            .expect("encode_timelapse_mp4 must handle relative snapshot and output paths");
+        assert!(result.file_size_bytes > 0);
+        assert!(rel_output.exists());
+    }
+
+    #[test]
+    fn chunk_frames_for_vf_respects_frame_count_and_filter_byte_budget() {
+        let long_name = "Camera With A Very Long Descriptive Location Name 0123456789";
+        let frames: Vec<TimelapseFrameInput> = (0..55)
+            .map(|i| TimelapseFrameInput {
+                path: PathBuf::from(format!("/tmp/frame_{i:02}.jpg")),
+                timestamp_label: format!("2026-12-07 12:{i:02}"),
+            })
+            .collect();
+
+        let font = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        let chunks = chunk_frames_for_vf(1, long_name, &frames, 0.25, Some(font));
+        assert!(chunks.len() >= 3);
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(total, frames.len());
+        for chunk in chunks {
+            assert!(chunk.len() <= MAX_FRAMES_PER_CHUNK);
+            let vf = build_timelapse_segment_filter(1, long_name, chunk, 0.25, Some(font), true);
+            assert!(vf.len() <= MAX_VF_FILTER_BYTES);
+        }
     }
 }

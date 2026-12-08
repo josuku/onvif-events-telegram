@@ -587,4 +587,118 @@ mod tests {
 
         assert!(crate::WebAssets::get("js/timelapse-settings-helpers.js").is_some());
     }
+
+    #[tokio::test]
+    async fn test_get_available_detector_types_always_includes_unknown_and_manual_detection_empty_types() {
+        let store = Arc::new(DbStore::new_in_memory().unwrap());
+        let temp_dir = std::env::temp_dir().join("oet_http_config_unknown_test");
+        let event_service = Arc::new(EventService::new(store.clone(), temp_dir));
+        let repo = Arc::new(MemoryRepository::new(
+            BotConfig {
+                polling_seconds: 1,
+                between_seconds: 600,
+                send_errors: false,
+                auto_renewal: false,
+                recording_clip: 10,
+                detector: DetectorConfig {
+                    enable: true,
+                    min_confidence: 0.5,
+                    types: vec![ObjectClass::Person, ObjectClass::Car],
+                },
+                manual_detection: Default::default(),
+                events: Default::default(),
+                timelapse: Default::default(),
+            },
+            store,
+        ));
+        let stream_manager = Arc::new(StreamManager::new(
+            repo.clone(),
+            StreamingConfig::default(),
+        ));
+        let detector: Arc<Mutex<dyn ObjectDetector>> = Arc::new(Mutex::new(DummyDetector));
+        let auth_service = Arc::new(AuthService::new(AuthConfig {
+            enabled: true,
+            username: "admin".to_string(),
+            password: "admin".to_string(),
+            jwt_secret: "test-jwt-secret".to_string(),
+            token_expiration_hours: 1,
+        }));
+        let media_service = Arc::new(MediaService::new(repo.clone(), detector));
+        let timelapse_service = Arc::new(app_services::TimelapseService::new(
+            repo.clone(),
+            media_service.clone(),
+            std::env::temp_dir().join("oet_http_cfg_unknown_tl"),
+        ));
+        let state = AppState {
+            auth_service: auth_service.clone(),
+            camera_service: Arc::new(CameraService::new(repo.clone())),
+            media_service,
+            config_service: Arc::new(ConfigService::new(repo)),
+            stream_manager,
+            event_service,
+            timelapse_service,
+        };
+        let token = auth_service
+            .login(&LoginRequest {
+                username: "admin".to_string(),
+                password: "admin".to_string(),
+            })
+            .unwrap()
+            .token;
+        let app = create_router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/config/detector-types")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let available: Vec<ObjectClass> =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            available.contains(&ObjectClass::Unknown),
+            "available detector types should include unknown for manual selection, got {available:?}"
+        );
+
+        let patch_unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config/manual-detection")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enable":true,"types":["unknown"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_unknown.status(), StatusCode::OK);
+
+        let cfg = state.config_service.get_config().await;
+        assert_eq!(cfg.manual_detection.types, vec![ObjectClass::Unknown]);
+
+        let patch_empty = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/config/manual-detection")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enable":true,"types":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_empty.status(), StatusCode::OK);
+
+        let cfg_reloaded = state.config_service.get_config().await;
+        assert!(cfg_reloaded.manual_detection.types.is_empty());
+    }
 }

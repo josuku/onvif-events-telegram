@@ -39,7 +39,7 @@ Deserialized with `serde_yaml` from the CLI argument path (`onvif-events-telegra
   - `events` (`EventRetentionConfig`, `#[serde(default)]`): `max_storage_mb: u64` (`1024`, `0` = unlimited), `max_age_days: u64` (`30`, `0` = unlimited), `cleanup_mode: CleanupMode` (`delete_all` | `delete_snapshot_only`)
 
 > [!IMPORTANT]
-> `default_config.detector.types` in `config.yaml` also seeds `MemoryRepository::get_detector_types()`, which powers both `/getconfig` available types and `GET /api/v1/config/detector-types` in the Web Dashboard. Ensure `config.yaml` lists the COCO classes you want selectable in the UI (see `config.yaml.example`).
+> `default_config.detector.types` in `config.yaml` seeds `MemoryRepository::get_detector_types()` (which always appends `unknown` if absent so users can explicitly select or filter it), powering both `/getconfig` available types and `GET /api/v1/config/detector-types` in the Web Dashboard. Ensure `config.yaml` lists the COCO classes you want selectable in the UI (see `config.yaml.example`).
 
 ### 2. Precedence & Reset Lifecycle
 

@@ -108,7 +108,8 @@ impl std::str::FromStr for ObjectClass {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        match name.trim().to_ascii_lowercase().as_str() {
+        let normalized = name.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+        match normalized.as_str() {
             "person" => Ok(Self::Person),
             "bicycle" => Ok(Self::Bicycle),
             "car" => Ok(Self::Car),
@@ -167,7 +168,7 @@ impl std::str::FromStr for ObjectClass {
             "cake" => Ok(Self::Cake),
             "chair" => Ok(Self::Chair),
             "couch" => Ok(Self::Couch),
-            "potted-plant" | "potted plant" => Ok(Self::PottedPlant),
+            "potted-plant" => Ok(Self::PottedPlant),
             "bed" => Ok(Self::Bed),
             "dining-table" => Ok(Self::DiningTable),
             "toilet" => Ok(Self::Toilet),
@@ -236,13 +237,15 @@ pub fn string_to_object_classes(value: &str) -> Vec<ObjectClass> {
     value
         .trim()
         .split(',')
-        .map(|value| ObjectClass::from(value.trim()))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(ObjectClass::from)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ObjectClass;
+    use super::{ObjectClass, string_to_object_classes};
 
     #[test]
     fn test_object_class_from_str_parses_kebab_case_and_rejects_invalid() {
@@ -258,5 +261,40 @@ mod tests {
         assert_eq!("unknown".parse::<ObjectClass>(), Ok(ObjectClass::Unknown));
         assert!("not-a-coco-class".parse::<ObjectClass>().is_err());
         assert_eq!(ObjectClass::from("potted-plant"), ObjectClass::PottedPlant);
+    }
+
+    #[test]
+    fn test_string_to_object_classes_skips_empty_and_preserves_explicit_unknown() {
+        assert!(string_to_object_classes("").is_empty());
+        assert!(string_to_object_classes(" , ").is_empty());
+        assert_eq!(
+            string_to_object_classes("person, unknown"),
+            vec![ObjectClass::Person, ObjectClass::Unknown]
+        );
+    }
+
+    #[test]
+    fn test_object_class_from_str_handles_yolo_space_separated_coco_names() {
+        let cases = [
+            ("traffic light", ObjectClass::TrafficLight),
+            ("fire hydrant", ObjectClass::FireHydrant),
+            ("stop sign", ObjectClass::StopSign),
+            ("parking meter", ObjectClass::ParkingMeter),
+            ("sports ball", ObjectClass::SportsBall),
+            ("baseball bat", ObjectClass::BaseballBat),
+            ("baseball glove", ObjectClass::BaseballGlove),
+            ("tennis racket", ObjectClass::TennisRacket),
+            ("wine glass", ObjectClass::WineGlass),
+            ("hot dog", ObjectClass::HotDog),
+            ("potted plant", ObjectClass::PottedPlant),
+            ("dining table", ObjectClass::DiningTable),
+            ("cell phone", ObjectClass::CellPhone),
+            ("teddy bear", ObjectClass::TeddyBear),
+            ("hair drier", ObjectClass::HairDrier),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(raw.parse::<ObjectClass>(), Ok(expected), "failed for {raw}");
+            assert_eq!(ObjectClass::from(raw), expected, "from failed for {raw}");
+        }
     }
 }

@@ -61,8 +61,6 @@ export class DetectorComponent {
         api.getDetectorTypes(),
       ]);
 
-      this.availableTypes = types || [];
-
       // Populate Real-time Detector settings
       if (config.detector) {
         this.enableSwitch.checked = Boolean(config.detector.enable);
@@ -84,6 +82,16 @@ export class DetectorComponent {
         const manualTypes = config.manual_detection.types || [];
         this.selectedManualTypes = new Set(manualTypes.map(t => typeof t === 'string' ? t : (t.type || t)));
       }
+
+      // Ensure all persisted selections and 'unknown' are always visible and toggleable
+      const normalizedTypes = (types || []).map(t => typeof t === 'string' ? t : (t.type || t)).filter(Boolean);
+      const mergedTypes = new Set([
+        ...normalizedTypes,
+        ...this.selectedRealtimeTypes,
+        ...this.selectedManualTypes,
+        'unknown',
+      ]);
+      this.availableTypes = Array.from(mergedTypes);
 
       this.renderChips();
     } catch (err) {

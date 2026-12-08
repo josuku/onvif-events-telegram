@@ -486,6 +486,13 @@ impl DbStore {
 
     pub fn insert_daily_report_subscription(&self, chat_id: ChatId) -> SubscriptionId {
         let connection = self.connection.lock().unwrap();
+        if let Ok(existing_id) = connection.query_row(
+            "SELECT id FROM daily_report_subscriptions WHERE chat_id = ?1 LIMIT 1",
+            [chat_id],
+            |row| row.get::<_, SubscriptionId>(0),
+        ) {
+            return existing_id;
+        }
         connection
             .execute(
                 "INSERT INTO daily_report_subscriptions (chat_id) values (?1)",
@@ -510,9 +517,10 @@ impl DbStore {
 
         let mut chat_ids: Vec<ChatId> = Vec::new();
 
-        let mut stmt = connection.prepare("SELECT chat_id FROM daily_report_subscriptions")?;
+        let mut stmt =
+            connection.prepare("SELECT DISTINCT chat_id FROM daily_report_subscriptions")?;
 
-        let db_chat_ids = stmt.query_map([], |row| row.get("Chat_id"))?;
+        let db_chat_ids = stmt.query_map([], |row| row.get("chat_id"))?;
 
         for chat_id in db_chat_ids {
             match chat_id {
@@ -1834,6 +1842,47 @@ mod tests {
     }
 
     #[test]
+    fn test_db_store_empty_detector_and_manual_detection_types_roundtrip_as_empty() {
+        let store = DbStore::new_in_memory().unwrap();
+        let mut cfg = BotConfig {
+            polling_seconds: 1,
+            between_seconds: 600,
+            send_errors: false,
+            auto_renewal: false,
+            recording_clip: 10,
+            detector: DetectorConfig {
+                enable: true,
+                min_confidence: 0.5,
+                types: vec![ObjectClass::Person],
+            },
+            manual_detection: ManualDetectionConfig {
+                enable: true,
+                interval_seconds: 30,
+                types: vec![],
+            },
+            events: EventRetentionConfig::default(),
+            timelapse: TimelapseConfig::default(),
+        };
+        store.update_config(0, &cfg);
+
+        let loaded = store.get_config().unwrap().expect("settings row should exist");
+        assert!(
+            loaded.manual_detection.types.is_empty(),
+            "empty manual_detection.types must not deserialize as Unknown, got {:?}",
+            loaded.manual_detection.types
+        );
+
+        // Explicit Unknown must still round-trip when selected manually
+        cfg.manual_detection.types = vec![ObjectClass::Person, ObjectClass::Unknown];
+        store.update_config(0, &cfg);
+        let reloaded = store.get_config().unwrap().expect("settings row should exist");
+        assert_eq!(
+            reloaded.manual_detection.types,
+            vec![ObjectClass::Person, ObjectClass::Unknown]
+        );
+    }
+
+    #[test]
     fn test_db_store_aggregates_daily_event_summaries_within_half_open_utc_window() {
         use app_core::domain::daily_report::local_day_utc_window;
         use chrono::{FixedOffset, NaiveDate};
@@ -2045,5 +2094,20 @@ mod tests {
         let list_after = store.list_daily_timelapses().unwrap();
         assert_eq!(list_after.len(), 1);
         assert_eq!(list_after[0].report_date, "2026-12-07");
+    }
+
+    #[test]
+    fn test_db_store_daily_report_subscriptions_deduplicate_and_remove() {
+        let store = DbStore::new_in_memory().unwrap();
+        let id1 = store.insert_daily_report_subscription(187388769);
+        let id2 = store.insert_daily_report_subscription(187388769);
+        assert_eq!(id1, id2);
+        store.insert_daily_report_subscription(372221537);
+
+        let subs = store.get_daily_report_subscriptors().unwrap();
+        assert_eq!(subs, vec![187388769, 372221537]);
+
+        store.remove_daily_report_subscription(187388769);
+        assert_eq!(store.get_daily_report_subscriptors().unwrap(), vec![372221537]);
     }
 }

@@ -183,7 +183,9 @@ impl DailyReportService {
         let report = Self::format_daily_report(yesterday, now_utc, &cameras, &summaries);
 
         info!("Sending daily report for {}", yesterday_str);
-        self.notifier.send_text_message(report, chat_ids.clone()).await;
+        self.notifier
+            .send_text_message_checked(report, chat_ids.clone())
+            .await?;
 
         if let Some(tl) = &self.timelapse_service {
             if tl_cfg.enable
@@ -402,6 +404,7 @@ mod tests {
     struct MockNotifier {
         sent_texts: Mutex<Vec<(String, Vec<ChatId>)>>,
         sent_videos: Mutex<Vec<SentVideo>>,
+        fail_text_sends: std::sync::atomic::AtomicBool,
     }
 
     impl MockNotifier {
@@ -412,12 +415,32 @@ mod tests {
         async fn sent_videos(&self) -> Vec<SentVideo> {
             self.sent_videos.lock().await.clone()
         }
+
+        fn set_fail_text_sends(&self, fail: bool) {
+            self.fail_text_sends
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     #[async_trait]
     impl Notifier for MockNotifier {
         async fn send_text_message(&self, message: String, chat_ids: Vec<ChatId>) {
             self.sent_texts.lock().await.push((message, chat_ids));
+        }
+
+        async fn send_text_message_checked(
+            &self,
+            message: String,
+            chat_ids: Vec<ChatId>,
+        ) -> anyhow::Result<()> {
+            if self
+                .fail_text_sends
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("simulated telegram send_message failure");
+            }
+            self.send_text_message(message, chat_ids).await;
+            Ok(())
         }
 
         async fn send_picture_message(
@@ -1015,6 +1038,54 @@ mod tests {
         assert!(service.process_pending_report_at(rollover).await.unwrap());
         assert_eq!(notifier.sent().await.len(), 1);
         assert!(notifier.sent_videos().await.is_empty());
+        assert!(store.is_daily_report_sent("2026-12-06").unwrap());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn daily_report_does_not_mark_sent_when_text_delivery_fails_and_retries_with_existing_mp4() {
+        let (temp_dir, store, repo, notifier, _tl, service) = make_timelapse_report_env(
+            app_core::domain::config::TimelapseConfig {
+                enable: true,
+                send_in_daily_report: true,
+                retention_days: 7,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let tz = FixedOffset::east_opt(0).unwrap();
+        repo.add_camera(make_camera(1, "Front", true, None))
+            .await
+            .unwrap();
+        repo.subscribe_to_daily_report(505, true).await;
+        store
+            .seed_daily_report_baseline_if_empty(
+                "2026-12-05",
+                Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap(),
+            )
+            .unwrap();
+
+        let snap_dir = temp_dir.join("snapshots/2026-12-06/1");
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(snap_dir.join("100000.jpg"), b"jpg").unwrap();
+
+        notifier.set_fail_text_sends(true);
+        let rollover = tz.with_ymd_and_hms(2026, 12, 7, 0, 0, 3).unwrap();
+        assert!(service.process_pending_report_at(rollover).await.is_err());
+        assert!(
+            !store.is_daily_report_sent("2026-12-06").unwrap(),
+            "failed Telegram delivery must not mark the day sent"
+        );
+        assert!(notifier.sent().await.is_empty());
+        assert!(notifier.sent_videos().await.is_empty());
+
+        // Transient failure clears -> retry succeeds and still delivers the already-encoded MP4
+        notifier.set_fail_text_sends(false);
+        assert!(service.process_pending_report_at(rollover).await.unwrap());
+        assert_eq!(notifier.sent().await.len(), 1);
+        assert_eq!(notifier.sent_videos().await.len(), 1);
         assert!(store.is_daily_report_sent("2026-12-06").unwrap());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
